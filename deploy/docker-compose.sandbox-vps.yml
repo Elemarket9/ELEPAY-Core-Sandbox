@@ -1,0 +1,103 @@
+# Hosted VPS Sandbox stack for ELEPAY-Core-Sandbox.
+# SANDBOX ONLY — simulated rails, dev token minting, relaxed money controls.
+# NEVER use this compose file or profile with real money.
+#
+# Designed to run cleanly on a VPS alongside existing services (e.g. elepay-ipn):
+# - Postgres 18 and Redis 7 stay on an isolated internal Docker network (no host port conflicts).
+# - App binds to loopback only: 127.0.0.1:${ELEPAY_SANDBOX_PORT:-8081}:8080 (put Nginx + TLS in front).
+#
+# Usage:
+#   cp .env.sandbox.example .env.sandbox
+#   # edit .env.sandbox (set ELEPAY_PUBLIC_BASE_URL, passwords, and port)
+#   docker compose --env-file .env.sandbox -f deploy/docker-compose.sandbox-vps.yml up -d --build
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: ${ELEPAY_DB_NAME:-elepay_sandbox}
+      POSTGRES_USER: ${ELEPAY_DB_USER:-elepay}
+      POSTGRES_PASSWORD: ${ELEPAY_DB_PASSWORD:?set ELEPAY_DB_PASSWORD in .env.sandbox}
+    volumes:
+      - sandbox_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    expose:
+      - "5432"
+    networks:
+      - sandbox_internal
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${ELEPAY_REDIS_PASSWORD:?set ELEPAY_REDIS_PASSWORD in .env.sandbox}"]
+    environment:
+      REDIS_PASSWORD: ${ELEPAY_REDIS_PASSWORD:?set ELEPAY_REDIS_PASSWORD in .env.sandbox}
+    volumes:
+      - sandbox_redisdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a $${REDIS_PASSWORD} ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    expose:
+      - "6379"
+    networks:
+      - sandbox_internal
+    restart: unless-stopped
+
+  elepay-sandbox:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      SPRING_PROFILES_ACTIVE: ${ELEPAY_SPRING_PROFILES:-sandbox,dev}
+      ELEPAY_BIND_ADDRESS: 0.0.0.0
+      ELEPAY_MANAGEMENT_ADDRESS: 127.0.0.1
+      ELEPAY_MANAGEMENT_PORT: ${ELEPAY_MANAGEMENT_PORT:-9090}
+      ELEPAY_DB_URL: jdbc:postgresql://postgres:5432/${ELEPAY_DB_NAME:-elepay_sandbox}
+      ELEPAY_DB_USER: ${ELEPAY_DB_USER:-elepay}
+      ELEPAY_DB_PASSWORD: ${ELEPAY_DB_PASSWORD:?set ELEPAY_DB_PASSWORD in .env.sandbox}
+      ELEPAY_REDIS_HOST: redis
+      ELEPAY_REDIS_PORT: 6379
+      ELEPAY_REDIS_PASSWORD: ${ELEPAY_REDIS_PASSWORD:?set ELEPAY_REDIS_PASSWORD in .env.sandbox}
+      ELEPAY_PUBLIC_BASE_URL: ${ELEPAY_PUBLIC_BASE_URL:?set ELEPAY_PUBLIC_BASE_URL in .env.sandbox}
+      ELEPAY_CORS_ALLOWED_ORIGINS: ${ELEPAY_CORS_ALLOWED_ORIGINS:-}
+      ELEPAY_SANDBOX_ENABLED: "true"
+      ELEPAY_RAILS_DEFAULT: sandbox
+      ELEPAY_SECURITY_DEV_JWT_SECRET: ${ELEPAY_DEV_JWT_SECRET:?set ELEPAY_DEV_JWT_SECRET in .env.sandbox}
+      ELEPAY_SIGNING_SECRET: ${ELEPAY_SIGNING_SECRET:?set ELEPAY_SIGNING_SECRET in .env.sandbox}
+      ELEPAY_VAULT_MASTER_KEY: ${ELEPAY_VAULT_MASTER_KEY:?set ELEPAY_VAULT_MASTER_KEY in .env.sandbox}
+      ELEPAY_INTEGRITY_MAC_KEY: ${ELEPAY_INTEGRITY_MAC_KEY:?set ELEPAY_INTEGRITY_MAC_KEY in .env.sandbox}
+      ELEPAY_INTEGRITY_ALLOW_EPHEMERAL_SIGNING_KEYS: "true"
+      ELEPAY_USSD_GENERIC_SECRET: ${ELEPAY_USSD_SECRET:-sandbox-ussd-secret}
+      ELEPAY_OUTBOUND_ALLOW_HTTP: "true"
+      ELEPAY_OUTBOUND_ALLOW_PRIVATE_HOSTS: "true"
+      ELEPAY_WALLET_TOPUP_OWN_MSISDN_ONLY: "false"
+      ELEPAY_WALLET_REQUIRE_RECIPIENT_CONFIRMATION: "false"
+      ELEPAY_SECURITY_DESTINATION_OOB_REQUIRED: "false"
+      ELEPAY_SECURITY_DESTINATION_NAME_MATCH_REQUIRED: "false"
+      ELEPAY_SECURITY_DUAL_CONTROL_ENFORCED: "false"
+    ports:
+      - "127.0.0.1:${ELEPAY_SANDBOX_PORT:-8081}:8080"
+    networks:
+      - sandbox_internal
+      - sandbox_egress
+    restart: unless-stopped
+
+networks:
+  sandbox_internal:
+    internal: true
+  sandbox_egress:
+    driver: bridge
+
+volumes:
+  sandbox_pgdata:
+  sandbox_redisdata:
