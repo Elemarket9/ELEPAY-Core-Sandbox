@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1
+# SANDBOX ONLY — builds ELEPAY-Core with simulated rails, /dev/token, and embedded Web UI.
+# Simulated rails live in src/test/java so they are never shipped in the production Dockerfile;
+# this sandbox-only Dockerfile includes test-classes + test-resources for SandboxApplication.
+# NEVER use this image with real money.
+
+FROM node:22-alpine AS web
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/ ./
+ARG VITE_OIDC_ISSUER=""
+ARG VITE_OIDC_CLIENT_ID=""
+ENV VITE_OIDC_ISSUER=$VITE_OIDC_ISSUER VITE_OIDC_CLIENT_ID=$VITE_OIDC_CLIENT_ID
+RUN npm run build
+
+FROM maven:3.9-eclipse-temurin-25 AS build
+WORKDIR /src
+COPY pom.xml ./
+RUN mvn -B -q dependency:go-offline
+COPY src ./src
+COPY --from=web /web/dist ./src/main/resources/static
+RUN mvn -B -q test-compile dependency:copy-dependencies -DincludeScope=test -DoutputDirectory=/app/libs \
+    && cp -r target/classes /app/classes \
+    && cp -r target/test-classes /app/test-classes
+
+FROM eclipse-temurin:25-jre
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
+RUN groupadd --system elepay && useradd --system --gid elepay --uid 10001 --no-create-home elepay
+WORKDIR /app
+COPY --from=build /app/classes /app/classes
+COPY --from=build /app/test-classes /app/test-classes
+COPY --from=build /app/libs /app/libs
+USER 10001
+EXPOSE 8080
+ENV SPRING_PROFILES_ACTIVE=sandbox,dev JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
+HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=5 \
+    CMD curl -fsS "http://127.0.0.1:8080/actuator/health" || exit 1
+ENTRYPOINT ["java", "-cp", "/app/classes:/app/test-classes:/app/libs/*", "com.elepay.SandboxApplication"]

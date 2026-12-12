@@ -51,7 +51,7 @@ services:
   elepay-sandbox:
     build:
       context: ..
-      dockerfile: Dockerfile
+      dockerfile: deploy/Dockerfile.sandbox
     depends_on:
       postgres:
         condition: service_healthy
