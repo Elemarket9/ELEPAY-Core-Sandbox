@@ -12,7 +12,7 @@ COPY web/ ./
 ARG VITE_OIDC_ISSUER=""
 ARG VITE_OIDC_CLIENT_ID=""
 ENV VITE_OIDC_ISSUER=$VITE_OIDC_ISSUER VITE_OIDC_CLIENT_ID=$VITE_OIDC_CLIENT_ID
-RUN npm run build
+RUN VITE_ELEPAY_SANDBOX_LAUNCH=true npm run build
 
 FROM maven:3.9-eclipse-temurin-25 AS build
 WORKDIR /src
@@ -34,7 +34,7 @@ COPY --from=build /app/test-classes /app/test-classes
 COPY --from=build /app/libs /app/libs
 USER 10001
 EXPOSE 8080
-ENV SPRING_PROFILES_ACTIVE=sandbox,dev JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
+ENV SPRING_PROFILES_ACTIVE=sandbox JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
 HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=5 \
     CMD curl -fsS "http://127.0.0.1:8080/actuator/health" || exit 1
 ENTRYPOINT ["java", "-cp", "/app/classes:/app/test-classes:/app/libs/*", "com.elepay.SandboxApplication"]
