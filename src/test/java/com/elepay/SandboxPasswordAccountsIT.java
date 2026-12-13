@@ -91,6 +91,43 @@ class SandboxPasswordAccountsIT extends PostgresTestBase {
     }
 
     @Test
+    void browserCardPageApprovesAndDeclinesOnlySyntheticAttempts() {
+        var http = RestClient.create("http://127.0.0.1:" + port);
+        var seller = http.post().uri("/v1/auth/sandbox/access").body(Map.of("action","register",
+                "username","card-"+UUID.randomUUID().toString().substring(0,8), "password","Card browser fixture 55"))
+                .retrieve().body(JsonNode.class);
+        String code = seller.get("merchantCode").asString();
+        for (String scenario : java.util.List.of("approve","decline")) {
+            var checkout = http.post().uri("/v1/public/merchant-codes/"+code+"/checkouts")
+                    .body(Map.of("amount",247)).retrieve().body(JsonNode.class);
+            var ref = checkout.get("reference").asString();
+            String status = "/v1/public/checkouts/"+ref+"/status";
+            var payment = http.post().uri("/v1/public/checkouts/"+ref+"/pay")
+                    .header("Idempotency-Key",UUID.randomUUID().toString())
+                    .body(Map.of("method","card")).retrieve().body(JsonNode.class);
+            var authPath = java.net.URI.create(payment.get("redirectUrl").asString()).getPath();
+            var html = http.get().uri(authPath).retrieve().body(String.class);
+            assertThat(html).contains("Choose a prepaid test scenario", "ending 4242", "ending 0002");
+            assertThat(http.get().uri(status).retrieve().body(JsonNode.class).get("status").asString()).isEqualTo("processing");
+            assertThat(http.post().uri(authPath).contentType(org.springframework.http.MediaType.APPLICATION_FORM_URLENCODED)
+                    .body("scenario=approve&proof=invalid").<Integer>exchange((request,response)->response.getStatusCode().value()))
+                    .isEqualTo(403);
+            var matcher = java.util.regex.Pattern.compile("name=\"proof\" value=\"([0-9a-f]+)\"").matcher(html);
+            assertThat(matcher.find()).isTrue();
+            String form = "scenario="+scenario+"&proof="+matcher.group(1);
+            var location = http.post().uri(authPath).contentType(org.springframework.http.MediaType.APPLICATION_FORM_URLENCODED)
+                    .body(form).exchange((request,response)->response.getHeaders().getLocation());
+            assertThat(location).isEqualTo(java.net.URI.create("/pay/"+ref));
+            var terminal = http.get().uri(status).retrieve().body(JsonNode.class);
+            assertThat(terminal.get("status").asString()).isEqualTo(scenario.equals("approve")?"paid":"open");
+            if (scenario.equals("decline")) assertThat(terminal.get("railStatus").asString()).isEqualTo("failed");
+            http.post().uri(authPath).contentType(org.springframework.http.MediaType.APPLICATION_FORM_URLENCODED)
+                    .body(form).exchange((request,response)->response.getStatusCode().value());
+            assertThat(http.get().uri(status).retrieve().body(JsonNode.class).get("status")).isEqualTo(terminal.get("status"));
+        }
+    }
+
+    @Test
     void waiterOrderReachesKitchenAndClosesAfterRegisterPayment() {
         var http = RestClient.create("http://127.0.0.1:" + port);
         var id = UUID.randomUUID().toString().substring(0, 8);

@@ -88,6 +88,7 @@ For production deployments, use the `prod` profile, approved provider credential
 
 | Resource | Description |
 | --- | --- |
+| [Public sandbox web developer guide](docs/sandbox-web-developers.md) | Browser workflows, test cards, MoMo fixtures, and API examples |
 | [Product specification](docs/product-specification.md) | Product scope and requirements |
 | [OpenAPI contract](docs/openapi.json) | API specification |
 | [Wallet API](docs/wallet-api.md) | Wallet operations and transfers |

@@ -56,7 +56,10 @@ export function SandboxHome() {
           <p className="sb-kicker">Your test run</p>
           <h2 id="sandbox-guide">{track.title} sandbox</h2>
           <ol>{track.steps.map(step => <li key={step}>{step}</li>)}</ol>
-          {selected === "developer" && <a href="/v3/api-docs">Open API reference</a>}
+          {selected === "developer" && <>
+            <a href="/v3/api-docs">Open API reference</a>
+            <a href="https://github.com/Elemarket9/ELEPAY-Core-Sandbox/blob/sandbox/kitchen-account-scope/docs/sandbox-web-developers.md">Developer guide and test payment fixtures</a>
+          </>}
           {selected === "restaurant" && <><p><a href="/merchant/waiter">Open waiter workspace</a></p><a href="/kitchen">Open kitchen display</a></>}
           <p><a href={track.href}>Open workspace if already signed in</a></p>
         </section>

@@ -482,6 +482,9 @@ export function Checkout({ reference }: { reference: string }) {
               </>
             )}
 
+            {!error && status?.railStatus === "failed" && status.status !== "paid" && (
+              <p className="notice error" role="alert">{status.message || "The last payment attempt failed. You can try again."}</p>
+            )}
             {error && <p className="notice error" role="alert" style={{ marginTop: "0.9rem" }}>{error}</p>}
           </div>
         </main>
