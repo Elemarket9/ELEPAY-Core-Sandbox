@@ -92,7 +92,10 @@ class SandboxPasswordAccountsIT extends PostgresTestBase {
 
     @Test
     void browserCardPageApprovesAndDeclinesOnlySyntheticAttempts() {
-        var http = RestClient.create("http://127.0.0.1:" + port);
+        var http = RestClient.builder().baseUrl("http://127.0.0.1:" + port)
+                .requestFactory(new org.springframework.http.client.JdkClientHttpRequestFactory(
+                        java.net.http.HttpClient.newBuilder().followRedirects(java.net.http.HttpClient.Redirect.NEVER).build()))
+                .build();
         var seller = http.post().uri("/v1/auth/sandbox/access").body(Map.of("action","register",
                 "username","card-"+UUID.randomUUID().toString().substring(0,8), "password","Card browser fixture 55"))
                 .retrieve().body(JsonNode.class);
@@ -116,7 +119,10 @@ class SandboxPasswordAccountsIT extends PostgresTestBase {
             assertThat(matcher.find()).isTrue();
             String form = "scenario="+scenario+"&proof="+matcher.group(1);
             var location = http.post().uri(authPath).contentType(org.springframework.http.MediaType.APPLICATION_FORM_URLENCODED)
-                    .body(form).exchange((request,response)->response.getHeaders().getLocation());
+                    .body(form).exchange((request,response)-> {
+                        assertThat(response.getStatusCode().value()).isEqualTo(303);
+                        return response.getHeaders().getLocation();
+                    });
             assertThat(location).isEqualTo(java.net.URI.create("/pay/"+ref));
             var terminal = http.get().uri(status).retrieve().body(JsonNode.class);
             assertThat(terminal.get("status").asString()).isEqualTo(scenario.equals("approve")?"paid":"open");
