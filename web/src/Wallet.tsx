@@ -1,4 +1,4 @@
-import { sandboxView } from "./sandboxNavigation";
+import { sandboxView, sandboxWeb } from "./sandboxNavigation";
 import { useEffect, useState } from "react";
 import { api, ApiError, newKey } from "./api";
 import { config } from "./config";
@@ -23,6 +23,24 @@ export function Wallet() {
   const [operations, setOperations] = useState<Operation[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [activityError, setActivityError] = useState<string | null>(null);
+  const [funding, setFunding] = useState(false);
+  const [fundingNotice, setFundingNotice] = useState<string | null>(null);
+
+  async function fundTestWallet() {
+    if (funding) return;
+    setFunding(true);
+    setFundingNotice(null);
+    try {
+      const result = await api<{ amount: number; replay: boolean }>("/v1/auth/sandbox/fund-wallet", { method: "POST" });
+      setFundingNotice(result.replay ? "The one-time test credit was already added." : formatMoney(result.amount) + " in test credit added.");
+      await load();
+    } catch (e) {
+      setFundingNotice(e instanceof Error ? e.message : String(e));
+    } finally {
+      setFunding(false);
+    }
+  }
   const [moduleDisabled, setModuleDisabled] = useState(false);
   const [activeTab, setActiveTab] = useState<(typeof WALLET_TABS)[number]>(() => sandboxView(WALLET_TABS, "Send Money"));
 
@@ -30,10 +48,18 @@ export function Wallet() {
     setError(null);
     setModuleDisabled(false);
     setLoading(true);
+    setActivityError(null);
+    setOperations([]);
     try {
       const w = await api<{ accounts: Account[] }>("/v1/wallet");
       setAccounts(w.accounts);
-      setOperations(await api<Operation[]>(`/v1/wallet/operations?limit=${config.walletOperationsLimit}`));
+      try {
+        setOperations(await api<Operation[]>(`/v1/wallet/operations?limit=${config.walletOperationsLimit}`));
+      } catch (e) {
+        setActivityError(e instanceof ApiError && e.status === 429
+          ? "Too many requests. Wait a moment before reloading activity."
+          : "Wallet activity is unavailable. Try again.");
+      }
     } catch (e) {
       if (e instanceof ApiError && e.code === "FEATURE_NOT_ENABLED") {
         setModuleDisabled(true);
@@ -67,6 +93,16 @@ export function Wallet() {
         <div className="card"><div className="muted">Reserved</div><div>{bal("reserved")}</div></div>
       </div>
 
+      {sandboxWeb && !moduleDisabled && (
+        <div className="notice">
+          <p>Use test credit on the sandbox only. It has no cash value.</p>
+          <button type="button" disabled={funding} onClick={() => void fundTestWallet()}>
+            {funding ? "Adding test credit…" : "Add GH₵100 test credit"}
+          </button>
+          {fundingNotice && <p role="status">{fundingNotice}</p>}
+        </div>
+      )}
+
       <nav className="tabs">
         {WALLET_TABS.map((t) => (
           <button key={t} className={t === activeTab ? "active" : ""} onClick={() => setActiveTab(t)}>
@@ -80,9 +116,10 @@ export function Wallet() {
       {activeTab === "Pay Bills" && <PayBills />}
       {activeTab === "Virtual Cards" && <VirtualCards />}
       {activeTab === "Savings Goals" && <SavingsGoals />}
-      {activeTab === "Export Statements" && <ExportStatements operations={operations} />}
+      {activeTab === "Export Statements" && (activityError || loading ? <p>Load wallet activity before exporting a statement.</p> : <ExportStatements operations={operations} />)}
 
       <h2 style={{ marginTop: "2rem" }}>Recent Activity</h2>
+      {(activityError || error) && <p role="alert">{activityError} <button type="button" onClick={() => void load()}>Retry wallet</button></p>}
       <table className="grid">
         <thead>
           <tr>
@@ -113,7 +150,7 @@ export function Wallet() {
             </tr>
           ))}
           {operations.length === 0 && (
-            <tr><td colSpan={6} className="muted">{loading ? "Loading…" : "No transactions found."}</td></tr>
+            <tr><td colSpan={6} className="muted">{loading ? "Loading…" : (activityError || error) ? "Wallet activity not loaded." : "No transactions found."}</td></tr>
           )}
         </tbody>
       </table>

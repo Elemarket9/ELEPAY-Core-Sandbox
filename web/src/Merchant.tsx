@@ -159,8 +159,8 @@ export function MerchantDashboard() {
     .filter((g) => g.items.length > 0);
 
   useEffect(() => {
-    if (!custodial && CUSTODIAL_TABS.has(tab)) setTab("Overview");
-  }, [custodial, tab]);
+    if (custodyMode === "NON_CUSTODIAL" && CUSTODIAL_TABS.has(tab)) setTab("Overview");
+  }, [custodyMode, tab]);
 
   function copyMerchantCode(code: string) {
     void navigator.clipboard?.writeText(code).then(() => {
@@ -267,6 +267,9 @@ export function MerchantDashboard() {
             {tab === "Payroll & Employees" && <PayrollAndEmployees merchantId={merchant.id} />}
             {tab === "Customers & Loyalty" && <CustomersAndLoyalty merchantId={merchant.id} />}
             {tab === "Business Accounting" && <BusinessAccounting merchantId={merchant.id} />}
+            {custodyMode === "UNAVAILABLE" && CUSTODIAL_TABS.has(tab) &&
+              <p role="alert">Merchant payment settings could not load. Refresh to try again.</p>}
+            {custodyMode === null && CUSTODIAL_TABS.has(tab) && <p role="status">Checking merchant payment settings…</p>}
             {custodial && tab === "Transactions" && <Transactions id={merchant.id} />}
             {custodial && tab === "Settlements" && <Rows id={merchant.id} path="settlements" columns={["reference", "amount", "lines", "createdAt"]} />}
             {custodial && tab === "Refunds" && <MerchantRefunds id={merchant.id} />}

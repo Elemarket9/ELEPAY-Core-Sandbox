@@ -60,6 +60,37 @@ class SandboxPasswordAccountsIT extends PostgresTestBase {
     }
 
     @Test
+    void fixedTestCreditCanOnlyBeAppliedOnceAndFundsARealSandboxCheckout() {
+        var http = RestClient.create("http://127.0.0.1:" + port);
+        String tag = UUID.randomUUID().toString().substring(0, 8);
+        var buyer = http.post().uri("/v1/auth/sandbox/access").body(Map.of(
+                "action","register","username","buyer-"+tag,"password","Test wallet checkout 234"))
+                .retrieve().body(JsonNode.class);
+        var seller = http.post().uri("/v1/auth/sandbox/access").body(Map.of(
+                "action","register","username","seller-"+tag,"password","Test wallet checkout 987"))
+                .retrieve().body(JsonNode.class);
+        String bearer = buyer.get("accessToken").asString();
+        String fund = "/v1/auth/sandbox/fund-wallet";
+        assertThat(http.post().uri(fund).<Integer>exchange((req,res) -> res.getStatusCode().value())).isEqualTo(401);
+        var first = http.post().uri(fund).headers(h -> h.setBearerAuth(bearer)).retrieve().body(JsonNode.class);
+        var replay = http.post().uri(fund).headers(h -> h.setBearerAuth(bearer)).retrieve().body(JsonNode.class);
+        assertThat(first.get("amount").asLong()).isEqualTo(10_000);
+        assertThat(first.get("replay").asBoolean()).isFalse();
+        assertThat(replay.get("replay").asBoolean()).isTrue();
+        assertThat(first.get("reference")).isEqualTo(replay.get("reference"));
+        var activity = http.get().uri("/v1/wallet/operations").headers(h -> h.setBearerAuth(bearer))
+                .retrieve().body(JsonNode.class);
+        assertThat(activity.size()).isEqualTo(1);
+        var checkout = http.post().uri("/v1/public/merchant-codes/" + seller.get("merchantCode").asString() + "/checkouts")
+                .body(Map.of("amount",125)).retrieve().body(JsonNode.class);
+        String reference = checkout.get("reference").asString();
+        http.post().uri("/v1/checkouts/"+reference+"/pay/wallet").headers(h -> h.setBearerAuth(bearer))
+                .header("Idempotency-Key", UUID.randomUUID().toString()).retrieve().toBodilessEntity();
+        var paid = http.get().uri("/v1/public/checkouts/"+reference+"/status").retrieve().body(JsonNode.class);
+        assertThat(paid.get("status").asString()).isEqualToIgnoringCase("paid");
+    }
+
+    @Test
     void sandboxOwnerCanAssignABranchWaiterAndTheWaiterSubmitsOneKitchenTicket() {
         var http = RestClient.create("http://127.0.0.1:" + port);
         var id = UUID.randomUUID().toString().substring(0, 8);
@@ -90,5 +121,41 @@ class SandboxPasswordAccountsIT extends PostgresTestBase {
         assertThat(retry.get("ticketId").asString()).isEqualTo(result.get("ticketId").asString());
         assertThat(http.get().uri(room+"/orders").headers(h->h.setBearerAuth(waiter))
                 .retrieve().body(JsonNode.class).size()).isEqualTo(1);
+        String orderId = result.get("orderId").asString();
+        var serial = "IT-" + id;
+        String pos = "/v1/pos";
+        var terminal = http.post().uri(pos+"/terminals/register").headers(h -> h.setBearerAuth(owner))
+                .body(Map.of("merchantId",shop,"branchId",branch,"serialNumber",serial,"model","ELEPAY-T1",
+                        "city","Accra","region","Greater Accra","country","GH","deviceName","Test register"))
+                .retrieve().body(JsonNode.class);
+        String terminalId = terminal.get("id").asString();
+        http.post().uri(pos+"/terminals/pair").headers(h -> h.setBearerAuth(owner))
+                .body(Map.of("serialNumber",serial,"pairingCode",terminal.get("pairingCode").asString()))
+                .retrieve().toBodilessEntity();
+        String cashier = http.post().uri(pos+"/cashiers/register").headers(h -> h.setBearerAuth(owner))
+                .body(Map.of("merchantId",shop,"name","Sandbox Cashier","badgeNumber","IT-"+id,"pin","576334"))
+                .retrieve().body(JsonNode.class).get("id").asString();
+        String pay = pos+"/orders/"+orderId+"/register-cash";
+        long due = http.get().uri(pos+"/orders/"+orderId).headers(h -> h.setBearerAuth(owner))
+                .retrieve().body(JsonNode.class).get("totalPesewas").asLong();
+        var cash = Map.of("terminalId",terminalId,"cashierId",cashier,"amountPesewas",due);
+        var cashKey = UUID.randomUUID().toString();
+        assertThat(http.post().uri(pay).headers(h -> h.setBearerAuth(owner)).header("Idempotency-Key", UUID.randomUUID().toString())
+                .body(cash).<Integer>exchange((req,res) -> res.getStatusCode().value())).isEqualTo(409);
+        http.post().uri(pos+"/shifts/open").headers(h -> h.setBearerAuth(owner))
+                .body(Map.of("merchantId",shop,"terminalId",terminalId,"cashierId",cashier,"openingBalancePesewas",2000))
+                .retrieve().toBodilessEntity();
+        var paid = http.post().uri(pay).headers(h -> h.setBearerAuth(owner)).header("Idempotency-Key",cashKey)
+                .body(cash).retrieve().body(JsonNode.class);
+        assertThat(paid.get("status").asString()).isEqualTo("PAID");
+        var paidReplay = http.post().uri(pay).headers(h -> h.setBearerAuth(owner)).header("Idempotency-Key",cashKey)
+                .body(cash).retrieve().body(JsonNode.class);
+        assertThat(paidReplay.get("id")).isEqualTo(paid.get("id"));
+        var drawer = http.get().uri(pos+"/shifts/active/"+terminalId).headers(h -> h.setBearerAuth(owner))
+                .retrieve().body(JsonNode.class);
+        assertThat(drawer.get("expectedCashPesewas").asLong()).isEqualTo(2000+due);
+        assertThat(http.get().uri(pos+"/orders/"+orderId+"/receipt").headers(h -> h.setBearerAuth(owner))
+                .retrieve().body(JsonNode.class).get("receiptNumber").asString()).isNotBlank();
+
     }
 }

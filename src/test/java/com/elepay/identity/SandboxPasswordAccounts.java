@@ -107,6 +107,43 @@ class SandboxPasswordAccounts {
                 .body(new Session(username, auth.mintSandboxPasswordSession(id), merchantCode));
     }
 
+    static final long TEST_CREDIT = 10_000;
+    private static final String DEMO_FUNDING = "system:sandbox_demo_funding:GHS";
+
+    @PostMapping("/v1/auth/sandbox/fund-wallet")
+    @Transactional
+    public java.util.Map<String, Object> fundWallet() {
+        if (!NativeAuthService.sandboxPasswordEnabled(env)
+                || !"sandbox".equals(env.getProperty("elepay.rails.default"))
+                || !env.getProperty("elepay.rails.sandbox.enabled", Boolean.class, false)) {
+            throw ApiException.forbidden("Test wallet funding is not enabled");
+        }
+        var actor = Actor.current();
+        actor.requireUser();
+        UUID wallet = db.sql("""
+                SELECT c.id FROM customer c JOIN auth_account a ON a.id=c.id AND a.email=c.subject
+                WHERE c.subject=:subject AND a.phone LIKE 'sandbox:%'
+                  AND a.status='active' AND a.roles='user'
+                FOR UPDATE OF c""")
+                .param("subject", actor.subject()).query(UUID.class).optional()
+                .orElseThrow(() -> ApiException.forbidden("Only a sandbox tester can request test credit"));
+        String reference = "TEST-CREDIT-" + wallet;
+        ledger.openSystem(DEMO_FUNDING, "sandbox_demo_funding", Ledger.GHS, true);
+        var posting = ledger.post(Ledger.Posting.of("sandbox-demo-funding", wallet.toString(), "sandbox_demo_credit", List.of(
+                Ledger.Leg.debit(DEMO_FUNDING, TEST_CREDIT),
+                Ledger.Leg.credit(Ledger.code("customer", wallet, "available", Ledger.GHS), TEST_CREDIT)))
+                .describedAs(reference));
+        if (!posting.replay()) {
+            db.sql("""
+                    INSERT INTO wallet_operation(id, reference, customer_id, kind, amount, status, counterparty, journal_tx)
+                    VALUES (:id, :reference, :customer, 'topup', :amount, 'completed', 'Sandbox test credit', :journal)
+                    """)
+                    .param("id", UUID.randomUUID()).param("reference", reference).param("customer", wallet)
+                    .param("amount", TEST_CREDIT).param("journal", posting.transactionId()).update();
+        }
+        return java.util.Map.of("reference", reference, "amount", TEST_CREDIT, "replay", posting.replay());
+    }
+
     record AssignWaiter(UUID merchantId, UUID branchId, String username) {}
 
     @PostMapping("/v1/auth/sandbox/waiter")

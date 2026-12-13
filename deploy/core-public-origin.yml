@@ -1,0 +1,5 @@
+# Public ELEPAY Core sandbox only. Compose this over docker-compose.sandbox-vps.yml.
+services:
+  elepay-sandbox:
+    environment:
+      ELEPAY_PUBLIC_BASE_URL: https://elepay.elevoratrading.com
