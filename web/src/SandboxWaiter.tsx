@@ -1,6 +1,9 @@
-import {useEffect,useRef,useState} from "react";
+import {useEffect,useRef,useState,type MouseEvent} from "react";
 import {api, ApiError, newKey} from "./api";
 import {formatMoney} from "./money";
+import {openSandboxWaiterTab, requestSandboxTestStaff} from "./auth";
+import {sandboxPaths} from "./sandboxNavigation";
+import "./sandbox-restaurant.css";
 type Merchant={id:string;tradingName:string;role:string};
 type Branch={id:string;name:string;active:boolean};
 type Table={id:string;tableNumber:string;status:string;currentOrderId:string|null;ownedByMe:boolean};
@@ -16,9 +19,9 @@ export function SandboxWaiter(){
  useEffect(()=>{api<Merchant[]>("/v1/merchants").then(rows=>{setMembers(rows);select(rows.find(x=>x.role==="waiter")?.id??rows.find(x=>x.role==="owner")?.id??"");}).catch(e=>setError(errorText(e)));},[]);
  const merchant=members.find(x=>x.id===chosen);
  return <main className="narrow">
-  <h1>Waiter workspace</h1><p className="muted">Send dummy orders to the kitchen. The waiter does not take payments.</p>
+  <h1>{merchant?.role==="owner" ? "Restaurant sandbox setup" : "Waiter workspace"}</h1><p className="muted">{merchant?.role==="owner" ? "Set up the waiter, kitchen and register from one place. Everything here is test data." : "Send dummy orders to the kitchen. The waiter does not take payments."}</p>
   {error&&<p role="alert">{error}</p>}
-  {members.length>0&&<label>Workspace<select value={chosen} onChange={e=>select(e.target.value)}>
+  {members.filter(x=>x.role==="waiter"||x.role==="owner").length>1&&<label>Workspace<select value={chosen} onChange={e=>select(e.target.value)}>
    {members.filter(x=>x.role==="waiter"||x.role==="owner").map(x=><option key={x.id} value={x.id}>{x.tradingName} · {x.role}</option>)}
   </select></label>}
   {merchant?.role==="waiter"&&<Orders key={merchant.id} merchant={merchant}/>}
@@ -27,22 +30,95 @@ export function SandboxWaiter(){
  </main>;
 }
 
+type TestStaff = {username:string;password:string;token?:string};
+const randomHex=(n:number)=>Array.from(crypto.getRandomValues(new Uint8Array(n)), b=>b.toString(16).padStart(2,"0")).join("");
+
+function openOwnerTool(event: MouseEvent<HTMLAnchorElement>) {
+ if(event.button!==0||event.ctrlKey||event.shiftKey||event.altKey||event.metaKey)return;
+ // Keep the setup tab open. A fresh same-origin tab receives the owner session copy.
+ const child=window.open("about:blank","_blank");
+ if(!child)return; // Normal same-tab navigation remains available if pop-ups are blocked.
+ try {
+  child.opener=null;
+  child.location.replace(event.currentTarget.href);
+  event.preventDefault();
+ } catch {child.close();}
+}
+
 function WaiterSetup({merchant}:{merchant:Merchant}){
- const [branches,setBranches]=useState<Branch[]>([]),[branch,setBranch]=useState(""),[username,setUsername]=useState(""),[result,setResult]=useState(""),[busy,setBusy]=useState(false);
- useEffect(()=>{api<Branch[]>(`/v1/merchants/${merchant.id}/branches`).then(rows=>{const active=rows.filter(r=>r.active);setBranches(active);setBranch(active[0]?.id??"");}).catch(e=>setResult(errorText(e)));},[merchant.id]);
- return <form onSubmit={async e=>{e.preventDefault();if(busy||!branch)return;setBusy(true);setResult("");
-  try{
-    await api("/v1/auth/sandbox/waiter",{body:{username,merchantId:merchant.id,branchId:branch}});
-    setResult("Waiter access assigned. Sign in as that tester in a separate browser session and open the Waiter workspace.");
-  }catch(e){setResult(errorText(e));}finally{setBusy(false);}
- }}>
-  <h2>Assign a test waiter</h2>
-  <p>Create a separate sandbox account for the waiter first. Keep this owner session open for the register and kitchen.</p>
-  <label>Waiter username<input required minLength={3} maxLength={32} value={username} onChange={e=>setUsername(e.target.value)}/></label>
-  <label>Branch<select value={branch} onChange={e=>setBranch(e.target.value)}>{branches.map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</select></label>
-  <button disabled={busy||!branch}>Assign waiter access</button>
-  {result&&<p role="status">{result}</p>}
- </form>;
+ const [branches,setBranches]=useState<Branch[]>([]),[branch,setBranch]=useState(""),[loading,setLoading]=useState(true);
+ const [username,setUsername]=useState(""),[result,setResult]=useState(""),[error,setError]=useState(""),[busy,setBusy]=useState(false);
+ const [ready,setReady]=useState<TestStaff|null>(null);
+ const draft=useRef<TestStaff|null>(null);
+ const gate=useRef(false);
+ useEffect(()=>{let active=true;api<Branch[]>(`/v1/merchants/${merchant.id}/branches`).then(rows=>{
+   if(active){const options=rows.filter(r=>r.active);setBranches(options);setBranch(options[0]?.id??"");}
+ }).catch(e=>{if(active)setError(errorText(e));}).finally(()=>{if(active)setLoading(false);});
+ return()=>{active=false;};
+ },[merchant.id]);
+
+ function branchChanged(id:string){setBranch(id);setReady(null);setResult("");setError("");}
+ async function setup(kind:"new"|"existing") {
+  if(gate.current||!branch)return;
+  gate.current=true;setBusy(true);setResult("");setError("");
+  try {
+   if (kind==="existing") {
+    await api("/v1/auth/sandbox/waiter",{body:{username:username.trim(),merchantId:merchant.id,branchId:branch}});
+    setResult("Waiter access assigned. That tester can sign in on their own device or in a private browser tab.");
+    return;
+   }
+   const tester=draft.current??={username:"waiter-"+randomHex(8),password:randomHex(18)};
+   if(!tester.token) {
+    try { tester.token=(await requestSandboxTestStaff("register",tester.username,tester.password)).accessToken; }
+    catch(initial) {
+     // A slow or interrupted registration may already have created this exact account.
+     try { tester.token=(await requestSandboxTestStaff("login",tester.username,tester.password)).accessToken; }
+     catch { throw initial; }
+    }
+   }
+   await api("/v1/auth/sandbox/waiter",{body:{username:tester.username,merchantId:merchant.id,branchId:branch}});
+   setReady({...tester});setResult("The test waiter is ready. Your owner session is still open here.");
+  }catch(e){setError(errorText(e));}finally{gate.current=false;setBusy(false);}
+ }
+ function openWaiter() {
+  if(!ready?.token)return;
+  setError("");
+  try{openSandboxWaiterTab(ready.token);}catch(e){setError(errorText(e));}
+ }
+ const kitchen="/kitchen?demo=1&shop="+encodeURIComponent(merchant.id);
+ const register=sandboxPaths.restaurant[1][1];
+ return <section className="ep-restaurant-setup" aria-label="Restaurant demo setup">
+  {loading ? <p role="status">Loading your demo branch…</p> : !branches.length && !error ? <p role="status">No active branch is available for this shop.</p> : null}
+  {branches.length>1&&<label>Demo branch<select value={branch} disabled={busy} onChange={e=>branchChanged(e.target.value)}>{branches.map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</select></label>}
+  {branches.length===1&&<p className="ep-restaurant-branch">Using <strong>{branches[0].name}</strong></p>}
+  <div className="ep-restaurant-steps">
+   <section className="card"><h2><span>1</span> Waiter</h2>
+    <p>Create and assign a test waiter in one step. Your owner login stays separate.</p>
+    {!ready?<button type="button" disabled={busy||!branch} onClick={()=>void setup("new")}>{busy?"Setting up…":"Create test waiter"}</button>
+      :<button type="button" disabled={busy} onClick={openWaiter}>Open waiter in a new tab</button>}
+    {ready ? <details><summary>Use waiter on another device</summary>
+     <p>Open the <a href="/?open=%2Fmerchant%2Fwaiter">sandbox sign-in</a>, choose Sign in, and use this test-only login.</p>
+     <dl><dt>Username</dt><dd><code>{ready.username}</code></dd><dt>Password</dt><dd><code>{ready.password}</code></dd></dl>
+    </details> : <details><summary>Assign an existing tester instead</summary>
+     <form onSubmit={e=>{e.preventDefault();void setup("existing");}}>
+      <label>Waiter username<input required minLength={3} maxLength={32} value={username} onChange={e=>setUsername(e.target.value)}/></label>
+      <button type="submit" disabled={busy||!branch}>Assign waiter access</button>
+     </form>
+    </details>}
+   </section>
+   <section className="card"><h2><span>2</span> Kitchen display</h2>
+    <p>Open the display in this signed-in browser. No pairing codes needed for the browser demo.</p>
+    <a className="ep-restaurant-action" href={kitchen} onClick={openOwnerTool}>Open kitchen display</a>
+    <details><summary>Pair a separate kitchen tablet</summary><p>For a dedicated tablet, use the merchant’s <a href={sandboxPaths.restaurant[3][1]}>kitchen setup</a> to generate its pairing code.</p></details>
+   </section>
+   <section className="card"><h2><span>3</span> POS register</h2>
+    <p>Open the register in your owner session to take a test payment and issue a receipt.</p>
+    <a className="ep-restaurant-action" href={register} onClick={openOwnerTool}>Open POS register</a>
+   </section>
+  </div>
+  {result&&<p className="notice" role="status">{result}</p>}
+  {error&&<p className="notice error" role="alert">{error}</p>}
+ </section>;
 }
 
 function Orders({merchant}:{merchant:Merchant}){

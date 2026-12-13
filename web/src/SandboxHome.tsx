@@ -12,7 +12,7 @@ const tracks = [
   { id: "merchant", title: "Merchant", summary: "Explore payment links, sales and refunds.",
     steps: ["Open your pre-created demo shop in Merchant.", "Create a test payment link from a sandbox workspace.", "Check the sale and refund states without moving real funds."] },
   { id: "restaurant", title: "Restaurant", summary: "Follow an order from POS to the kitchen.",
-    steps: ["Use the demo branch, table and menu in your own sandbox shop.", "Send a dummy order to the kitchen and mark it ready.", "Return to the register and check the order and test receipt."] },
+    steps: ["Open the waiter workspace as the owner and choose Create test waiter.", "Open the waiter in a new tab. Open the kitchen display from your owner tab and start the screen.", "Send a demo order, mark it ready in the kitchen, then close the sale at the POS register."] },
   { id: "developer", title: "Developer", summary: "Explore the API and test event workflows.",
     steps: ["Open the API reference to explore available operations.", "Use your own sandbox workspace for test keys and webhooks.", "Avoid real payment data and use an HTTPS endpoint you control."] },
 ] as const;
