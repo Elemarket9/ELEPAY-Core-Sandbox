@@ -128,7 +128,7 @@ class SandboxPasswordAccounts {
                 .param("subject", actor.subject()).query(UUID.class).optional()
                 .orElseThrow(() -> ApiException.forbidden("Only a sandbox tester can request test credit"));
         String reference = "TEST-CREDIT-" + wallet;
-        ledger.openSystem(DEMO_FUNDING, "sandbox_demo_funding", Ledger.GHS, true);
+        ledger.openSystem(DEMO_FUNDING, "clearing", Ledger.GHS, true);
         var posting = ledger.post(Ledger.Posting.of("sandbox-demo-funding", wallet.toString(), "sandbox_demo_credit", List.of(
                 Ledger.Leg.debit(DEMO_FUNDING, TEST_CREDIT),
                 Ledger.Leg.credit(Ledger.code("customer", wallet, "available", Ledger.GHS), TEST_CREDIT)))
