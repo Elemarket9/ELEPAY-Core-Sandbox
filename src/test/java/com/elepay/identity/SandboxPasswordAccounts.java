@@ -107,6 +107,50 @@ class SandboxPasswordAccounts {
                 .body(new Session(username, auth.mintSandboxPasswordSession(id), merchantCode));
     }
 
+    record AssignWaiter(UUID merchantId, UUID branchId, String username) {}
+
+    @PostMapping("/v1/auth/sandbox/waiter")
+    @Transactional
+    public java.util.Map<String, String> assignWaiter(@RequestBody AssignWaiter req) {
+        if (!NativeAuthService.sandboxPasswordEnabled(env)) {
+            throw ApiException.forbidden("Sandbox password access is not enabled");
+        }
+        var actor = Actor.current();
+        actor.requireUser();
+        String username = req.username() == null ? "" : req.username().strip().toLowerCase(Locale.ROOT);
+        if (req.merchantId() == null || req.branchId() == null || !USERNAME.matcher(username).matches()) {
+            throw ApiException.badRequest("invalid_assignment", "Choose a demo branch and a valid tester username");
+        }
+        if (java.util.Objects.equals(actor.subject(), username + "@tester.elepay.invalid")) {
+            throw ApiException.badRequest("different_tester_required", "Use a different sandbox tester account");
+        }
+        boolean owned = db.sql("""
+                SELECT EXISTS (
+                    SELECT 1 FROM merchant m JOIN auth_account a ON a.id=m.id AND a.email=m.created_by
+                    JOIN merchant_member mm ON mm.merchant_id=m.id AND mm.subject=a.email AND mm.role='owner'
+                    JOIN merchant_branch b ON b.merchant_id=m.id AND b.active
+                    WHERE m.id=:merchant AND b.id=:branch AND a.email=:caller AND a.phone LIKE 'sandbox:%'
+                )""")
+                .param("merchant",req.merchantId()).param("branch",req.branchId()).param("caller",actor.subject())
+                .query(Boolean.class).single();
+        if (!owned) throw ApiException.forbidden("Only the demo shop owner may assign a waiter");
+        String target = username + "@tester.elepay.invalid";
+        int written = db.sql("""
+                INSERT INTO merchant_member(merchant_id,subject,role,branch_id)
+                SELECT :merchant,email,'waiter',:branch FROM auth_account
+                 WHERE email=:tester AND phone LIKE 'sandbox:%' AND roles='user' AND status='active'
+                ON CONFLICT (merchant_id,subject) DO UPDATE SET branch_id=EXCLUDED.branch_id
+                 WHERE merchant_member.role='waiter'""")
+                .param("merchant",req.merchantId()).param("branch",req.branchId()).param("tester",target).update();
+        if (written != 1) throw ApiException.conflict("waiter_unavailable", "Create a separate sandbox tester before assigning a waiter");
+        db.sql("""
+                UPDATE restaurant_table SET branch_id=:branch, waiter_branch_id=:branch
+                 WHERE merchant_id=:merchant AND table_number='Demo 1' AND current_order_id IS NULL
+                   AND branch_id IS NULL AND waiter_branch_id IS NULL""")
+                .param("merchant",req.merchantId()).param("branch",req.branchId()).update();
+        return java.util.Map.of("status","assigned");
+    }
+
     private void provision(UUID id, String subject) {
         // 000 is a non-routable placeholder in this test-only database, never sent to a real rail.
         boolean created = false;
@@ -130,15 +174,18 @@ class SandboxPasswordAccounts {
         if (!created) throw new IllegalStateException("Could not allocate a sandbox shop");
         db.sql("INSERT INTO merchant_member (merchant_id,subject,role) VALUES (:id,:subject,'owner')")
                 .param("id",id).param("subject",subject).update();
+        var branch = UUID.randomUUID();
         db.sql("INSERT INTO merchant_branch (id,merchant_id,name) VALUES (:bid,:id,'Demo branch')")
-                .param("bid",UUID.randomUUID()).param("id",id).update();
+                .param("bid",branch).param("id",id).update();
+        db.sql("INSERT INTO restaurant_kitchen_station(id,merchant_id,branch_id,name,is_default) VALUES (:id,:m,:b,'Kitchen',true)")
+                .param("id",UUID.randomUUID()).param("m",id).param("b",branch).update();
         var section = UUID.randomUUID();
         db.sql("INSERT INTO restaurant_floor_plan(id,merchant_id,name) VALUES (:sec,:id,'Demo dining room')")
                 .param("sec",section).param("id",id).update();
         db.sql("""
-                INSERT INTO restaurant_table(id,merchant_id,section_id,table_number)
-                VALUES (:table,:id,:sec,'Demo 1')""")
-                .param("table",UUID.randomUUID()).param("id",id).param("sec",section).update();
+                INSERT INTO restaurant_table(id,merchant_id,section_id,table_number,branch_id,waiter_branch_id)
+                VALUES (:table,:id,:sec,'Demo 1',:branch,:branch)""")
+                .param("table",UUID.randomUUID()).param("id",id).param("sec",section).param("branch",branch).update();
         for (int n = 0; n < 2; n++) {
             var product = UUID.randomUUID();
             String name = n == 0 ? "Demo jollof" : "Demo juice";
