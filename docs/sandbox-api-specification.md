@@ -1,0 +1,66 @@
+# ELEPAY Core sandbox API: checkout, allocations and POS split bills
+
+**Base URL:** `https://elepay.elevoratrading.com` · **API prefix:** `/v1` · **Amounts:** integer GHS pesewas (250 = GH₵2.50). This is a simulation environment, not ELEPAY IPN or live processing.
+
+- [Machine-readable OpenAPI JSON](https://elepay.elevoratrading.com/v3/api-docs)
+- [Authenticated sandbox API Explorer](https://elepay.elevoratrading.com/developer?view=API%20Explorer)
+- [Browser guide and test payment fixtures](sandbox-web-developers.md)
+- [Merchant API reference](merchant-api.md) · [Wallet API](wallet-api.md)
+
+## Credentials, retries and errors
+
+- Use a demo merchant owner session for the browser API Explorer. Its response pane shows real sandbox API responses. For a backend integration use an authorized bearer token or a scoped sandbox merchant API key in `X-Elepay-Api-Key`; create one in Developer → API Keys → Test / Sandbox. Do not put keys or signing secrets in frontend code. A publishable key is not a finance or refund credential.
+- Use JSON (`Content-Type: application/json`) for JSON writes. Send a unique `Idempotency-Key` on checkout creation, payment, refund and POS split tender. Persist it with your order; on a lost response retry with the **same body and key**. Use a new key for a genuinely different operation.
+- Read response bodies as well as HTTP status. A typical error has `status`, `code` and `detail`. 400 means invalid input; 401 means authenticate; 403 means denied; 404 can mean the resource is not visible to the current merchant; 409 means conflict or an already-pending operation; 429 means pause before retrying. Never turn an ambiguous payment into a new charge before querying status.
+- When request signing is required, use the active environment's signing configuration and the SDK samples in Developer → SDK Snippets. Signing secrets stay server-side; do not reuse a nonce or reserialize a body after signing it.
+
+## Hosted checkout API
+
+| Operation | HTTP route | Request and result |
+| --- | --- | --- |
+| Own demo merchant, without key | POST `/v1/public/merchant-codes/{code}/checkouts` | `{"amount":250}` → `reference`, `merchant`, `payUrl`. |
+| Merchant checkout, with collect access | POST `/v1/merchants/{merchantId}/checkouts` | `amount` **or** `allocations`, optional `description`, `orderReference`, `expiresInMinutes` (1–10080, default 60), `branchId`, `payerPhone`. Returns `reference`, `status`, `subtotal`, `payUrl`, `expiresAt`, optional `orderReference`. |
+| Fetch checkout | GET `/v1/public/checkouts/{reference}` | Read the amount, allocation lines and available methods. |
+| Start a payment | POST `/v1/public/checkouts/{reference}/pay` | `{"method":"momo","phone":"0240000000","network":"mtn"}`, `{"method":"card"}`, or `{"method":"ghqr"}`. Follow `redirectUrl` when returned. The card simulator uses fixed approve/decline buttons; there is no PAN or CVV API. |
+| Pay with wallet | POST `/v1/checkouts/{reference}/pay/wallet` | Signed-in test customer with sufficient balance; no JSON body. |
+| Read payment state | GET `/v1/public/checkouts/{reference}/status` | `reference`, `status`, `method`, `subtotal`, `fee`, `total`, and when applicable `attemptId`, `railStatus`, `redirectUrl`, `message`. Treat only `status=paid` as paid. `status=open` with `railStatus=failed` means the attempt failed, not that the checkout was paid. |
+| Read merchant allocation ledger view | GET `/v1/merchants/{merchantId}/transactions` | Rows by checkout reference and line: gross, fees, net, refunded, pending, settled, and status. Read as the entitled merchant. |
+| Refund an allocation | POST `/v1/merchants/{merchantId}/checkouts/{reference}/allocations/{line}/refunds` | `{"amount":100,"reason":"Sandbox partial refund"}`; use the actual line number from merchant transaction readback. Requires refund permission. |
+| Read aggregate balances | GET `/v1/merchants/{merchantId}/balances` | Separate `pending`, `available`, `reserved`. A paid checkout is not necessarily settled to available, and available is not payout confirmation. |
+
+### Example: two allocation lines, one charge
+
+In **Developer → API Explorer → Create Checkout Session**, copy your Demo Shop UUID from the displayed endpoint. Paste the following JSON with that UUID substituted in both places. Do not also include a top-level `amount`. The maximum is 50 allocation lines; each has a positive amount and `kind` of `sale` or `delivery`.
+
+```json
+{
+  "description": "Sandbox allocation example",
+  "allocations": [
+    {"merchantId":"YOUR_DEMO_SHOP_UUID","kind":"sale","amount":375,"description":"Item A"},
+    {"merchantId":"YOUR_DEMO_SHOP_UUID","kind":"sale","amount":625,"description":"Item B"}
+  ]
+}
+```
+
+Expected subtotal: `1000` (GH₵10). Open `payUrl` with a separately signed-in test buyer, pay once, then match the two lines and one checkout reference in the merchant's transaction list. Refund one line and check the other hasn't changed. To test **different merchants**, an approved marketplace collector needs active seller relationships; independently self-registered demo shops aren't an approved marketplace. Marketplace delivery confirmation may gate settlement. Do not assume a successful same-merchant split proves cross-merchant settlement.
+
+## Restaurant: splitting what guests owe
+
+POS split bills are **not** checkout allocations. They split one restaurant order into separate guest balances, by even shares, seats, or assigned items.
+
+| Operation | HTTP route |
+| --- | --- |
+| Read sub-bills and balances | GET `/v1/pos/orders/{orderId}/splits` |
+| Even split | POST `/v1/pos/orders/{orderId}/splits/even?count=2` |
+| Split assigned seats | POST `/v1/pos/orders/{orderId}/splits/seats` |
+| Split item groups | POST `/v1/pos/orders/{orderId}/splits/items` with `{"groups":[{"label":"Guest A","itemIds":["POS_ORDER_ITEM_UUID"]}]}`; include all allocated groups. |
+| Pay a particular sub-bill | POST `/v1/pos/orders/{orderId}/splits/{splitKey}/pay` with a unique `Idempotency-Key`, the exact returned split key, and e.g. `{"tenderType":"CASH","amountPesewas":500}`. Cash on a registered till requires its active shift. |
+| Read the parent order | GET `/v1/pos/orders/{orderId}` |
+| Generate the completed receipt | POST `/v1/pos/orders/{orderId}/receipt` after the parent is paid. |
+
+For browser testing: open a branch till and cashier shift; add products; expand **Split Bill**; build the plan; pay one sub-bill and verify that the parent remains partially paid. Pay the second and verify the paid parent, completed receipt, and the cash shift total. For uneven totals, the actual returned split values win over client arithmetic.
+
+## Events and deeper checks
+
+- For sandbox webhooks use a public HTTPS receiver you control. Verify `Elepay-Signature` against the raw request body and deduplicate `Elepay-Event-Id`. Use `GET /v1/merchants/{merchantId}/events?after={sequence}` for event recovery; a browser callback alone isn't the payment system of record.
+- Test happy path, an explicit decline, a duplicate submit, page reload, a one-line refund, and a payment that is still processing. Save the checkout reference, allocation line or split key, status and elapsed time. Do not record secrets, real payment details or personally identifying test data.
