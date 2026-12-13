@@ -1,3 +1,4 @@
+import { SandboxHome } from "./SandboxHome";
 import { lazy, StrictMode, Suspense, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Checkout, StartFromLink } from "./Checkout";
@@ -144,6 +145,7 @@ function SignedIn({
 
 function App() {
   const path = window.location.pathname;
+  const sandboxLaunch = import.meta.env.VITE_ELEPAY_SANDBOX_LAUNCH === "true";
   const [callbackDone, setCallbackDone] = useState(false);
   const [callbackError, setCallbackError] = useState<string | null>(null);
   const [sessionProfile, setSessionProfile] = useState<CallerProfile | null>(null);
@@ -200,6 +202,8 @@ function App() {
   if ((m = path.match(/^\/pay\/m\/(\d{6})$/))) return <StartFromLink code={m[1]} />;
   if ((m = path.match(/^\/pay\/([\w-]+)$/))) return <Checkout reference={m[1]} />;
 
+  if (sandboxLaunch && path === "/") return <SandboxHome />;
+
   // Kitchen screens run full-screen on tablets, without the site header.
   if (path.startsWith("/kitchen")) return <Suspense fallback={null}><Kitchen /></Suspense>;
 
@@ -217,7 +221,7 @@ function App() {
         <a href="/merchant" className={navItemClass("/merchant")}>Merchant</a>
         <a href="/kitchen" className={navItemClass("/kitchen")}>Kitchen</a>
         <a href="/developer" className={navItemClass("/developer")}>Developer</a>
-        <a href="/ops" className={navItemClass("/ops")}>Operations</a>
+        {(!sandboxLaunch || sessionProfile?.isOps || path.startsWith("/ops")) && <a href="/ops" className={navItemClass("/ops")}>Operations</a>}
         {sessionProfile && (
           <span className="small" style={{ opacity: 0.85, padding: "0 0.4rem" }}>
             {sessionProfile.subject} ({sessionProfile.primaryRole})
