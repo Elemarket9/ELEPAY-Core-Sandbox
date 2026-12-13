@@ -1,4 +1,4 @@
-.sb-wrap{min-height:100vh;background:#f0f7f2;color:#123326;font:16px/1.5 system-ui,sans-serif}
+.sb-wrap{min-height:100vh;background:#f0f7f2;color:#123326;font:16px/1.5 var(--font-sans,system-ui),sans-serif}
 .sb-top,.sb-main{max-width:1140px;margin:auto;padding:16px clamp(16px,4vw,42px)}
 .sb-top{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid #d6e6dc}
 .sb-brand{font-size:20px;font-weight:850;color:#123326;text-decoration:none;display:flex;align-items:center;gap:8px}
