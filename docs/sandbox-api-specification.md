@@ -70,3 +70,12 @@ For browser testing: open a branch till and cashier shift; add products; expand 
 - Hosted test card approved and returned a receipt for `4242`; `0002` returned a failure banner without a receipt. Simulated MoMo succeeded with `0240000000` and stayed unpaid with `0240000001`.
 - One GH₵10 wallet checkout had two allocations for the same Demo Shop: GH₵3.75 and GH₵6.25. Reopening retained the paid receipt. A GH₵1.25 refund updated only the first line. Transaction rows were pending settlement at verification; cross-merchant delivery and payout were not tested in this run.
 - POS even split rounded GH₵33.03 to GH₵16.52 + GH₵16.51. Item and seat splits both charged GH₵25.00 + GH₵8.00, showing GH₵8.00 still due after the first tender. Each completed with a receipt and GH₵0.00 drawer discrepancy.
+
+## Cross-merchant verification in an isolated sandbox (13 December 2026)
+
+This rerun used real Chrome, the Core frontend/backend and PostgreSQL, on an isolated sandbox instance of the same build. An operator approved a test marketplace, two sellers and a delivery partner; all three relationships were invited and accepted through the APIs. It was not a run on the public host.
+
+- A single GH₵75 checkout allocated GH₵40, GH₵25 and GH₵10 to the two sellers and the delivery partner. Wallet, simulated card and simulated MoMo each produced a browser receipt and credited the correct separate pending balances. Reopening the wallet checkout preserved the same receipt. Each participant browser saw only its own line.
+- Seller B refunded GH₵5 from its browser. The buyer wallet went from GH₵25 to GH₵30, seller A and delivery were unchanged, and the marketplace commission was adjusted from GH₵3.25 to GH₵3.00. Delivering line A first released only that line; the other proceeds stayed held until their own delivery confirmation.
+- Final settled amounts were GH₵37.20 seller A, GH₵18.80 seller B, GH₵10.00 delivery, GH₵3.00 marketplace, and GH₵1.00 Core fees. Together with the GH₵5.00 refund these reconcile to GH₵75.00.
+- Seller A requested a GH₵10.00 withdrawal in Chrome. Replaying that request returned the same payout; the simulated rail finished `succeeded` and released the reserve. Seller A's remaining available balance was GH₵27.20. This was not a bank or network payout.
