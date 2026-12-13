@@ -75,6 +75,7 @@ export function SandboxHome() {
       <a href="/" className="sb-brand" aria-label="ELEPAY Core home"><BrandMark size={30} /> ELEPAY <span>CORE</span></a>
       <nav aria-label="Main navigation" className="ep-nav">
         <a href="#about-elepay-core">Platform</a>
+        <a href="#elepay-readme">README</a>
         <a href="#product-tour">Product tour</a>
         <a href="#developer-resources">Developers</a>
       </nav>
@@ -88,7 +89,7 @@ export function SandboxHome() {
           <p className="ep-lead">Accept mobile money and cards, run in-person sales, and reconcile what each seller is owed. All with one Ghana-built payment gateway.</p>
           <div className="ep-actions">
             <a href="#sandbox-testing" className="ep-primary">Explore the sandbox <LinkArrow /></a>
-            <a href="#developer-resources" className="ep-secondary">Developer resources <LinkArrow diagonal /></a>
+            <a href="#elepay-readme" className="ep-secondary">Read about ELEPAY <LinkArrow /></a>
           </div>
           <p className="ep-test-note">Public test environment. No real money moves.</p>
         </div>
@@ -122,6 +123,19 @@ export function SandboxHome() {
           <article><IconUtensils size={23} /><h3>Run in-person sales</h3><p>Connect the register, waiter and kitchen display so the same order follows every step.</p></article>
           <article><IconArrowLeftRight size={23} /><h3>Track the money</h3><p>See refunds, wallet activity and split settlements without losing track of the original sale.</p></article>
         </div>
+      </section>
+      <section className="ep-readme" id="elepay-readme" aria-labelledby="ep-readme-title">
+        <div className="ep-section-intro">
+          <p className="sb-kicker">ELEPAY Core README</p>
+          <h2 id="ep-readme-title">What ELEPAY Core does</h2>
+          <p>ELEPAY Core is a Ghana-built payment gateway and merchant platform for businesses, marketplaces, restaurants and developers. It joins online checkout and in-person sales to the records businesses use to reconcile payments.</p>
+        </div>
+        <dl className="ep-readme-list">
+          <div><dt>Payments</dt><dd>Create payment links, test card and mobile money checkout, and follow a payment through to its receipt or refund.</dd></div>
+          <div><dt>Merchant operations</dt><dd>Explore orders, inventory, invoices and payouts. Marketplaces can test how one checkout is split across sellers and delivery.</dd></div>
+          <div><dt>Restaurants and wallets</dt><dd>Send an order from the waiter to the kitchen and close it at the register. Use the wallet to try a transfer between test accounts.</dd></div>
+          <div><dt>Sandbox access</dt><dd>Choose a workflow and create a test account to get a demo workspace. No app download, email or OTP is required. Use fictional data; the sandbox moves no real money.</dd></div>
+        </dl>
       </section>
       <section className="ep-tour" id="product-tour" aria-labelledby="ep-tour-title">
         <div className="ep-section-intro">
@@ -164,7 +178,7 @@ export function SandboxHome() {
           <ul className="sb-guide-links">
             {selected === "developer" && <>
               {target.href !== "/v3/api-docs" && <li><a href="/v3/api-docs">Open API reference <span className="sb-link-format">JSON</span></a></li>}
-              <li><a href="https://github.com/Elemarket9/ELEPAY-Core-Sandbox/blob/sandbox/kitchen-account-scope/docs/sandbox-web-developers.md">Developer guide and test payment fixtures</a></li>
+              <li><a href="#developer-quickstart">Developer guide and test payment fixtures</a></li>
             </>}
             {selected === "restaurant" && <>
               {target.href !== "/merchant/waiter" && <li><a href="/merchant/waiter">Open waiter workspace</a></li>}
@@ -220,16 +234,27 @@ export function SandboxHome() {
       <section className="ep-developers" id="developer-resources" aria-labelledby="ep-dev-title">
         <IconKey size={24} />
         <div><p className="sb-kicker">For developers</p><h2 id="ep-dev-title">Build your first integration.</h2>
-          <p>Start with the quickstart and test card or mobile money details. Use the OpenAPI schema to explore available endpoints.</p></div>
+          <p>Use the public API schema for supported endpoints and the quickstart below to run a first test.</p></div>
         <div className="ep-doc-links">
-          <a href="https://github.com/Elemarket9/ELEPAY-Core-Sandbox/blob/sandbox/kitchen-account-scope/docs/sandbox-web-developers.md">Quickstart and test fixtures <LinkArrow diagonal /></a>
           <a href="/v3/api-docs">OpenAPI schema <LinkArrow diagonal /></a>
+        </div>
+        <div className="ep-quickstart" id="developer-quickstart">
+          <h3>Quickstart and test fixtures</h3>
+          <ol>
+            <li>Choose <strong>API explorer</strong> under Testing features, then create or sign in to a sandbox account.</li>
+            <li>Use <strong>Test keys</strong> in your developer workspace if the endpoint requires credentials. Keep secret test keys on your server.</li>
+            <li>Choose <strong>Collect a test payment</strong> to create a checkout link. Open it in a new tab and try a success and decline, using a fresh checkout link for each scenario.</li>
+          </ol>
+          <dl className="ep-readme-list">
+            <div><dt>Test card</dt><dd>Select <strong>Approve test card ending 4242</strong> or <strong>Decline test card ending 0002</strong> on the hosted test page.</dd></div>
+            <div><dt>Test mobile money</dt><dd>Choose MTN MoMo. Use <code>0240000000</code> for success and <code>0240000001</code> for decline. No real MoMo prompt is sent.</dd></div>
+          </dl>
         </div>
       </section>
       <footer className="ep-footer">
         <a href="/" className="sb-brand"><BrandMark size={24} /> ELEPAY <span>CORE</span></a>
         <p>Public sandbox. Never enter real customer or payment details.</p>
-        <a href="https://github.com/Elemarket9/ELEPAY-Core-Sandbox/blob/sandbox/kitchen-account-scope/README.md">Project README <LinkArrow diagonal /></a>
+        <a href="#elepay-readme">ELEPAY README <LinkArrow /></a>
       </footer>
     </main>
   </div>;
