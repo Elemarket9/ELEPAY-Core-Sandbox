@@ -25,6 +25,8 @@ The hosted card page has fixed buttons, not a card-number field. Never type thes
 
 ## API and browser integration
 
+Start with the [sandbox API specification](sandbox-api-specification.md) for request/response fields, allocation payloads, split bill endpoints, and retry and settlement rules.
+
 - [Interactive API Explorer](https://elepay.elevoratrading.com/developer?view=API%20Explorer), [OpenAPI](https://elepay.elevoratrading.com/v3/api-docs), [merchant endpoints](merchant-api.md), [wallet endpoints](wallet-api.md).
 - Use **Developer → API Keys → Test / Sandbox**. Give keys only the scopes they need. Keep secret and signing keys on your backend, never in frontend JavaScript. For a direct browser journey, redirect to the hosted checkout instead of sending a merchant secret to the client.
 - Amounts in API bodies are integer pesewas: GH₵2.50 is `250`. Use an `Idempotency-Key` per intended operation; repeat it with the same request only for a retry, never to start a different payment.
