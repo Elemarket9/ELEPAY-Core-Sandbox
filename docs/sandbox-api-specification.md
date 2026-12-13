@@ -79,3 +79,12 @@ This rerun used real Chrome, the Core frontend/backend and PostgreSQL, on an iso
 - Seller B refunded GH₵5 from its browser. The buyer wallet went from GH₵25 to GH₵30, seller A and delivery were unchanged, and the marketplace commission was adjusted from GH₵3.25 to GH₵3.00. Delivering line A first released only that line; the other proceeds stayed held until their own delivery confirmation.
 - Final settled amounts were GH₵37.20 seller A, GH₵18.80 seller B, GH₵10.00 delivery, GH₵3.00 marketplace, and GH₵1.00 Core fees. Together with the GH₵5.00 refund these reconcile to GH₵75.00.
 - Seller A requested a GH₵10.00 withdrawal in Chrome. Replaying that request returned the same payout; the simulated rail finished `succeeded` and released the reserve. Seller A's remaining available balance was GH₵27.20. This was not a bank or network payout.
+
+## Cross-merchant Chrome verification on the public Core sandbox (13 December 2026)
+
+A sandbox marketplace, two independent seller accounts, a delivery account and a separate buyer were used. The seller and delivery relationships were invited and accepted through the APIs. The configured fees and settlement delay applied only to the four test merchants.
+
+- Wallet, test card and simulated MoMo each paid a GH₵75 checkout split across both sellers and delivery. Each produced one receipt and the expected pending balances. The wallet receipt persisted after reload. The three participant browser sessions each showed only their own allocation.
+- Seller B refunded GH₵5 in its merchant dashboard. The buyer wallet rose from GH₵25 to GH₵30; Seller A and delivery balances were unchanged. Confirming line A released only that line; the other proceeds remained held until their own delivery confirmation. Each participant could see its own settlement entry.
+- The wallet checkout reconciled: GH₵37.20 to Seller A, GH₵18.80 to Seller B, GH₵10.00 to delivery, GH₵3.00 to the marketplace, GH₵1.00 in Core fees and GH₵5.00 refunded.
+- The hosted payout endpoint rejected a GH₵10.00 simulated MoMo withdrawal during the destination’s normal 24-hour cooling period (`403 destination_cooling_off_active`). No payout was created and no balance was reserved. This confirms the guard on the public host, not terminal payout success. The isolated run above separately verified terminal simulated payout and replay.
