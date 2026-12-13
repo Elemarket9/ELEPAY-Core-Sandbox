@@ -175,6 +175,7 @@ public class NativeAuthService {
         }
         String email = normalizeEmail(rawEmail);
         String phone = normalizePhone(rawPhone);
+        if (email.endsWith("@tester.elepay.invalid")) throw ApiException.badRequest("invalid_email", "Enter a valid email address");
         validatePassword(password);
 
         Integer existing = db.sql("SELECT COUNT(*) FROM auth_account WHERE email = :email OR phone = :phone")
@@ -208,6 +209,7 @@ public class NativeAuthService {
         AccountRow account = findByIdentifier(rawIdentifier)
                 .orElseThrow(() -> ApiException.unauthorized("Invalid email/phone or password"));
 
+        if (account.phone().startsWith("sandbox:")) throw ApiException.unauthorized("Use the sandbox sign-in page");
         if (isAccountBlocked(account.status())) {
             throw ApiException.forbidden("This account is suspended. Contact ELEPAY support.");
         }
@@ -484,7 +486,7 @@ public class NativeAuthService {
                     "***", "****", challengeTtlMinutes * 60, false, false);
         }
         AccountRow account = opt.get();
-        if (isAccountBlocked(account.status())) {
+        if (account.phone().startsWith("sandbox:") || isAccountBlocked(account.status())) {
             return new ChallengeResponse(
                     UUID.randomUUID(), "reset_password", List.of("email", "sms"),
                     "***", "****", challengeTtlMinutes * 60, false, false);
@@ -709,6 +711,26 @@ public class NativeAuthService {
                 challengeTtlMinutes * 60, false, false);
     }
 
+    static boolean sandboxPasswordEnabled(Environment env) {
+        if (env == null || !env.matchesProfiles("sandbox & !prod & !production & !pilot")
+                || !env.getProperty("elepay.rails.sandbox.enabled", Boolean.class, false)
+                || !env.getProperty("elepay.sandbox.password-accounts-enabled", Boolean.class, false)) return false;
+        String mode = env.getProperty("elepay.environment", "").trim();
+        return mode.isEmpty() || mode.equalsIgnoreCase("sandbox");
+    }
+
+    String mintSandboxPasswordSession(UUID id) {
+        if (!sandboxPasswordEnabled(env) || jwtSigningSecret.getBytes(StandardCharsets.UTF_8).length < 32) {
+            throw ApiException.forbidden("Sandbox password access is not enabled");
+        }
+        AccountRow account = findById(id);
+        if (!"active".equals(account.status()) || !"user".equals(account.roles())
+                || !account.phone().startsWith("sandbox:") || !account.email().endsWith("@tester.elepay.invalid")) {
+            throw ApiException.forbidden("This account is not a sandbox tester");
+        }
+        return mintJwt(account, List.of("user"), List.of("sandbox_pwd"));
+    }
+
     private String mintJwt(AccountRow account, List<String> roles, List<String> amr) {
         byte[] secret = resolveSigningSecret();
         try {
@@ -732,8 +754,8 @@ public class NativeAuthService {
                     .claim("name", account.fullName())
                     .claim("email", account.email())
                     .claim("phone_number", account.phone())
-                    .claim("email_verified", true)
-                    .claim("phone_number_verified", true)
+                    .claim("email_verified", !amr.contains("sandbox_pwd"))
+                    .claim("phone_number_verified", !amr.contains("sandbox_pwd"))
                     .claim("roles", roles)
                     .claim("amr", amr)
                     .issueTime(Date.from(now))
