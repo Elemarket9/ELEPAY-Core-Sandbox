@@ -1,0 +1,12 @@
+.ep-restaurant-branch { color: var(--muted); }
+.ep-restaurant-steps { display: grid; gap: 12px; grid-template-columns: repeat(3,minmax(0,1fr)); }
+.ep-restaurant-steps > section { min-width: 0; margin: 0; }
+.ep-restaurant-steps h2 { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 1.1rem; }
+.ep-restaurant-steps h2 span { display: inline-grid; place-items: center; border-radius: 50%; width: 25px; height: 25px; flex-shrink: 0; background: var(--green-soft); color: var(--green-deep); font-size: .8rem; }
+.ep-restaurant-steps p { color: var(--muted); margin: 0 0 10px; }
+.ep-restaurant-steps .ep-restaurant-action { display: inline-flex; min-height: 44px; align-items: center; color: white; background: var(--green); border-radius: var(--radius-sm); padding: 7px 12px; font-weight: 750; text-decoration: none; }
+.ep-restaurant-steps .ep-restaurant-action:hover { background: var(--green-hover); }
+.ep-restaurant-steps summary { cursor: pointer; text-underline-offset: 3px; color: var(--green-deep); font-size: .85rem; margin-top: 12px; }
+.ep-restaurant-steps details p { margin-top: 8px; }
+.ep-restaurant-steps dd { margin: 0 0 7px; overflow-wrap: anywhere; }
+@media (max-width: 780px) { .ep-restaurant-steps { grid-template-columns: 1fr; } }

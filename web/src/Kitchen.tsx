@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, newKey } from "./api";
 import { getToken } from "./auth";
 import { config } from "./config";
+import { sandboxWeb } from "./sandboxNavigation";
 import { kitchenClient, learnServerTime, loadDevice, pairDevice, saveDevice, type DeviceCredential, type KitchenCall } from "./kds/device";
 import {
   applySync, backoff, bump, cancel, elapsed, groupByCourse, groupByLane, hasAutoReadyAtStation,
@@ -40,7 +41,10 @@ export function Kitchen() {
     }
     return saved;
   });
+  const params = new URLSearchParams(window.location.search);
+  const demoMerchant = sandboxWeb && params.get("demo") === "1" ? params.get("shop") : null;
   const [started, setStarted] = useState(false);
+  const [allowQuickSetup, setAllowQuickSetup] = useState(true);
   const client = useMemo(() => kitchenClient(device), [device]);
   useEffect(() => {
     if (device) return;
@@ -86,7 +90,7 @@ export function Kitchen() {
   const setupKey = kitchenSetupKey(!!device, staffScope);
   const changeStation = () => {
     try { if (setupKey) store()?.removeItem(setupKey); } catch { /* ignore */ }
-    setSetup(null); setStarted(false);
+    setSetup(null); setStarted(false); setAllowQuickSetup(false);
   };
   const unpair = () => {
     saveDevice(null); setDevice(null);
@@ -104,7 +108,12 @@ export function Kitchen() {
       setSetup(null);
     }
   }} />;
-  if (!setup) return <SetupScreen client={client} device={device} onDone={(s) => { try { if (setupKey) store()?.setItem(setupKey, JSON.stringify(s)); } catch { /* ignore */ } setSetup(s); }} />;
+  if (!setup || (!device && allowQuickSetup && demoMerchant && setup.merchantId !== demoMerchant)) {
+    return <SetupScreen client={client} device={device} demoMerchant={allowQuickSetup ? demoMerchant : null} onDone={(s) => {
+      try { if (setupKey) store()?.setItem(setupKey, JSON.stringify(s)); } catch { /* ignore */ }
+      setAllowQuickSetup(false); setSetup(s);
+    }} />;
+  }
   if (!started) {
     return (
       <main className="kitchen-start">
@@ -125,6 +134,7 @@ export function Kitchen() {
             <button className="link" onClick={changeStation}>
               Change station
             </button>
+            {demoMerchant && !device && <a className="small" href="/merchant/waiter">Restaurant setup</a>}
             {device && (
               <span className="small" style={{ color: "#9cb0a7" }}>
                 Paired: {device.merchantName} · <button className="link" onClick={unpair}>Unpair</button>
@@ -183,7 +193,7 @@ function PairScreen({ onPaired }: { onPaired: (d: DeviceCredential) => void }) {
   );
 }
 
-function SetupScreen({ client, device, onDone }: { client: KitchenCall; device: DeviceCredential | null; onDone: (s: Setup) => void }) {
+function SetupScreen({ client, device, demoMerchant, onDone }: { client: KitchenCall; device: DeviceCredential | null; demoMerchant: string | null; onDone: (s: Setup) => void }) {
   const [merchants, setMerchants] = useState<MerchantView[]>([]);
   const [merchantId, setMerchantId] = useState("");
   const [stationList, setStationList] = useState<{ merchantId: string; items: Station[] } | null>(null);
@@ -196,9 +206,15 @@ function SetupScreen({ client, device, onDone }: { client: KitchenCall; device: 
       setMerchantId(device.merchantId);
       return;
     }
-    client<MerchantView[]>("/v1/merchants").then((m) => { setMerchants(m); if (m[0]) setMerchantId(m[0].id); })
-      .catch((e) => setError(e instanceof ApiError && e.status === 401 ? "Sign in first, then come back to /kitchen." : String(e.message ?? e)));
-  }, [client, device]);
+    let cancelled = false;
+    client<MerchantView[]>("/v1/merchants").then((m) => {
+      if (cancelled) return;
+      setMerchants(m);
+      const requested = m.find(v => v.id === demoMerchant && v.role === "owner");
+      if (requested || m[0]) setMerchantId((requested ?? m[0]).id);
+    }).catch((e) => { if (!cancelled) setError(e instanceof ApiError && e.status === 401 ? "Sign in first, then come back to /kitchen." : String(e.message ?? e)); });
+    return () => { cancelled = true; };
+  }, [client, device, demoMerchant]);
   useEffect(() => {
     if (!merchantId) return;
     let cancelled = false;
@@ -209,6 +225,12 @@ function SetupScreen({ client, device, onDone }: { client: KitchenCall; device: 
   }, [merchantId, client]);
 
   const merchant = merchants.find((m) => m.id === merchantId);
+  const soleStation = stations.length === 1 ? stations[0] : undefined;
+  useEffect(() => {
+    if (device || !demoMerchant || merchant?.id !== demoMerchant || merchant.role !== "owner" || !soleStation) return;
+    onDone({merchantId: merchant.id, merchantName: merchant.tradingName, stationId: soleStation.id,
+      stationName: soleStation.name, hasPrinter: !!soleStation.printerAddress});
+  }, [demoMerchant, device, merchant, onDone, soleStation]);
   return (
     <main className="kitchen-start">
       <div className="kitchen-start-card">
