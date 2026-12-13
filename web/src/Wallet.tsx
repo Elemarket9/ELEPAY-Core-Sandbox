@@ -1,3 +1,4 @@
+import { sandboxView } from "./sandboxNavigation";
 import { useEffect, useState } from "react";
 import { api, ApiError, newKey } from "./api";
 import { config } from "./config";
@@ -23,7 +24,7 @@ export function Wallet() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [moduleDisabled, setModuleDisabled] = useState(false);
-  const [activeTab, setActiveTab] = useState<(typeof WALLET_TABS)[number]>("Send Money");
+  const [activeTab, setActiveTab] = useState<(typeof WALLET_TABS)[number]>(() => sandboxView(WALLET_TABS, "Send Money"));
 
   async function load() {
     setError(null);
