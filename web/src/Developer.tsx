@@ -1,3 +1,4 @@
+import { sandboxView } from "./sandboxNavigation";
 import { useEffect, useState } from "react";
 import { api, newKey } from "./api";
 
@@ -52,7 +53,7 @@ const DEV_TABS = ["API Keys", "Webhooks", "Delivery Logs & Replay", "API Explore
 export function DeveloperPortal() {
   const [merchants, setMerchants] = useState<MerchantView[]>([]);
   const [currentMerchantId, setCurrentMerchantId] = useState<string | null>(null);
-  const [tab, setTab] = useState<(typeof DEV_TABS)[number]>("API Keys");
+  const [tab, setTab] = useState<(typeof DEV_TABS)[number]>(() => sandboxView(DEV_TABS, "API Keys"));
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
