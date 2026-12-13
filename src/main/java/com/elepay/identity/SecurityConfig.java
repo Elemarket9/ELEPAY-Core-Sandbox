@@ -181,6 +181,9 @@ class SecurityConfig {
                 .authorizeHttpRequests(auth -> {
                     if (NativeAuthService.sandboxPasswordEnabled(env)) {
                         auth.requestMatchers(HttpMethod.POST, "/v1/auth/sandbox/access").permitAll();
+                        // This exact route serves the curated, sandbox-only contract in the test image.
+                        auth.requestMatchers(HttpMethod.GET, "/v3/api-docs").permitAll();
+                        auth.requestMatchers(HttpMethod.HEAD, "/v3/api-docs").permitAll();
                     } else {
                         auth.requestMatchers("/v1/auth/sandbox/**").denyAll();
                     }
@@ -202,11 +205,14 @@ class SecurityConfig {
                             .requestMatchers(HttpMethod.POST,
                                     "/v1/auth/register", "/v1/auth/login", "/v1/auth/verify", "/v1/auth/verify-security-key",
                                     "/v1/auth/resend", "/v1/auth/forgot-password", "/v1/auth/reset-password").permitAll()
-                            .requestMatchers(HttpMethod.GET, "/v3/api-docs", "/v3/api-docs/**").permitAll()
+                            .requestMatchers("/v3/api-docs", "/v3/api-docs/**", "/v3/api-docs.yaml",
+                                    "/v3/internal-api-docs", "/v3/internal-api-docs/**", "/v3/internal-api-docs.yaml",
+                                    "/swagger-ui.html", "/swagger-ui/**").hasAnyRole("ops", "ops_admin")
                             .requestMatchers(HttpMethod.POST, "/v1/rails/*/callbacks/**").permitAll()
                             .requestMatchers(HttpMethod.POST, "/v1/fx/partners/*/callbacks", "/v1/fx/partners/*/inbound").permitAll()
                             .requestMatchers(HttpMethod.POST, "/v1/ussd/**").permitAll()
-                            .requestMatchers(HttpMethod.GET, "/", "/index.html", "/assets/**", "/pay/**", "/favicon.svg",
+                            .requestMatchers(HttpMethod.HEAD, "/assets/**", "/robots.txt").permitAll()
+                            .requestMatchers(HttpMethod.GET, "/", "/index.html", "/assets/**", "/pay/**", "/favicon.svg", "/robots.txt",
                                     "/merchant", "/merchant/**", "/ops", "/ops/**", "/app", "/app/**", "/developer", "/developer/**",
                                     "/kitchen", "/kitchen/**", "/kitchen-sw.js", "/kitchen.webmanifest").permitAll()
                             .anyRequest().authenticated();

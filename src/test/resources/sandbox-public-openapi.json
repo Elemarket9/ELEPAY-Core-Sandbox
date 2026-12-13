@@ -1,0 +1,2458 @@
+{
+  "components": {
+    "schemas": {
+      "Account": {
+        "properties": {
+          "allowNegative": {
+            "type": "boolean"
+          },
+          "balance": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ownerId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "ownerType": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "AllocationInput": {
+        "properties": {
+          "amount": {
+            "exclusiveMinimum": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "category": {
+            "maxLength": 64,
+            "minLength": 0,
+            "type": "string"
+          },
+          "description": {
+            "maxLength": 200,
+            "minLength": 0,
+            "type": "string"
+          },
+          "kind": {
+            "pattern": "sale|delivery",
+            "type": "string"
+          },
+          "merchantId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "releaseCondition": {
+            "maxLength": 64,
+            "minLength": 0,
+            "type": "string"
+          },
+          "reserveBps": {
+            "format": "int32",
+            "maximum": 5000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "merchantId"
+        ],
+        "type": "object"
+      },
+      "AmountRequest": {
+        "properties": {
+          "amount": {
+            "exclusiveMinimum": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "description": {
+            "maxLength": 200,
+            "minLength": 0,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "AssignWaiter": {
+        "properties": {
+          "branchId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "merchantId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "Balances": {
+        "properties": {
+          "available": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "merchantId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "pending": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "reserved": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "CheckoutCreated": {
+        "properties": {
+          "expiresAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "orderReference": {
+            "type": "string"
+          },
+          "payUrl": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "subtotal": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "CheckoutSummary": {
+        "properties": {
+          "branchId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/Line"
+            },
+            "type": "array"
+          },
+          "method": {
+            "type": "string"
+          },
+          "paidAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "subtotal": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "totalPaid": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "ConfirmedReceipt": {
+        "properties": {
+          "amount": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "destination": {
+            "type": "string"
+          },
+          "fee": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "payoutBatch": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "total": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "transactionId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "verifiedName": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ConfirmedTransfer": {
+        "properties": {
+          "amount": {
+            "exclusiveMinimum": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "confirmationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "currency": {
+            "maxLength": 3,
+            "minLength": 0,
+            "type": "string"
+          }
+        },
+        "required": [
+          "confirmationId"
+        ],
+        "type": "object"
+      },
+      "CreateCheckout": {
+        "properties": {
+          "allocations": {
+            "items": {
+              "$ref": "#/components/schemas/AllocationInput"
+            },
+            "maxItems": 50,
+            "minItems": 0,
+            "type": "array"
+          },
+          "amount": {
+            "exclusiveMinimum": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "branchId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "description": {
+            "maxLength": 500,
+            "minLength": 0,
+            "type": "string"
+          },
+          "expiresInMinutes": {
+            "format": "int32",
+            "maximum": 10080,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "orderReference": {
+            "maxLength": 100,
+            "minLength": 0,
+            "pattern": "[A-Za-z0-9._:-]+",
+            "type": "string"
+          },
+          "payerPhone": {
+            "maxLength": 40,
+            "minLength": 0,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "DeliveryRequest": {
+        "properties": {
+          "lines": {
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "Event": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "deviceId": {
+            "type": "string"
+          },
+          "health": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "occurredAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ItemSplitGroupRequest": {
+        "properties": {
+          "itemIds": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ItemSplitRequest": {
+        "properties": {
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/ItemSplitGroupRequest"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "Line": {
+        "properties": {
+          "amount": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "category": {
+            "type": "string"
+          },
+          "collector": {
+            "type": "string"
+          },
+          "commission": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "deliveredAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "disputed": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "fee": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "line": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "method": {
+            "type": "string"
+          },
+          "net": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "paidAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "pending": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "processingFee": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "refunded": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "reserveAmount": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "reserveReleased": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "settled": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "LookupResult": {
+        "properties": {
+          "confirmationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "destination": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "rail": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "verifiedName": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "MethodTotal": {
+        "properties": {
+          "fee": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "method": {
+            "type": "string"
+          },
+          "total": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "Operation": {
+        "properties": {
+          "amount": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "counterparty": {
+            "type": "string"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "redirectUrl": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "PaymentResult": {
+        "properties": {
+          "attemptId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "fee": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "message": {
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          },
+          "railStatus": {
+            "type": "string"
+          },
+          "redirectUrl": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "subtotal": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "PosOrder": {
+        "properties": {
+          "branchId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "cashierId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "changePesewas": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "customerId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "discountPesewas": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "merchantId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "orderNumber": {
+            "type": "string"
+          },
+          "orderType": {
+            "type": "string"
+          },
+          "paidPesewas": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          },
+          "subtotalPesewas": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "taxPesewas": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "terminalId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "tipPesewas": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "totalPesewas": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "PosReceipt": {
+        "properties": {
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "digitalReceiptUrl": {
+            "type": "string"
+          },
+          "escposFormattedText": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "orderId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "qrPayload": {
+            "type": "string"
+          },
+          "receiptNumber": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "Preview": {
+        "properties": {
+          "amount": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "confirmationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "destination": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "fee": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rail": {
+            "type": "string"
+          },
+          "total": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "verifiedName": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "PublicCheckout": {
+        "properties": {
+          "collector": {
+            "type": "string"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/PublicLine"
+            },
+            "type": "array"
+          },
+          "methods": {
+            "items": {
+              "$ref": "#/components/schemas/MethodTotal"
+            },
+            "type": "array"
+          },
+          "paidAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "subtotal": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "supportReference": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "PublicLine": {
+        "properties": {
+          "amount": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "description": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "merchant": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "RailPay": {
+        "properties": {
+          "email": {
+            "format": "email",
+            "maxLength": 200,
+            "minLength": 0,
+            "type": "string"
+          },
+          "method": {
+            "minLength": 1,
+            "pattern": "momo|card|ghqr",
+            "type": "string"
+          },
+          "network": {
+            "maxLength": 20,
+            "minLength": 0,
+            "type": "string"
+          },
+          "phone": {
+            "maxLength": 40,
+            "minLength": 0,
+            "type": "string"
+          }
+        },
+        "required": [
+          "method"
+        ],
+        "type": "object"
+      },
+      "Refund": {
+        "properties": {
+          "amount": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "checkout": {
+            "type": "string"
+          },
+          "destination": {
+            "type": "string"
+          },
+          "feeReturned": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "journalTx": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "line": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "platformFeeReturned": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "RefundRequest": {
+        "properties": {
+          "amount": {
+            "exclusiveMinimum": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 0,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "Request": {
+        "properties": {
+          "username": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "Session": {
+        "properties": {
+          "accessToken": {
+            "type": "string"
+          },
+          "merchantCode": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "SettlementBatch": {
+        "properties": {
+          "amount": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "journalTx": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "lines": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "merchantId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "SplitPaymentResult": {
+        "properties": {
+          "plan": {
+            "$ref": "#/components/schemas/SplitPlan"
+          },
+          "tender": {
+            "$ref": "#/components/schemas/TenderResult"
+          }
+        },
+        "type": "object"
+      },
+      "SplitPlan": {
+        "properties": {
+          "orderId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "orderStatus": {
+            "type": "string"
+          },
+          "paidPesewas": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "splitType": {
+            "type": "string"
+          },
+          "subBills": {
+            "items": {
+              "$ref": "#/components/schemas/SubBill"
+            },
+            "type": "array"
+          },
+          "totalPesewas": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "SubBill": {
+        "properties": {
+          "amountPesewas": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "itemIds": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "label": {
+            "type": "string"
+          },
+          "openCheckoutRef": {
+            "type": "string"
+          },
+          "paidPesewas": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "remainingPesewas": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "seatNumber": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "splitKey": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "TenderRequest": {
+        "properties": {
+          "amountPesewas": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "email": {
+            "type": "string"
+          },
+          "network": {
+            "type": "string"
+          },
+          "phone": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "splitKey": {
+            "type": "string"
+          },
+          "tenderType": {
+            "enum": [
+              "CASH",
+              "MOMO",
+              "CARD",
+              "WALLET",
+              "GHQR",
+              "BANK_TRANSFER",
+              "EXTERNAL_MOMO",
+              "EXTERNAL_CARD",
+              "EXTERNAL_POS"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "TenderResult": {
+        "properties": {
+          "amountPesewas": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "attemptId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "checkoutRef": {
+            "type": "string"
+          },
+          "linkId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "order": {
+            "$ref": "#/components/schemas/PosOrder"
+          },
+          "orderId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "orderStatus": {
+            "type": "string"
+          },
+          "payUrl": {
+            "type": "string"
+          },
+          "paymentStatus": {
+            "type": "string"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "qrPayload": {
+            "type": "string"
+          },
+          "qrReference": {
+            "type": "string"
+          },
+          "tenderType": {
+            "enum": [
+              "CASH",
+              "MOMO",
+              "CARD",
+              "WALLET",
+              "GHQR",
+              "BANK_TRANSFER",
+              "EXTERNAL_MOMO",
+              "EXTERNAL_CARD",
+              "EXTERNAL_POS"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "Wallet": {
+        "properties": {
+          "accounts": {
+            "items": {
+              "$ref": "#/components/schemas/Account"
+            },
+            "type": "array"
+          },
+          "customerId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "apiKey": {
+        "in": "header",
+        "name": "X-Elepay-Api-Key",
+        "type": "apiKey"
+      },
+      "oidc": {
+        "bearerFormat": "JWT",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "description": "Supported sandbox integrations. Test funds and payment fixtures only.",
+    "title": "ELEPAY Core Sandbox API",
+    "version": "1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/v1/auth/sandbox/access": {
+      "post": {
+        "operationId": "access",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Request"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [],
+        "tags": [
+          "sandbox-password-accounts"
+        ]
+      }
+    },
+    "/v1/auth/sandbox/fund-wallet": {
+      "post": {
+        "operationId": "fundWallet",
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "additionalProperties": {},
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          }
+        ],
+        "tags": [
+          "sandbox-password-accounts"
+        ]
+      }
+    },
+    "/v1/auth/sandbox/waiter": {
+      "post": {
+        "operationId": "assignWaiter",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssignWaiter"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          }
+        ],
+        "tags": [
+          "sandbox-password-accounts"
+        ]
+      }
+    },
+    "/v1/auth/sandbox/wallet-recipient": {
+      "post": {
+        "operationId": "lookup_1",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Request"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/LookupResult"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          }
+        ],
+        "tags": [
+          "sandbox-wallet-recipients"
+        ]
+      }
+    },
+    "/v1/checkouts/{reference}/pay/wallet": {
+      "post": {
+        "operationId": "payWithWallet",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Elepay-Channel",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaymentResult"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          }
+        ],
+        "tags": [
+          "public-checkouts"
+        ]
+      }
+    },
+    "/v1/merchants/{id}/balances": {
+      "get": {
+        "operationId": "balances",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/Balances"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "tags": [
+          "merchants"
+        ]
+      }
+    },
+    "/v1/merchants/{id}/events": {
+      "get": {
+        "operationId": "events",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Event"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "tags": [
+          "merchants"
+        ]
+      }
+    },
+    "/v1/merchants/{merchantId}/checkouts": {
+      "get": {
+        "operationId": "collected",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "merchantId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/CheckoutSummary"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "tags": [
+          "checkouts"
+        ]
+      },
+      "post": {
+        "operationId": "create",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "merchantId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCheckout"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckoutCreated"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "tags": [
+          "checkouts"
+        ]
+      }
+    },
+    "/v1/merchants/{merchantId}/checkouts/{reference}": {
+      "get": {
+        "operationId": "one_2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "merchantId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckoutSummary"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "tags": [
+          "checkouts"
+        ]
+      }
+    },
+    "/v1/merchants/{merchantId}/checkouts/{reference}/allocations/{line}/refunds": {
+      "post": {
+        "operationId": "refund",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "merchantId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "line",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefundRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/Refund"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "tags": [
+          "checkouts"
+        ]
+      }
+    },
+    "/v1/merchants/{merchantId}/checkouts/{reference}/deliveries": {
+      "post": {
+        "operationId": "delivered",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "merchantId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckoutSummary"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "tags": [
+          "checkouts"
+        ]
+      }
+    },
+    "/v1/merchants/{merchantId}/settlements": {
+      "get": {
+        "operationId": "settlements",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "merchantId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SettlementBatch"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "tags": [
+          "checkouts"
+        ]
+      }
+    },
+    "/v1/merchants/{merchantId}/transactions": {
+      "get": {
+        "operationId": "transactions",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "merchantId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Line"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "tags": [
+          "checkouts"
+        ]
+      }
+    },
+    "/v1/pos/orders/{orderId}": {
+      "get": {
+        "operationId": "getOrder",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "orderId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/PosOrder"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "tags": [
+          "pos-controller"
+        ]
+      }
+    },
+    "/v1/pos/orders/{orderId}/receipt": {
+      "post": {
+        "operationId": "generateReceipt",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "orderId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/PosReceipt"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "tags": [
+          "pos-controller"
+        ]
+      }
+    },
+    "/v1/pos/orders/{orderId}/splits": {
+      "get": {
+        "operationId": "getSplits",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "orderId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/SplitPlan"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "tags": [
+          "pos-split-bill-controller"
+        ]
+      }
+    },
+    "/v1/pos/orders/{orderId}/splits/even": {
+      "post": {
+        "operationId": "createEvenSplit",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "orderId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "count",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/SplitPlan"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "tags": [
+          "pos-split-bill-controller"
+        ]
+      }
+    },
+    "/v1/pos/orders/{orderId}/splits/items": {
+      "post": {
+        "operationId": "createItemSplit",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "orderId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ItemSplitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/SplitPlan"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "tags": [
+          "pos-split-bill-controller"
+        ]
+      }
+    },
+    "/v1/pos/orders/{orderId}/splits/seats": {
+      "post": {
+        "operationId": "createSeatSplit",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "orderId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/SplitPlan"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "tags": [
+          "pos-split-bill-controller"
+        ]
+      }
+    },
+    "/v1/pos/orders/{orderId}/splits/{splitKey}/pay": {
+      "post": {
+        "operationId": "paySplit",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "orderId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "splitKey",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TenderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/SplitPaymentResult"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "tags": [
+          "pos-split-bill-controller"
+        ]
+      }
+    },
+    "/v1/public/checkouts/{reference}": {
+      "get": {
+        "operationId": "view",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicCheckout"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [],
+        "tags": [
+          "public-checkouts"
+        ]
+      }
+    },
+    "/v1/public/checkouts/{reference}/pay": {
+      "post": {
+        "operationId": "payWithRail",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Elepay-Channel",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RailPay"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaymentResult"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [],
+        "tags": [
+          "public-checkouts"
+        ]
+      }
+    },
+    "/v1/public/checkouts/{reference}/status": {
+      "get": {
+        "operationId": "status_1",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaymentResult"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [],
+        "tags": [
+          "public-checkouts"
+        ]
+      }
+    },
+    "/v1/public/fees/quote": {
+      "get": {
+        "operationId": "quote",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "amount",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "method",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/MethodTotal"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [],
+        "tags": [
+          "public-checkouts"
+        ]
+      }
+    },
+    "/v1/public/merchant-codes/{code}/checkouts": {
+      "post": {
+        "operationId": "checkoutFromCode",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AmountRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [],
+        "tags": [
+          "public-checkouts"
+        ]
+      }
+    },
+    "/v1/wallet": {
+      "get": {
+        "operationId": "read",
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/Wallet"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          }
+        ],
+        "tags": [
+          "wallets"
+        ]
+      }
+    },
+    "/v1/wallet/operations": {
+      "get": {
+        "operationId": "operations",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Operation"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          }
+        ],
+        "tags": [
+          "wallet-funding"
+        ]
+      }
+    },
+    "/v1/wallet/transfers/confirmed": {
+      "post": {
+        "operationId": "transfer_1",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmedTransfer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfirmedReceipt"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          }
+        ],
+        "tags": [
+          "recipient-confirmations"
+        ]
+      }
+    },
+    "/v1/wallet/transfers/preview": {
+      "post": {
+        "operationId": "preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmedTransfer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/Preview"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        },
+        "security": [
+          {
+            "oidc": []
+          }
+        ],
+        "tags": [
+          "recipient-confirmations"
+        ]
+      }
+    }
+  },
+  "servers": [
+    {
+      "description": "Public sandbox",
+      "url": "https://elepay.elevoratrading.com"
+    }
+  ]
+}

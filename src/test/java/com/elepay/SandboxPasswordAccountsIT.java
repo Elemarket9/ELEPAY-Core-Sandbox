@@ -24,6 +24,28 @@ class SandboxPasswordAccountsIT extends PostgresTestBase {
     @LocalServerPort int port;
 
     @Test
+    void publicContractIncludesOnlySandboxEndpointsAndStaffSchemaRemainsPrivate() {
+        var http = RestClient.create("http://127.0.0.1:" + port);
+        var curated = http.get().uri("/v3/api-docs").retrieve().body(JsonNode.class);
+        assertThat(curated.get("info").get("title").asString()).isEqualTo("ELEPAY Core Sandbox API");
+        assertThat(curated.get("paths").has("/v1/auth/sandbox/access")).isTrue();
+        assertThat(curated.get("paths").has("/v1/merchants/{merchantId}/checkouts")).isTrue();
+        assertThat(curated.get("paths").has("/v1/auth/admin/accounts")).isFalse();
+        assertThat(curated.get("paths").has("/v1/rails/sandbox/callbacks")).isFalse();
+        assertThat(curated.get("paths").size()).isLessThan(40);
+        var sample = http.post().uri("/v1/auth/sandbox/access")
+                .body(Map.of("action", "register", "username", "docs-" + UUID.randomUUID().toString().substring(0,8),
+                        "password", "Docs-only test password fixture")).retrieve().body(JsonNode.class);
+        String bearer = sample.get("accessToken").asString();
+        for (String path : java.util.List.of("/v3/internal-api-docs", "/v3/internal-api-docs.yaml")) {
+            assertThat(http.get().uri(path)
+                    .<Integer>exchange((req,res) -> res.getStatusCode().value())).isEqualTo(401);
+            assertThat(http.get().uri(path).headers(h -> h.setBearerAuth(bearer))
+                    .<Integer>exchange((req,res) -> res.getStatusCode().value())).isEqualTo(403);
+        }
+    }
+
+    @Test
     void testerCanRegisterAndSignInWithoutContactDetailsAndHasNoOpsPrivileges() {
         var client = RestClient.create("http://127.0.0.1:" + port);
         var user = "tester-" + UUID.randomUUID().toString().substring(0, 8);
