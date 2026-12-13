@@ -64,3 +64,9 @@ For browser testing: open a branch till and cashier shift; add products; expand 
 
 - For sandbox webhooks use a public HTTPS receiver you control. Verify `Elepay-Signature` against the raw request body and deduplicate `Elepay-Event-Id`. Use `GET /v1/merchants/{merchantId}/events?after={sequence}` for event recovery; a browser callback alone isn't the payment system of record.
 - Test happy path, an explicit decline, a duplicate submit, page reload, a one-line refund, and a payment that is still processing. Save the checkout reference, allocation line or split key, status and elapsed time. Do not record secrets, real payment details or personally identifying test data.
+
+## Public Chrome verification (13 December 2026)
+
+- Hosted test card approved and returned a receipt for `4242`; `0002` returned a failure banner without a receipt. Simulated MoMo succeeded with `0240000000` and stayed unpaid with `0240000001`.
+- One GH₵10 wallet checkout had two allocations for the same Demo Shop: GH₵3.75 and GH₵6.25. Reopening retained the paid receipt. A GH₵1.25 refund updated only the first line. Transaction rows were pending settlement at verification; cross-merchant delivery and payout were not tested in this run.
+- POS even split rounded GH₵33.03 to GH₵16.52 + GH₵16.51. Item and seat splits both charged GH₵25.00 + GH₵8.00, showing GH₵8.00 still due after the first tender. Each completed with a receipt and GH₵0.00 drawer discrepancy.
