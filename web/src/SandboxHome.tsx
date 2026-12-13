@@ -1,24 +1,24 @@
 import { sandboxPaths, sandboxTarget } from "./sandboxNavigation";
 import { useState } from "react";
 import type { FormEvent } from "react";
-import { BrandMark, IconChefHat, IconKey, IconMonitor, IconWallet } from "./ui/Icons";
+import { BrandMark } from "./ui/Icons";
 import { sandboxPasswordAccess } from "./auth";
 import "./sandbox-home.css";
 
 const tracks = [
-  { id: "customer", title: "Customer", summary: "Explore the wallet and merchant checkout.", href: "/app", icon: IconWallet,
+  { id: "customer", title: "Customer", summary: "Explore the wallet and merchant checkout.",
     steps: ["Open your sandbox wallet.", "Try checkout with your own demo shop.", "Use only dummy data. Never enter a real card or mobile-money number."] },
-  { id: "merchant", title: "Merchant", summary: "Explore payment links, sales and refunds.", href: "/merchant", icon: IconMonitor,
+  { id: "merchant", title: "Merchant", summary: "Explore payment links, sales and refunds.",
     steps: ["Open your pre-created demo shop in Merchant.", "Create a test payment link from a sandbox workspace.", "Check the sale and refund states without moving real funds."] },
-  { id: "restaurant", title: "Restaurant", summary: "Follow an order from POS to the kitchen.", href: "/merchant", icon: IconChefHat,
+  { id: "restaurant", title: "Restaurant", summary: "Follow an order from POS to the kitchen.",
     steps: ["Use the demo branch, table and menu in your own sandbox shop.", "Send a dummy order to the kitchen and mark it ready.", "Return to the register and check the order and test receipt."] },
-  { id: "developer", title: "Developer", summary: "Explore the API and test event workflows.", href: "/developer", icon: IconKey,
+  { id: "developer", title: "Developer", summary: "Explore the API and test event workflows.",
     steps: ["Open the API reference to explore available operations.", "Use your own sandbox workspace for test keys and webhooks.", "Avoid real payment data and use an HTTPS endpoint you control."] },
 ] as const;
 
 export function SandboxHome() {
   const requested = sandboxTarget(new URLSearchParams(window.location.search).get("open"));
-  const [selected, select] = useState<(typeof tracks)[number]["id"]>(requested?.track ?? "customer");
+  const [feature, selectFeature] = useState(requested?.href ?? "");
   const [action, chooseAction] = useState<"register" | "login">("register");
   const [busy, setBusy] = useState(false);
   const [username, setUsername] = useState("");
@@ -27,7 +27,9 @@ export function SandboxHome() {
   const [formNotice, setFormNotice] = useState("");
   const [workspace, setWorkspace] = useState<{ username: string; merchantCode?: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const track = tracks.find(item => item.id === selected)!;
+  const target = sandboxTarget(feature);
+  const selected = target?.track;
+  const track = tracks.find(item => item.id === selected) ?? tracks[0];
   function fillTestCredentials() {
     const bytes = crypto.getRandomValues(new Uint8Array(18));
     const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
@@ -62,37 +64,52 @@ export function SandboxHome() {
   }
 
   return <div className="sb-wrap">
-    <header className="sb-top"><a href="/" className="sb-brand"><BrandMark size={27} /> ELEPAY <span>CORE</span></a><span className="sb-pill">PUBLIC SANDBOX</span></header>
+    <header className="sb-top"><a href="/" className="sb-brand"><BrandMark size={27} /> ELEPAY <span>CORE</span></a><a href="#sandbox-testing" className="sb-pill">Try the sandbox</a></header>
     <main className="sb-main">
-      <div className="sb-hero">
-        <p className="sb-kicker">ELEPAY Core test workspace</p>
-        <h1>Choose what to test.</h1>
-        <p className="sb-intro">Try payments, run a restaurant order, or connect your app. All you need is a sandbox username and password.</p>
-        <div className="sb-safety"><strong>Test funds only</strong><span>No live payments, real card details, email or OTP.</span></div>
-      </div>
-      <fieldset className="sb-grid"><legend className="sb-sr">Choose a workflow</legend>
-        {tracks.map(({ id, title, summary, icon: Icon }) => <label className="sb-tile" key={id}>
-          <input className="sb-sr" type="radio" name="sandbox-track" checked={selected === id} onChange={() => select(id)} />
-          <span className="sb-icon" aria-hidden="true"><Icon size={22} /></span>
-          <span className="sb-indicator" aria-hidden="true" />
-          <strong>{title}</strong><span className="sb-tile-summary">{summary}</span>
-        </label>)}
-      </fieldset>
-      <div className="sb-preview">
+      <section className="sb-hero sb-readme" aria-labelledby="elepay-overview">
+        <p className="sb-kicker">About ELEPAY Core</p>
+        <h1 id="elepay-overview">Payments and business tools, built for Ghana.</h1>
+        <p className="sb-intro">ELEPAY Core is a payment and wallet platform for merchants, marketplaces and developers. Businesses can collect payments, manage sales and refunds, and track what they’re owed from one workspace.</p>
+        <dl className="sb-overview">
+          <div><dt>Customers</dt><dd>Pay merchants, send money from a wallet and view statements.</dd></div>
+          <div><dt>Businesses</dt><dd>Collect payments, split marketplace orders across sellers, and manage refunds, settlements and payouts.</dd></div>
+          <div><dt>Restaurants</dt><dd>Take orders at the register or table and send them straight to the kitchen display.</dd></div>
+          <div><dt>Developers</dt><dd>Integrate checkout, manage test API keys and track webhook deliveries.</dd></div>
+        </dl>
+        <a className="sb-readme-link" href="https://github.com/Elemarket9/ELEPAY-Core-Sandbox/blob/sandbox/kitchen-account-scope/README.md">Read the full ELEPAY Core README</a>
+      </section>
+
+      <section className="sb-card sb-testing" aria-labelledby="sandbox-testing">
+        <p className="sb-kicker">Public sandbox</p>
+        <h2 id="sandbox-testing">Try ELEPAY in your browser</h2>
+        <p className="sb-form-intro" id="sandbox-test-note">Choose a feature below to see how to test it. Use test funds and dummy data only. No live payments or app installation.</p>
+        <label htmlFor="sb-feature">Testing features</label>
+        <select id="sb-feature" value={feature} disabled={busy} aria-describedby="sandbox-test-note" aria-controls="sb-test-panel" onChange={e => selectFeature(e.target.value)}>
+          <option value="">Choose a feature to test</option>
+          {tracks.map(({ id, title }) => <optgroup key={id} label={title}>
+            {sandboxPaths[id].map(([label, href]) => <option key={href} value={href}>{label}</option>)}
+            {id === "merchant" && <option value="/merchant">Merchant overview</option>}
+            {id === "developer" && <option value="/developer">Developer workspace</option>}
+          </optgroup>)}
+        </select>
+      </section>
+      <div id="sb-test-panel" className={target ? "sb-preview" : undefined}>
+      {target && <>
         <section className="sb-card" aria-labelledby="sandbox-guide">
           <p className="sb-kicker">Your test run</p>
-          <h2 id="sandbox-guide">{track.title} sandbox</h2>
+          <h2 id="sandbox-guide">{target.label}</h2>
+          <p className="sb-form-intro">{track.summary}</p>
           <ol>{track.steps.map(step => <li key={step}>{step}</li>)}</ol>
           <ul className="sb-guide-links">
             {selected === "developer" && <>
-              <li><a href="/v3/api-docs">Open API reference <span className="sb-link-format">JSON</span></a></li>
+              {target.href !== "/v3/api-docs" && <li><a href="/v3/api-docs">Open API reference <span className="sb-link-format">JSON</span></a></li>}
               <li><a href="https://github.com/Elemarket9/ELEPAY-Core-Sandbox/blob/sandbox/kitchen-account-scope/docs/sandbox-web-developers.md">Developer guide and test payment fixtures</a></li>
             </>}
             {selected === "restaurant" && <>
-              <li><a href="/merchant/waiter">Open waiter workspace</a></li>
-              <li><a href="/kitchen">Open kitchen display</a></li>
+              {target.href !== "/merchant/waiter" && <li><a href="/merchant/waiter">Open waiter workspace</a></li>}
+              {target.href !== "/kitchen" && <li><a href="/kitchen">Open kitchen display</a></li>}
             </>}
-            <li><a href={track.href}>Open workspace if already signed in</a></li>
+            <li><a href={target.href}>Open {target.label}{target.href === "/v3/api-docs" ? "" : " if already signed in"}</a></li>
           </ul>
         </section>
         <section className="sb-card" aria-labelledby="sandbox-access">
@@ -100,7 +117,7 @@ export function SandboxHome() {
           {workspace ? <>
             <h2 id="sandbox-access">Your test workspace is ready</h2>
             <p>Signed in as <strong>{workspace.username}</strong>.</p>
-            <p><a href={requested?.track === selected ? requested.href : track.href}>Open {requested?.track === selected ? requested.label : track.title}</a></p>
+            <p><a href={target.href}>Open {target.label}</a></p>
             {workspace.merchantCode && <p><a href={`/pay/m/${workspace.merchantCode}`}>Open your demo checkout</a></p>}
           </> : <>
           <h2 id="sandbox-access">{action === "register" ? "Create your sandbox account" : "Sign in to the sandbox"}</h2>
@@ -129,7 +146,7 @@ export function SandboxHome() {
             </div>
             {formNotice && <p role="status" className="sb-hint sb-form-status">{formNotice}</p>}
             {error && <p role="alert" className="sb-error">{error}</p>}
-            <button className="sb-cta" type="submit" disabled={busy}>{busy ? "Please wait…" : (action === "register" ? "Create account and open " : "Sign in and open ") + track.title}</button>
+            <button className="sb-cta" type="submit" disabled={busy}>{busy ? "Please wait…" : action === "register" ? "Create test account" : "Sign in"}</button>
             {action === "register" && <button className="sb-generate" type="button" onClick={fillTestCredentials} disabled={busy}>Generate test credentials</button>}
           </form>
           <button type="button" className="sb-switch" onClick={switchMode} disabled={busy}>
@@ -137,13 +154,9 @@ export function SandboxHome() {
           </button>
           </>}
         </section>
+      </>}
       </div>
-      <section className="sb-card sb-directory" aria-labelledby="sandbox-directory">
-        <h2 id="sandbox-directory">{track.title} browser tools</h2>
-        <p className="muted">Open a tool on this device. No app installation required.</p>
-        <ul>{sandboxPaths[selected].map(([label,href])=><li key={href}><a href={href}>{label}</a></li>)}</ul>
-        <p className="sb-foot">Airtime, bills, cards, savings, lending and physical hardware tests are not part of this public browser release.</p>
-      </section>
+      <p className="sb-foot">Airtime, bills, physical cards, savings, lending and hardware aren’t part of this public browser test.</p>
       <p className="sb-foot"><strong>Test data only.</strong> No live payments. Do not enter real customer, staff or payment details.</p>
     </main>
   </div>;
