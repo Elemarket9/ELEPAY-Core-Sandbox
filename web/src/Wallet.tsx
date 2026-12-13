@@ -165,6 +165,7 @@ function SendMoney({ onSent }: { onSent: () => void }) {
   const [rail, setRail] = useState("wallet");
   const [phone, setPhone] = useState("");
   const [network, setNetwork] = useState("mtn");
+  const sandboxAlias = sandboxWeb && rail === "wallet";
   const [lookup, setLookup] = useState<Lookup | null>(null);
   const [amount, setAmount] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
@@ -180,11 +181,18 @@ function SendMoney({ onSent }: { onSent: () => void }) {
 
   async function check() {
     if (busy) return;
-    const msisdn = normalizeGhanaPhone(phone);
-    if (!msisdn) { setMessage(`Enter the full number, e.g. 024 123 4567 or +${config.phoneCountryCode} 24 123 4567`); return; }
+    const destination = phone.trim();
+    const msisdn = sandboxAlias ? null : normalizeGhanaPhone(destination);
+    if (sandboxAlias && !/^@?[A-Za-z0-9][A-Za-z0-9_-]{2,31}$/.test(destination)) {
+      setMessage("Enter the recipient's sandbox username.");
+      return;
+    }
+    if (!sandboxAlias && !msisdn) { setMessage(`Enter the full number, e.g. 024 123 4567 or +${config.phoneCountryCode} 24 123 4567`); return; }
     setBusy(true);
     try {
-      setLookup(await api<Lookup>("/v1/wallet/recipients/lookup", { body: { rail, phone: msisdn, network } }));
+      setLookup(sandboxAlias
+        ? await api<Lookup>("/v1/auth/sandbox/wallet-recipient", { body: { username: destination } })
+        : await api<Lookup>("/v1/wallet/recipients/lookup", { body: { rail, phone: msisdn, network } }));
       setMessage(null);
     } catch (e) { setMessage(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
@@ -224,10 +232,13 @@ function SendMoney({ onSent }: { onSent: () => void }) {
   return (
     <section className="panel">
       <h2>Send money</h2>
-      <label>Send to<select value={rail} onChange={(e) => { setRail(e.target.value); edit(phone); }}>
+      <label>Send to<select disabled={busy} value={rail} onChange={(e) => { setRail(e.target.value); edit(phone); }}>
         <option value="wallet">ELEPAY wallet</option><option value="momo">Mobile money</option>
       </select></label>
-      <label>Phone number<input inputMode="tel" value={phone} onChange={(e) => edit(e.target.value)} onBlur={() => phone && void check()} /></label>
+      <label>{sandboxAlias ? "Recipient sandbox username" : "Phone number"}<input
+        inputMode={sandboxAlias ? "text" : "tel"} value={phone} disabled={busy}
+        onChange={(e) => edit(e.target.value)} onBlur={() => !sandboxAlias && phone && void check()} /></label>
+      {sandboxAlias && <p className="small muted">Use the username from the other tester’s sandbox sign-in, not a phone number.</p>}
       {rail === "momo" && <label>Network<select value={network} onChange={(e) => { setNetwork(e.target.value); setLookup(null); }}>
         <option value="mtn">MTN</option><option value="telecel">Telecel</option><option value="airteltigo">AirtelTigo</option>
       </select></label>}
@@ -245,7 +256,7 @@ function SendMoney({ onSent }: { onSent: () => void }) {
           <h3>Confirm transfer</h3>
           <dl>
             <dt>To</dt><dd><strong>{preview.verifiedName}</strong></dd>
-            <dt>Destination</dt><dd>{preview.destination}</dd>
+            <dt>Destination</dt><dd>{sandboxAlias ? lookup?.destination : preview.destination}</dd>
             <dt>Amount</dt><dd>{formatMoney(preview.amount)}</dd>
             <dt>Fee</dt><dd>{formatMoney(preview.fee)}</dd>
             <dt>Total</dt><dd><strong>{formatMoney(preview.total)}</strong></dd>

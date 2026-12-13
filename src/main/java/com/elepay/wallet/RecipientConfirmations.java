@@ -163,6 +163,23 @@ class RecipientConfirmations {
         };
     }
 
+    /** Called only by the sandbox-image alias controller after authenticating its tester. */
+    LookupResult lookupSandboxAlias(String actorSubject, UUID sender, String alias, String sandboxPhone) {
+        String hash = Idempotency.sha256("sandbox-wallet-alias:" + alias);
+        enforceLimits(actorSubject, sender, "wallet", hash);
+        if (sandboxPhone == null) {
+            log(sender, "wallet", hash, "not_found");
+            return new LookupResult("not_found", "wallet", "@" + alias, null, null, null,
+                    "No active sandbox wallet for that username.");
+        }
+        if (!sandboxPhone.matches("233000[0-9]{6}")) {
+            throw ApiException.badRequest("invalid_sandbox_destination", "Not a sandbox wallet destination");
+        }
+        LookupResult lookup = lookupWallet(sender, sandboxPhone, hash, null, Ledger.GHS);
+        return new LookupResult(lookup.status(), lookup.rail(), "@" + alias,
+                lookup.verifiedName(), lookup.confirmationId(), lookup.expiresAt(), lookup.message());
+    }
+
     private LookupResult lookupWallet(UUID sender, String msisdn, String hash, Long amount, String currency) {
         record Match(UUID id, String name, String status) {}
         var match = db.sql("SELECT id, display_name, status FROM customer WHERE phone = :phone")

@@ -14,6 +14,7 @@ import tools.jackson.databind.JsonNode;
 @ActiveProfiles(value = "sandbox", inheritProfiles = false)
 @TestPropertySource(properties = {
         "elepay.environment=sandbox",
+        "elepay.rails.default=sandbox",
         "elepay.rails.sandbox.enabled=true",
         "elepay.sandbox.password-accounts-enabled=true",
         "elepay.security.dev-jwt-secret=false",
@@ -88,6 +89,57 @@ class SandboxPasswordAccountsIT extends PostgresTestBase {
                 .header("Idempotency-Key", UUID.randomUUID().toString()).retrieve().toBodilessEntity();
         var paid = http.get().uri("/v1/public/checkouts/"+reference+"/status").retrieve().body(JsonNode.class);
         assertThat(paid.get("status").asString()).isEqualToIgnoringCase("paid");
+    }
+
+    @Test
+    void testersSendByUsernameThroughTheNormalWalletFlow() {
+        var http = RestClient.create("http://127.0.0.1:" + port);
+        String tag = UUID.randomUUID().toString().substring(0, 8);
+        String recipient = "recipient-" + tag;
+        var sender = http.post().uri("/v1/auth/sandbox/access").body(Map.of("action", "register",
+                "username", "sender-" + tag, "password", "Test wallet sender sample 14"))
+                .retrieve().body(JsonNode.class).get("accessToken").asString();
+        var receiver = http.post().uri("/v1/auth/sandbox/access").body(Map.of("action", "register",
+                "username", recipient, "password", "Test wallet receiver sample 82"))
+                .retrieve().body(JsonNode.class).get("accessToken").asString();
+        String path = "/v1/auth/sandbox/wallet-recipient";
+        assertThat(http.post().uri(path).body(Map.of("username", recipient))
+                .<Integer>exchange((req, res) -> res.getStatusCode().value())).isEqualTo(401);
+        http.post().uri("/v1/auth/sandbox/fund-wallet").headers(h -> h.setBearerAuth(sender))
+                .retrieve().toBodilessEntity();
+        var lookup = http.post().uri(path).headers(h -> h.setBearerAuth(sender))
+                .body(Map.of("username", "@" + recipient.toUpperCase(java.util.Locale.ROOT)))
+                .retrieve().body(JsonNode.class);
+        assertThat(lookup.get("status").asString()).isEqualTo("verified");
+        assertThat(lookup.get("destination").asString()).isEqualTo("@" + recipient);
+        var missing = http.post().uri(path).headers(h -> h.setBearerAuth(sender))
+                .body(Map.of("username", "missing-" + tag)).retrieve().body(JsonNode.class);
+        assertThat(missing.get("status").asString()).isEqualTo("not_found");
+        assertThat(http.post().uri("/v1/wallet/recipients/lookup").headers(h -> h.setBearerAuth(sender))
+                .body(Map.of("phone", "233000100000", "rail", "wallet"))
+                .<Integer>exchange((req, res) -> res.getStatusCode().value())).isEqualTo(400);
+        var payload = Map.of("confirmationId", lookup.get("confirmationId").asString(), "amount", 100, "currency", "GHS");
+        var preview = http.post().uri("/v1/wallet/transfers/preview")
+                .headers(h -> h.setBearerAuth(sender)).body(payload).retrieve().body(JsonNode.class);
+        assertThat(preview.get("total").asLong()).isEqualTo(100);
+        String key = UUID.randomUUID().toString();
+        var receipt = http.post().uri("/v1/wallet/transfers/confirmed").headers(h -> h.setBearerAuth(sender))
+                .header("Idempotency-Key", key).body(payload).retrieve().body(JsonNode.class);
+        assertThat(receipt.get("status").asString()).isEqualTo("completed");
+        var replay = http.post().uri("/v1/wallet/transfers/confirmed").headers(h -> h.setBearerAuth(sender))
+                .header("Idempotency-Key", key).body(payload).retrieve().body(JsonNode.class);
+        assertThat(replay.get("reference")).isEqualTo(receipt.get("reference"));
+        assertThat(available(http, sender)).isEqualTo(9900);
+        assertThat(available(http, receiver)).isEqualTo(100);
+    }
+
+    private long available(RestClient http, String token) {
+        var wallet = http.get().uri("/v1/wallet").headers(h -> h.setBearerAuth(token))
+                .retrieve().body(JsonNode.class);
+        for (var account : wallet.get("accounts")) {
+            if (account.get("bucket").asString().equals("available")) return account.get("balance").asLong();
+        }
+        throw new AssertionError("Missing available wallet balance");
     }
 
     @Test

@@ -10,6 +10,10 @@
 4. Choose a method below. An initiated or processing payment is not a success. Look for the final receipt or check the checkout status endpoint.
 5. In merchant [Transactions](https://elepay.elevoratrading.com/merchant?view=Transactions), find the same payment reference. For a wallet refund, click **Refund** on that sale, enter the amount and reason, and verify the completed refund in both merchant Transactions and buyer wallet activity.
 
+### Send test credit between wallets
+
+Create two sandbox accounts. Fund the sender once, then open **Wallet → Send Money → ELEPAY wallet**. Enter the other tester's sandbox username (with or without `@`), check the recipient, review the transfer and confirm. Check the debit and credit from separate sessions. The username option is only for sandbox wallet-to-wallet transfers; it is not a MoMo or bank destination.
+
 ### Payment fixtures
 
 | Browser method | Fixture | What to verify |

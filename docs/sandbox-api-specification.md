@@ -98,3 +98,8 @@ A sandbox marketplace, two independent seller accounts, a delivery account and a
 - **Developer:** The browser created a publishable test key with collect scope. That exact key was revoked and rechecked through the API. The webhook manager and delivery-log panels loaded. External delivery and replay were not verified without a controlled HTTPS receiver.
 - **Confirmed test blocker:** Wallet-to-wallet Send Money does not work between default public sandbox accounts. With an exact sandbox-generated recipient number, the normal recipient lookup returned HTTP 400 `invalid_phone`; sandbox wallets use a synthetic prefix rejected by the regular Ghana number validator. Use sandbox-only recipient aliases or scoped fixtures; do not relax production phone validation.
 - **Remaining or outside this release:** Hosted terminal MoMo payout awaits the standard destination cooling period. Dispute navigation was checked, not the dispute lifecycle. Airtime, bills, virtual cards, savings, lending, external live rails and physical POS peripherals were not tested. No live money, live customer records, or live provider credentials were used.
+
+
+### Sandbox wallet recipient aliases
+
+The sandbox wallet form uses authenticated `POST /v1/auth/sandbox/wallet-recipient` with `{"username":"other-tester"}` (an optional leading `@` is accepted). It returns the normal wallet lookup shape and a short-lived confirmation ID only for a verified sandbox recipient. Preview with `POST /v1/wallet/transfers/preview`, then confirm using `POST /v1/wallet/transfers/confirmed` and an `Idempotency-Key`. The payload for both steps is `{"confirmationId":"…","amount":100,"currency":"GHS"}`. Regular phone validation and external rails are unchanged.
