@@ -1,3 +1,4 @@
+import { sandboxPaths, sandboxTarget } from "./sandboxNavigation";
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { BrandMark, IconChefHat, IconKey, IconMonitor, IconWallet } from "./ui/Icons";
@@ -16,7 +17,8 @@ const tracks = [
 ] as const;
 
 export function SandboxHome() {
-  const [selected, select] = useState<(typeof tracks)[number]["id"]>("customer");
+  const requested = sandboxTarget(new URLSearchParams(window.location.search).get("open"));
+  const [selected, select] = useState<(typeof tracks)[number]["id"]>(requested?.track ?? "customer");
   const [action, chooseAction] = useState<"register" | "login">("register");
   const [busy, setBusy] = useState(false);
   const [workspace, setWorkspace] = useState<{ username: string; merchantCode?: string } | null>(null);
@@ -55,7 +57,7 @@ export function SandboxHome() {
           <h2 id="sandbox-guide">{track.title} sandbox</h2>
           <ol>{track.steps.map(step => <li key={step}>{step}</li>)}</ol>
           {selected === "developer" && <a href="/v3/api-docs">Open API reference</a>}
-          {selected === "restaurant" && <a href="/kitchen">Open kitchen display</a>}
+          {selected === "restaurant" && <><p><a href="/merchant/waiter">Open waiter workspace</a></p><a href="/kitchen">Open kitchen display</a></>}
           <p><a href={track.href}>Open workspace if already signed in</a></p>
         </section>
         <section className="sb-card" aria-labelledby="sandbox-access">
@@ -63,7 +65,7 @@ export function SandboxHome() {
           {workspace ? <>
             <h2 id="sandbox-access">Your test workspace is ready</h2>
             <p>Signed in as <strong>{workspace.username}</strong>.</p>
-            <p><a href={track.href}>Open {track.title}</a></p>
+            <p><a href={requested?.track === selected ? requested.href : track.href}>Open {requested?.track === selected ? requested.label : track.title}</a></p>
             {workspace.merchantCode && <p><a href={`/pay/m/${workspace.merchantCode}`}>Open your demo checkout</a></p>}
           </> : <>
           <h2 id="sandbox-access">{action === "register" ? "Create your sandbox account" : "Sign in to the sandbox"}</h2>
@@ -79,6 +81,12 @@ export function SandboxHome() {
           </>}
         </section>
       </div>
+      <section className="sb-card sb-directory" aria-labelledby="sandbox-directory">
+        <h2 id="sandbox-directory">{track.title} browser tools</h2>
+        <p className="muted">Open a tool on this device. No app installation required.</p>
+        <ul>{sandboxPaths[selected].map(([label,href])=><li key={href}><a href={href}>{label}</a></li>)}</ul>
+        <p className="sb-foot">Airtime, bills, cards, savings, lending and physical hardware tests are not part of this public browser release.</p>
+      </section>
       <p className="sb-foot"><strong>Test data only.</strong> No live payments. Do not enter real customer, staff or payment details.</p>
     </main>
   </div>;
