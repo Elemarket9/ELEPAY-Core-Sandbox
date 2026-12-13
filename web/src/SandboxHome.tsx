@@ -3,6 +3,7 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import { BrandMark } from "./ui/Icons";
 import { sandboxPasswordAccess } from "./auth";
+import { SandboxShowcase } from "./SandboxShowcase";
 import "./sandbox-home.css";
 
 const tracks = [
@@ -66,23 +67,23 @@ export function SandboxHome() {
   return <div className="sb-wrap">
     <header className="sb-top"><a href="/" className="sb-brand"><BrandMark size={27} /> ELEPAY <span>CORE</span></a><a href="#sandbox-testing" className="sb-pill">Try the sandbox</a></header>
     <main className="sb-main">
-      <section className="sb-hero sb-readme" aria-labelledby="elepay-overview">
-        <p className="sb-kicker">About ELEPAY Core</p>
-        <h1 id="elepay-overview">Payments and business tools, built for Ghana.</h1>
-        <p className="sb-intro">ELEPAY Core is a payment and wallet platform for merchants, marketplaces and developers. Businesses can collect payments, manage sales and refunds, and track what they’re owed from one workspace.</p>
-        <dl className="sb-overview">
-          <div><dt>Customers</dt><dd>Pay merchants, send money from a wallet and view statements.</dd></div>
-          <div><dt>Businesses</dt><dd>Collect payments, split marketplace orders across sellers, and manage refunds, settlements and payouts.</dd></div>
-          <div><dt>Restaurants</dt><dd>Take orders at the register or table and send them straight to the kitchen display.</dd></div>
-          <div><dt>Developers</dt><dd>Integrate checkout, manage test API keys and track webhook deliveries.</dd></div>
-        </dl>
-        <a className="sb-readme-link" href="https://github.com/Elemarket9/ELEPAY-Core-Sandbox/blob/sandbox/kitchen-account-scope/README.md">Read the full ELEPAY Core README</a>
+      <section className="sb-hero sb-visual-hero" aria-labelledby="elepay-overview">
+        <div className="sb-visual-intro">
+          <p className="sb-kicker">Payment gateway · Ghana</p>
+          <h1 id="elepay-overview">From the sale to the books.</h1>
+          <p className="sb-intro">ELEPAY Core connects checkout, wallets, and business tools. Take payments, run a register, and reconcile sales in one place.</p>
+          <div className="sb-visual-actions">
+            <a href="#sandbox-testing" className="sb-hero-action">Explore testing features <span aria-hidden="true">↓</span></a>
+            <a className="sb-readme-link" href="#about-elepay-core">About ELEPAY Core</a>
+          </div>
+        </div>
+        <SandboxShowcase onSelect={href => { if (!busy) selectFeature(href); }} />
       </section>
 
       <section className="sb-card sb-testing" aria-labelledby="sandbox-testing">
         <p className="sb-kicker">Public sandbox</p>
         <h2 id="sandbox-testing">Try ELEPAY in your browser</h2>
-        <p className="sb-form-intro" id="sandbox-test-note">Choose a feature below to see how to test it. Use test funds and dummy data only. No live payments or app installation.</p>
+        <p className="sb-form-intro" id="sandbox-test-note">Pick a workflow. Use test data only; no real payments or app install.</p>
         <label htmlFor="sb-feature">Testing features</label>
         <select id="sb-feature" value={feature} disabled={busy} aria-describedby="sandbox-test-note" aria-controls="sb-test-panel" onChange={e => selectFeature(e.target.value)}>
           <option value="">Choose a feature to test</option>
@@ -156,7 +157,21 @@ export function SandboxHome() {
         </section>
       </>}
       </div>
-      <p className="sb-foot">Airtime, bills, physical cards, savings, lending and hardware aren’t part of this public browser test.</p>
+      <section className="sb-about" id="about-elepay-core" aria-labelledby="sb-about-title">
+        <h2 id="sb-about-title">About ELEPAY Core</h2>
+        <p>ELEPAY Core is a Ghana-built payment gateway for merchants, marketplaces and developers. It connects payments to the work that comes before and after a sale.</p>
+        <details>
+          <summary>What can I test?</summary>
+          <dl className="sb-overview">
+            <div><dt>Customers</dt><dd>Pay merchants, send wallet money and view statements.</dd></div>
+            <div><dt>Businesses</dt><dd>Collect payments, split orders across sellers and manage refunds, settlements and payouts.</dd></div>
+            <div><dt>Restaurants</dt><dd>Send orders from waiter or register to the kitchen display, then close the sale.</dd></div>
+            <div><dt>Developers</dt><dd>Explore checkout APIs, test keys and webhook deliveries.</dd></div>
+          </dl>
+          <p className="sb-foot">Airtime, bills, physical cards, savings, lending and hardware aren’t part of the public browser test.</p>
+        </details>
+        <a className="sb-readme-link" href="https://github.com/Elemarket9/ELEPAY-Core-Sandbox/blob/sandbox/kitchen-account-scope/README.md">Read the full ELEPAY Core README <span aria-hidden="true">↗</span></a>
+      </section>
       <p className="sb-foot"><strong>Test data only.</strong> No live payments. Do not enter real customer, staff or payment details.</p>
     </main>
   </div>;
