@@ -1,3 +1,5 @@
+import { sandboxTarget, sandboxWeb } from "./sandboxNavigation";
+import { SandboxWaiter } from "./SandboxWaiter";
 import { SandboxHome } from "./SandboxHome";
 import { lazy, StrictMode, Suspense, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -113,6 +115,12 @@ function SignedIn({
 
   if (token === undefined || !profileLoaded) return null;
   if (!token) {
+    if (sandboxWeb && roles.length === 0) {
+      const target = sandboxTarget(window.location.pathname + window.location.search) ?? sandboxTarget(window.location.pathname);
+      return <main className="narrow"><h1>Sign in to Core Sandbox</h1><p>No app, email or OTP needed.</p>
+        <a href={target ? `/?open=${encodeURIComponent(target.href)}` : "/"}>Open sandbox sign-in</a>
+      </main>;
+    }
     return <LoginScreen roles={roles} onAuthenticated={loadSession} />;
   }
   if (!tokenHasAnyRole(token, roles, profile)) {
@@ -145,7 +153,7 @@ function SignedIn({
 
 function App() {
   const path = window.location.pathname;
-  const sandboxLaunch = import.meta.env.VITE_ELEPAY_SANDBOX_LAUNCH === "true";
+  const sandboxLaunch = sandboxWeb;
   const [callbackDone, setCallbackDone] = useState(false);
   const [callbackError, setCallbackError] = useState<string | null>(null);
   const [sessionProfile, setSessionProfile] = useState<CallerProfile | null>(null);
@@ -238,6 +246,7 @@ function App() {
       </nav>
     </header>
   );
+  if (sandboxLaunch && path === "/merchant/waiter") return <>{header}<SignedIn onAuthChange={setSessionProfile}><SandboxWaiter /></SignedIn></>;
   if (path.startsWith("/merchant")) return <>{header}<SignedIn onAuthChange={setSessionProfile}><MerchantDashboard /></SignedIn></>;
   if (path.startsWith("/developer")) return <>{header}<SignedIn onAuthChange={setSessionProfile}><DeveloperPortal /></SignedIn></>;
   if (path.startsWith("/ops")) return <>{header}<SignedIn roles={["ops"]} onAuthChange={setSessionProfile}><OpsConsole /></SignedIn></>;
