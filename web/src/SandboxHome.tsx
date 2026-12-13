@@ -1,7 +1,7 @@
 import { sandboxPaths, sandboxTarget } from "./sandboxNavigation";
 import { useState } from "react";
 import type { FormEvent } from "react";
-import { BrandMark } from "./ui/Icons";
+import { BrandMark, IconCreditCard, IconArrowLeftRight, IconUtensils, IconCheckCircle, IconReceipt, IconKey } from "./ui/Icons";
 import { sandboxPasswordAccess } from "./auth";
 import { SandboxShowcase } from "./SandboxShowcase";
 import "./sandbox-home.css";
@@ -16,6 +16,12 @@ const tracks = [
   { id: "developer", title: "Developer", summary: "Explore the API and test event workflows.",
     steps: ["Open the API reference to explore available operations.", "Use your own sandbox workspace for test keys and webhooks.", "Avoid real payment data and use an HTTPS endpoint you control."] },
 ] as const;
+
+function LinkArrow({ diagonal = false }: { diagonal?: boolean }) {
+  return <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <path d={diagonal ? "M4 12 12 4M6 4h6v6" : "M3 8h10m-4-4 4 4-4 4"} />
+  </svg>;
+}
 
 export function SandboxHome() {
   const requested = sandboxTarget(new URLSearchParams(window.location.search).get("open"));
@@ -64,18 +70,64 @@ export function SandboxHome() {
     }
   }
 
-  return <div className="sb-wrap">
-    <header className="sb-top"><a href="/" className="sb-brand"><BrandMark size={27} /> ELEPAY <span>CORE</span></a><a href="#sandbox-testing" className="sb-pill">Try the sandbox</a></header>
+  return <div className="sb-wrap ep-landing">
+    <header className="sb-top ep-header">
+      <a href="/" className="sb-brand" aria-label="ELEPAY Core home"><BrandMark size={30} /> ELEPAY <span>CORE</span></a>
+      <nav aria-label="Main navigation" className="ep-nav">
+        <a href="#about-elepay-core">Platform</a>
+        <a href="#product-tour">Product tour</a>
+        <a href="#developer-resources">Developers</a>
+      </nav>
+      <a href="#sandbox-testing" className="ep-header-cta">Open sandbox <LinkArrow diagonal /></a>
+    </header>
     <main className="sb-main">
-      <section className="sb-hero sb-visual-hero" aria-labelledby="elepay-overview">
-        <div className="sb-visual-intro">
-          <p className="sb-kicker">Payment gateway · Ghana</p>
-          <h1 id="elepay-overview">From the sale to the books.</h1>
-          <p className="sb-intro">ELEPAY Core connects checkout, wallets, and business tools. Take payments, run a register, and reconcile sales in one place.</p>
-          <div className="sb-visual-actions">
-            <a href="#sandbox-testing" className="sb-hero-action">Explore testing features <span aria-hidden="true">↓</span></a>
-            <a className="sb-readme-link" href="#about-elepay-core">About ELEPAY Core</a>
+      <section className="ep-hero" aria-labelledby="elepay-overview">
+        <div className="ep-hero-copy">
+          <p className="ep-eyebrow"><span /> PAYMENT INFRASTRUCTURE · GHANA</p>
+          <h1 id="elepay-overview">Payments and merchant operations, <em>connected.</em></h1>
+          <p className="ep-lead">Accept mobile money and cards, run in-person sales, and reconcile what each seller is owed. All with one Ghana-built payment gateway.</p>
+          <div className="ep-actions">
+            <a href="#sandbox-testing" className="ep-primary">Explore the sandbox <LinkArrow /></a>
+            <a href="#developer-resources" className="ep-secondary">Developer resources <LinkArrow diagonal /></a>
           </div>
+          <p className="ep-test-note">Public test environment. No real money moves.</p>
+        </div>
+        <div className="ep-hero-art" aria-label="Illustration of a checkout and settlement">
+          <div className="ep-board">
+            <div className="ep-board-head">
+              <div><BrandMark size={27} /><span><strong>Payment activity</strong><small>Merchant workspace</small></span></div>
+              <span className="ep-board-mode">TEST DATA</span>
+            </div>
+            <div className="ep-board-main">
+              <div><span>Checkout total</span><strong>GH₵120.00</strong></div>
+              <span className="ep-status"><IconCheckCircle size={15} /> Payment received</span>
+            </div>
+            <div className="ep-board-item"><IconCreditCard size={19} /><div><strong>Mobile money checkout</strong><small>Order #1042</small></div><b>GH₵120.00</b></div>
+            <div className="ep-board-item"><IconReceipt size={19} /><div><strong>Digital receipt</strong><small>Linked to the same order</small></div><b>Issued</b></div>
+          </div>
+          <div className="ep-settlement">
+            <div><span className="ep-settlement-icon"><IconArrowLeftRight size={17} /></span><strong>Split settlement</strong></div>
+            <div className="ep-settlement-bar" aria-hidden="true"><span /><span /></div>
+            <dl><div><dt>Seller</dt><dd>GH₵100.00</dd></div><div><dt>Delivery</dt><dd>GH₵20.00</dd></div></dl>
+          </div>
+        </div>
+      </section>
+      <section className="ep-platform" id="about-elepay-core" aria-labelledby="sb-about-title">
+        <div className="ep-section-intro">
+          <p className="sb-kicker">The platform</p>
+          <h2 id="sb-about-title">One gateway, from checkout to settlement.</h2>
+        </div>
+        <div className="ep-platform-grid">
+          <article><IconCreditCard size={23} /><h3>Accept payments</h3><p>Collect mobile money and card payments at checkout or through a payment link.</p></article>
+          <article><IconUtensils size={23} /><h3>Run in-person sales</h3><p>Connect the register, waiter and kitchen display so the same order follows every step.</p></article>
+          <article><IconArrowLeftRight size={23} /><h3>Track the money</h3><p>See refunds, wallet activity and split settlements without losing track of the original sale.</p></article>
+        </div>
+      </section>
+      <section className="ep-tour" id="product-tour" aria-labelledby="ep-tour-title">
+        <div className="ep-section-intro">
+          <p className="sb-kicker">Product tour</p>
+          <h2 id="ep-tour-title">See how it works.</h2>
+          <p>Explore four example workflows before running your own test.</p>
         </div>
         <SandboxShowcase onSelect={href => { if (!busy) selectFeature(href); }} />
       </section>
@@ -83,7 +135,7 @@ export function SandboxHome() {
       <section className="sb-card sb-testing" aria-labelledby="sandbox-testing">
         <p className="sb-kicker">Public sandbox</p>
         <h2 id="sandbox-testing">Try ELEPAY in your browser</h2>
-        <p className="sb-form-intro" id="sandbox-test-note">Pick a workflow. Use test data only; no real payments or app install.</p>
+        <p className="sb-form-intro" id="sandbox-test-note">Choose a workflow below. Use test data only; no app install is needed.</p>
         <label htmlFor="sb-feature">Testing features</label>
         <select id="sb-feature" value={feature} disabled={busy} aria-describedby="sandbox-test-note" aria-controls="sb-test-panel" onChange={e => selectFeature(e.target.value)}>
           <option value="">Choose a feature to test</option>
@@ -157,22 +209,20 @@ export function SandboxHome() {
         </section>
       </>}
       </div>
-      <section className="sb-about" id="about-elepay-core" aria-labelledby="sb-about-title">
-        <h2 id="sb-about-title">About ELEPAY Core</h2>
-        <p>ELEPAY Core is a Ghana-built payment gateway for merchants, marketplaces and developers. It connects payments to the work that comes before and after a sale.</p>
-        <details>
-          <summary>What can I test?</summary>
-          <dl className="sb-overview">
-            <div><dt>Customers</dt><dd>Pay merchants, send wallet money and view statements.</dd></div>
-            <div><dt>Businesses</dt><dd>Collect payments, split orders across sellers and manage refunds, settlements and payouts.</dd></div>
-            <div><dt>Restaurants</dt><dd>Send orders from waiter or register to the kitchen display, then close the sale.</dd></div>
-            <div><dt>Developers</dt><dd>Explore checkout APIs, test keys and webhook deliveries.</dd></div>
-          </dl>
-          <p className="sb-foot">Airtime, bills, physical cards, savings, lending and hardware aren’t part of the public browser test.</p>
-        </details>
-        <a className="sb-readme-link" href="https://github.com/Elemarket9/ELEPAY-Core-Sandbox/blob/sandbox/kitchen-account-scope/README.md">Read the full ELEPAY Core README <span aria-hidden="true">↗</span></a>
+      <section className="ep-developers" id="developer-resources" aria-labelledby="ep-dev-title">
+        <IconKey size={24} />
+        <div><p className="sb-kicker">For developers</p><h2 id="ep-dev-title">Build your first integration.</h2>
+          <p>Start with the quickstart and test card or mobile money details. Use the OpenAPI schema to explore available endpoints.</p></div>
+        <div className="ep-doc-links">
+          <a href="https://github.com/Elemarket9/ELEPAY-Core-Sandbox/blob/sandbox/kitchen-account-scope/docs/sandbox-web-developers.md">Quickstart and test fixtures <LinkArrow diagonal /></a>
+          <a href="/v3/api-docs">OpenAPI schema <LinkArrow diagonal /></a>
+        </div>
       </section>
-      <p className="sb-foot"><strong>Test data only.</strong> No live payments. Do not enter real customer, staff or payment details.</p>
+      <footer className="ep-footer">
+        <a href="/" className="sb-brand"><BrandMark size={24} /> ELEPAY <span>CORE</span></a>
+        <p>Public sandbox. Never enter real customer or payment details.</p>
+        <a href="https://github.com/Elemarket9/ELEPAY-Core-Sandbox/blob/sandbox/kitchen-account-scope/README.md">Project README <LinkArrow diagonal /></a>
+      </footer>
     </main>
   </div>;
 }
