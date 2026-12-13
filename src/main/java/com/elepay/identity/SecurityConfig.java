@@ -179,7 +179,12 @@ class SecurityConfig {
                                 "Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(self)")))
                 .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> {
-                    if (!allowDevSandbox) {
+                    if (NativeAuthService.sandboxPasswordEnabled(env)) {
+                        auth.requestMatchers(HttpMethod.POST, "/v1/auth/sandbox/access").permitAll();
+                    } else {
+                        auth.requestMatchers("/v1/auth/sandbox/**").denyAll();
+                    }
+                    if (!allowDevSandbox || NativeAuthService.sandboxPasswordEnabled(env)) {
                         auth.requestMatchers("/sandbox/**", "/dev/token").denyAll();
                     } else {
                         auth.requestMatchers("/sandbox/**", "/dev/token").permitAll();
