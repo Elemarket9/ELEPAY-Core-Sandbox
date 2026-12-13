@@ -290,3 +290,11 @@
   .ep-lead { margin-block: 13px 17px; }
   .ep-tour { padding: 12px; }
 }
+
+.ep-starter-paths { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; margin: 16px 0 20px; }
+.ep-starter-paths a { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 9px; min-height: 61px; padding: 10px 12px; background: #f3f7f1; border: 1px solid #d9e6d8; border-radius: 9px; text-decoration: none; }
+.ep-starter-paths a:hover { background: #e8f2e6; }
+.ep-starter-paths strong, .ep-starter-paths small { display: block; }
+.ep-starter-paths strong { font-size: .87rem; }
+.ep-starter-paths small { color: var(--ep-muted); font-size: .73rem; }
+@media (max-width: 575px) { .ep-starter-paths { grid-template-columns: 1fr; } }

@@ -135,7 +135,15 @@ export function SandboxHome() {
       <section className="sb-card sb-testing" aria-labelledby="sandbox-testing">
         <p className="sb-kicker">Public sandbox</p>
         <h2 id="sandbox-testing">Try ELEPAY in your browser</h2>
-        <p className="sb-form-intro" id="sandbox-test-note">Choose a workflow below. Use test data only; no app install is needed.</p>
+        <p className="sb-form-intro" id="sandbox-test-note">Start with a common task, or choose any workflow below. Use test data only.</p>
+        <div className="ep-starter-paths" aria-label="Suggested first tests">
+          <a href="#sandbox-testing" onClick={() => { if (!busy) selectFeature(sandboxPaths.merchant[0][1]); }}>
+            <IconCreditCard size={21} /><span><strong>Run a test checkout</strong><small>Try a card or mobile money payment.</small></span><LinkArrow />
+          </a>
+          <a href="#sandbox-testing" onClick={() => { if (!busy) selectFeature(sandboxPaths.developer[0][1]); }}>
+            <IconKey size={21} /><span><strong>Make your first API call</strong><small>Open the API explorer and test tools.</small></span><LinkArrow />
+          </a>
+        </div>
         <label htmlFor="sb-feature">Testing features</label>
         <select id="sb-feature" value={feature} disabled={busy} aria-describedby="sandbox-test-note" aria-controls="sb-test-panel" onChange={e => selectFeature(e.target.value)}>
           <option value="">Choose a feature to test</option>
