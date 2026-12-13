@@ -91,7 +91,7 @@ class SandboxPasswordAccountsIT extends PostgresTestBase {
     }
 
     @Test
-    void sandboxOwnerCanAssignABranchWaiterAndTheWaiterSubmitsOneKitchenTicket() {
+    void waiterOrderReachesKitchenAndClosesAfterRegisterPayment() {
         var http = RestClient.create("http://127.0.0.1:" + port);
         var id = UUID.randomUUID().toString().substring(0, 8);
         String password = "Unique browser waiter test 44";
@@ -122,6 +122,26 @@ class SandboxPasswordAccountsIT extends PostgresTestBase {
         assertThat(http.get().uri(room+"/orders").headers(h->h.setBearerAuth(waiter))
                 .retrieve().body(JsonNode.class).size()).isEqualTo(1);
         String orderId = result.get("orderId").asString();
+        String ticketId = result.get("ticketId").asString();
+        String kitchen = "/v1/restaurant/kds/tickets/";
+        var active = http.get().uri(kitchen+"active/"+shop).headers(h -> h.setBearerAuth(owner))
+                .retrieve().body(JsonNode.class);
+        assertThat(active.size()).isEqualTo(1);
+        assertThat(active.get(0).get("id").asString()).isEqualTo(ticketId);
+        assertThat(active.get(0).get("orderId").asString()).isEqualTo(orderId);
+        for (String from : java.util.List.of("NEW","PREPARING")) {
+            http.post().uri(kitchen+ticketId+"/advance").headers(h -> h.setBearerAuth(owner))
+                    .body(Map.of("from",from,"actionId",UUID.randomUUID().toString()))
+                    .retrieve().toBodilessEntity();
+        }
+        http.post().uri(room+"/orders/"+orderId+"/served").headers(h -> h.setBearerAuth(waiter))
+                .header("Idempotency-Key", UUID.randomUUID().toString()).retrieve().toBodilessEntity();
+        http.post().uri(room+"/orders/"+orderId+"/bill").headers(h -> h.setBearerAuth(waiter))
+                .retrieve().toBodilessEntity();
+        String closeTable = room+"/orders/"+orderId+"/close-table";
+        assertThat(http.post().uri(closeTable).headers(h -> h.setBearerAuth(waiter))
+                .<Integer>exchange((req,res) -> res.getStatusCode().value())).isEqualTo(409);
+
         var serial = "IT-" + id;
         String pos = "/v1/pos";
         var terminal = http.post().uri(pos+"/terminals/register").headers(h -> h.setBearerAuth(owner))
@@ -156,6 +176,12 @@ class SandboxPasswordAccountsIT extends PostgresTestBase {
         assertThat(drawer.get("expectedCashPesewas").asLong()).isEqualTo(2000+due);
         assertThat(http.get().uri(pos+"/orders/"+orderId+"/receipt").headers(h -> h.setBearerAuth(owner))
                 .retrieve().body(JsonNode.class).get("receiptNumber").asString()).isNotBlank();
+        http.post().uri(closeTable).headers(h -> h.setBearerAuth(waiter)).retrieve().toBodilessEntity();
+        var closed = http.get().uri(room+"/tables").headers(h -> h.setBearerAuth(waiter))
+                .retrieve().body(JsonNode.class).get(0);
+        assertThat(closed.get("id").asString()).isEqualTo(table);
+        assertThat(closed.get("status").asString()).isEqualTo("DIRTY");
+
 
     }
 }
