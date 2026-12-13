@@ -58,4 +58,37 @@ class SandboxPasswordAccountsIT extends PostgresTestBase {
                 "identifier", user + "@tester.elepay.invalid", "password", password))
                 .<Integer>exchange((req, res) -> res.getStatusCode().value())).isEqualTo(401);
     }
+
+    @Test
+    void sandboxOwnerCanAssignABranchWaiterAndTheWaiterSubmitsOneKitchenTicket() {
+        var http = RestClient.create("http://127.0.0.1:" + port);
+        var id = UUID.randomUUID().toString().substring(0, 8);
+        String password = "Unique browser waiter test 44";
+        var endpoint = "/v1/auth/sandbox/access";
+        var owner = http.post().uri(endpoint).body(Map.of("action","register","username","owner-"+id,"password",password))
+                .retrieve().body(JsonNode.class).get("accessToken").asString();
+        var waiter = http.post().uri(endpoint).body(Map.of("action","register","username","waiter-"+id,"password",password))
+                .retrieve().body(JsonNode.class).get("accessToken").asString();
+        var shop = http.get().uri("/v1/merchants").headers(h->h.setBearerAuth(owner)).retrieve().body(JsonNode.class).get(0).get("id").asString();
+        String merchant = "/v1/merchants/"+shop;
+        var branch = http.get().uri(merchant+"/branches").headers(h->h.setBearerAuth(owner))
+                .retrieve().body(JsonNode.class).get(0).get("id").asString();
+        http.post().uri("/v1/auth/sandbox/waiter").headers(h->h.setBearerAuth(owner))
+                .body(Map.of("username","waiter-"+id,"merchantId",shop,"branchId",branch)).retrieve().toBodilessEntity();
+        String room="/v1/restaurant/waiter/"+shop;
+        var table=http.get().uri(room+"/tables").headers(h->h.setBearerAuth(waiter))
+                .retrieve().body(JsonNode.class).get(0).get("id").asString();
+        var item=http.get().uri(room+"/menu").headers(h->h.setBearerAuth(waiter))
+                .retrieve().body(JsonNode.class).get(0).get("variantId").asString();
+        var order=Map.of("tableId",table,"items",java.util.List.of(Map.of("variantId",item,"quantity",1,"course","MAIN")));
+        String key=UUID.randomUUID().toString();
+        var result=http.post().uri(room+"/orders").headers(h->h.setBearerAuth(waiter)).header("Idempotency-Key",key)
+                .body(order).retrieve().body(JsonNode.class);
+        var retry=http.post().uri(room+"/orders").headers(h->h.setBearerAuth(waiter)).header("Idempotency-Key",key)
+                .body(order).retrieve().body(JsonNode.class);
+        assertThat(result.get("ticketId").asString()).isNotBlank();
+        assertThat(retry.get("ticketId").asString()).isEqualTo(result.get("ticketId").asString());
+        assertThat(http.get().uri(room+"/orders").headers(h->h.setBearerAuth(waiter))
+                .retrieve().body(JsonNode.class).size()).isEqualTo(1);
+    }
 }
