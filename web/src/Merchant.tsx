@@ -1,3 +1,4 @@
+import { sandboxView } from "./sandboxNavigation";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import QRCode from "qrcode";
 import { api, newKey } from "./api";
@@ -139,7 +140,7 @@ export function MerchantDashboard() {
   const [merchants, setMerchants] = useState<MerchantView[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [current, setCurrent] = useState<string | null>(null);
-  const [tab, setTab] = useState<MerchantTab>("Overview");
+  const [tab, setTab] = useState<MerchantTab>(() => sandboxView(TABS, "Overview"));
   const [copiedCode, setCopiedCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
