@@ -111,14 +111,41 @@ async function authPost<T>(path: string, body: unknown): Promise<T> {
   return (parsed ?? {}) as T;
 }
 
-export async function sandboxPasswordAccess(action: "register" | "login", username: string, password: string) {
+async function requestSandboxPasswordSession(action: "register" | "login", username: string, password: string) {
   const result = await authPost<{ username: string; accessToken: string; merchantCode?: string }>("/v1/auth/sandbox/access", { action, username, password });
   if (!result.accessToken) throw new Error("Sandbox sign-in did not return a session");
+  return result;
+}
+
+export async function sandboxPasswordAccess(action: "register" | "login", username: string, password: string) {
+  const result = await requestSandboxPasswordSession(action, username, password);
   sessionStorage.removeItem(DEV_KEY);
   sessionStorage.removeItem(USER_KEY);
   sessionStorage.removeItem(KEY_SETUP_KEY);
   sessionStorage.setItem(NATIVE_KEY, result.accessToken);
   return { username: result.username, merchantCode: result.merchantCode };
+}
+
+// Use only for sandbox test staff. Creating the test account must not replace the owner session.
+export async function requestSandboxTestStaff(action: "register" | "login", username: string, password: string) {
+  if (import.meta.env.VITE_ELEPAY_SANDBOX_LAUNCH !== "true") throw new Error("Test staff is sandbox-only");
+  return requestSandboxPasswordSession(action, username, password);
+}
+
+export function openSandboxWaiterTab(accessToken: string): void {
+  if (import.meta.env.VITE_ELEPAY_SANDBOX_LAUNCH !== "true" || !accessToken) throw new Error("Waiter session is not ready");
+  // Keep the URL free of credentials, and clear the owner storage copy before loading any app page.
+  const child = window.open("about:blank", "_blank");
+  if (!child) throw new Error("Allow pop-ups to open the waiter tab, or use the test login below.");
+  try {
+    child.sessionStorage.clear();
+    child.sessionStorage.setItem(NATIVE_KEY, accessToken);
+    child.opener = null;
+    child.location.replace(window.location.origin + "/merchant/waiter");
+  } catch {
+    child.close();
+    throw new Error("Could not open a separate waiter session. Use the test login below.");
+  }
 }
 
 export async function registerAccount(input: {

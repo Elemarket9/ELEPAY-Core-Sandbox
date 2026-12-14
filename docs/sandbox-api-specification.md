@@ -2,7 +2,7 @@
 
 **Base URL:** `https://elepay.elevoratrading.com` · **API prefix:** `/v1` · **Amounts:** integer GHS pesewas (250 = GH₵2.50). This is a simulation environment, not ELEPAY IPN or live processing.
 
-- [Machine-readable OpenAPI JSON](https://elepay.elevoratrading.com/v3/api-docs)
+- [Public sandbox OpenAPI JSON](https://elepay.elevoratrading.com/v3/api-docs): an allowlist of supported developer flows, not the internal server schema.
 - [Authenticated sandbox API Explorer](https://elepay.elevoratrading.com/developer?view=API%20Explorer)
 - [Browser guide and test payment fixtures](sandbox-web-developers.md)
 - [Merchant API reference](merchant-api.md) · [Wallet API](wallet-api.md)
