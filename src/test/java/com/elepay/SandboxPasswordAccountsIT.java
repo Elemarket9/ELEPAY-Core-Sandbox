@@ -104,8 +104,15 @@ class SandboxPasswordAccountsIT extends PostgresTestBase {
         var activity = http.get().uri("/v1/wallet/operations").headers(h -> h.setBearerAuth(bearer))
                 .retrieve().body(JsonNode.class);
         assertThat(activity.size()).isEqualTo(1);
-        var checkout = http.post().uri("/v1/public/merchant-codes/" + seller.get("merchantCode").asString() + "/checkouts")
+        String checkoutPath = "/v1/public/merchant-codes/" + seller.get("merchantCode").asString() + "/checkouts";
+        String checkoutKey = UUID.randomUUID().toString();
+        var checkout = http.post().uri(checkoutPath).header("Idempotency-Key", checkoutKey)
                 .body(Map.of("amount",125)).retrieve().body(JsonNode.class);
+        var checkoutReplay = http.post().uri(checkoutPath).header("Idempotency-Key", checkoutKey)
+                .body(Map.of("amount",125)).retrieve().body(JsonNode.class);
+        assertThat(checkoutReplay).isEqualTo(checkout);
+        assertThat(http.post().uri(checkoutPath).header("Idempotency-Key", checkoutKey)
+                .body(Map.of("amount",126)).<Integer>exchange((req,res) -> res.getStatusCode().value())).isEqualTo(409);
         String reference = checkout.get("reference").asString();
         http.post().uri("/v1/checkouts/"+reference+"/pay/wallet").headers(h -> h.setBearerAuth(bearer))
                 .header("Idempotency-Key", UUID.randomUUID().toString()).retrieve().toBodilessEntity();
