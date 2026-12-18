@@ -162,10 +162,10 @@ class AdversarialWalletRiskCheckoutRegressionTest extends PostgresTestBase {
         assertThat(blockedTransfer.status()).isEqualTo(403);
         assertThat(blockedTransfer.body().get("code").asString()).isEqualTo("risk_blocked");
 
-        // Merchant payout exceeding 1h velocity amount cap (500,000 pesewas) is blocked by RiskEngineService
+        // Merchant payout over the hourly limit for merchants (GHS 50,000 by default, a console setting) is blocked
         String ownerToken = api.token("risk-owner-" + s);
         UUID merchantId = createApprovedMerchant(ownerToken);
-        fundMerchant(merchantId, 700_000L);
+        fundMerchant(merchantId, 6_000_000L);
         db.sql("""
                 INSERT INTO settlement_destination
                     (id, owner_type, owner_id, type, network, account_number, account_name, verification, verified_name, status, created_by, cooling_off_until)
@@ -176,13 +176,25 @@ class AdversarialWalletRiskCheckoutRegressionTest extends PostgresTestBase {
                 ownerToken, UUID.randomUUID().toString(),
                 Map.of("description", "Excessive payout", "items", List.of(Map.of(
                         "reference", "po-risk-high",
-                        "amount", 600_000L,
+                        "amount", 5_100_000L,
                         "type", "momo",
                         "network", "mtn",
                         "accountNumber", "0245550005",
                         "accountName", "Merchant Owner"))));
         assertThat(blockedPayout.status()).isEqualTo(409);
         assertThat(blockedPayout.body().get("code").asString()).isEqualTo("risk_blocked");
+
+        // GHS 6,000 of wages used to be refused by a limit meant for one customer's wallet.
+        var wages = api.call("POST", "/v1/merchants/" + merchantId + "/payout-batches",
+                ownerToken, UUID.randomUUID().toString(),
+                Map.of("description", "Wages", "items", List.of(Map.of(
+                        "reference", "po-wages",
+                        "amount", 600_000L,
+                        "type", "momo",
+                        "network", "mtn",
+                        "accountNumber", "0245550005",
+                        "accountName", "Merchant Owner"))));
+        assertThat(wages.status()).as(wages.body().toString()).isEqualTo(200);
 
         // Normal low-risk merchant payout still passes cleanly
         var okPayout = api.call("POST", "/v1/merchants/" + merchantId + "/payout-batches",
@@ -292,5 +304,33 @@ class AdversarialWalletRiskCheckoutRegressionTest extends PostgresTestBase {
                 null, UUID.randomUUID().toString(), Map.of("method", "ghqr", "phone", localBoundPhone));
         assertThat(okGhqr.status()).isEqualTo(200);
         assertThat(okGhqr.body().get("status").asString()).isEqualTo("processing");
+    }
+
+    @Test
+    void publicCardCheckoutSignalsPhoneRequirementWithoutReturningTheBoundNumber() {
+        String ownerToken = api.token("chk-card-owner-" + UUID.randomUUID());
+        UUID merchantId = createApprovedMerchant(ownerToken);
+        String boundPhone = TestApi.uniquePhone();
+        String createPath = "/v1/merchants/" + merchantId + "/checkouts";
+        for (boolean bound : List.of(true, false)) {
+            Map<String, Object> create = bound ? Map.of("amount", 5_000L, "payerPhone", "+" + boundPhone)
+                    : Map.of("amount", 5_000L);
+            var created = api.call("POST", createPath, ownerToken, UUID.randomUUID().toString(), create);
+            assertThat(created.status()).isEqualTo(200);
+            String path = "/v1/public/checkouts/" + created.body().get("reference").asString();
+            var view = api.call("GET", path, null, null, null);
+            assertThat(view.status()).isEqualTo(200);
+            assertThat(view.body().get("cardPhoneRequired").isBoolean()).isTrue();
+            assertThat(view.body().get("cardPhoneRequired").asBoolean()).isEqualTo(bound);
+            assertThat(view.body().toString()).doesNotContain(boundPhone, "payerPhone");
+            String localPhone = "0" + boundPhone.substring(3);
+            Map<String, String> payment = bound ? Map.of("method", "card", "phone", localPhone)
+                    : Map.of("method", "card");
+            var result = api.call("POST", path + "/pay", null, UUID.randomUUID().toString(), payment);
+            assertThat(result.status()).isEqualTo(200);
+            assertThat(result.body().get("status").asString()).isEqualTo("processing");
+            assertThat(result.body().get("method").asString()).isEqualTo("card");
+            assertThat(result.body().toString()).doesNotContain(boundPhone, localPhone);
+        }
     }
 }

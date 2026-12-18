@@ -1,9 +1,7 @@
 package com.elepay.common;
 
 import java.net.http.HttpClient;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -11,7 +9,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
-import org.springframework.core.env.Profiles;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
@@ -26,8 +23,8 @@ import org.springframework.web.client.RestClient;
  *
  * <p>Supports real provider integrations for Ghana and international deployments:
  * <ul>
- *   <li>SMS: {@code arkesel}, {@code hubtel}, {@code twilio}, {@code webhook}, or {@code log} (non-prod only).</li>
- *   <li>Email: {@code resend}, {@code sendgrid}, {@code webhook}, or {@code log} (non-prod only).</li>
+ *   <li>SMS: {@code webhook}, or {@code log} (non-prod only).</li>
+ *   <li>Email: {@code webhook}, or {@code log} (non-prod only).</li>
  * </ul>
  *
  * <p>In production profiles, {@code log} mode fails closed so verification codes are never silently dropped.
@@ -93,7 +90,7 @@ public class VerificationDelivery {
             @Value("${elepay.notifications.email.provider:log}") String emailProvider,
             @Value("${elepay.notifications.email.api-url:}") String emailApiUrl,
             @Value("${elepay.notifications.email.api-key:}") String emailApiKey,
-            @Value("${elepay.notifications.email.from:no-reply@elepay.gh}") String emailFrom,
+            @Value("${elepay.notifications.email.from:}") String emailFrom,
             @Value("${elepay.notifications.http.connect-timeout-ms:5000}") long connectTimeoutMs,
             @Value("${elepay.notifications.http.read-timeout-ms:10000}") long readTimeoutMs) {
         // HTTP/1.1: provider APIs don't need HTTP/2, and the JDK's cleartext h2c upgrade on a POST is
@@ -115,7 +112,7 @@ public class VerificationDelivery {
         this.emailProvider = normalize(emailProvider, "log");
         this.emailApiUrl = emailApiUrl == null ? "" : emailApiUrl.trim();
         this.emailApiKey = emailApiKey == null ? "" : emailApiKey.trim();
-        this.emailFrom = emailFrom == null || emailFrom.isBlank() ? "no-reply@elepay.gh" : emailFrom.trim();
+        this.emailFrom = emailFrom == null ? "" : emailFrom.trim();
     }
 
     /**
@@ -185,36 +182,9 @@ public class VerificationDelivery {
 
     private void dispatchEmailHttp(String email, String subject, String purposeLabel, String body, String code) {
         switch (emailProvider) {
-            case "resend" -> {
-                String url = emailApiUrl.isBlank() ? "https://api.resend.com/emails" : emailApiUrl;
-                requireConfigured("elepay.notifications.email.api-key", emailApiKey);
-                http.post().uri(url)
-                        .header("Authorization", "Bearer " + emailApiKey)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .body(Map.of(
-                                "from", emailFrom,
-                                "to", new String[]{email},
-                                "subject", subject,
-                                "text", body
-                        ))
-                        .retrieve().toBodilessEntity();
-            }
-            case "sendgrid" -> {
-                String url = emailApiUrl.isBlank() ? "https://api.sendgrid.com/v3/mail/send" : emailApiUrl;
-                requireConfigured("elepay.notifications.email.api-key", emailApiKey);
-                Map<String, Object> payload = new LinkedHashMap<>();
-                payload.put("personalizations", new Object[]{Map.of("to", new Object[]{Map.of("email", email)})});
-                payload.put("from", Map.of("email", emailFrom));
-                payload.put("subject", subject);
-                payload.put("content", new Object[]{Map.of("type", "text/plain", "value", body)});
-                http.post().uri(url)
-                        .header("Authorization", "Bearer " + emailApiKey)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .body(payload)
-                        .retrieve().toBodilessEntity();
-            }
             case "webhook" -> {
                 requireConfigured("elepay.notifications.email.api-url", emailApiUrl);
+                requireConfigured("elepay.notifications.email.from", emailFrom);
                 var req = http.post().uri(emailApiUrl).contentType(MediaType.APPLICATION_JSON);
                 if (!emailApiKey.isBlank()) {
                     req = req.header("Authorization", "Bearer " + emailApiKey);
@@ -245,51 +215,6 @@ public class VerificationDelivery {
 
     private void dispatchSmsHttp(String phone, String purposeLabel, String text) {
         switch (smsProvider) {
-            case "arkesel" -> {
-                String url = smsApiUrl.isBlank() ? "https://sms.arkesel.com/api/v2/sms/send" : smsApiUrl;
-                requireConfigured("elepay.notifications.sms.api-key", smsApiKey);
-                http.post().uri(url)
-                        .header("api-key", smsApiKey)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .body(Map.of(
-                                "sender", smsSenderId,
-                                "message", text,
-                                "recipients", new String[]{phone}
-                        ))
-                        .retrieve().toBodilessEntity();
-            }
-            case "hubtel" -> {
-                String url = smsApiUrl.isBlank() ? "https://smsc.hubtel.com/v1/messages/send" : smsApiUrl;
-                requireConfigured("elepay.notifications.sms.api-key", smsApiKey);
-                requireConfigured("elepay.notifications.sms.api-secret", smsApiSecret);
-                String basic = Base64.getEncoder().encodeToString((smsApiKey + ":" + smsApiSecret).getBytes(StandardCharsets.UTF_8));
-                http.post().uri(url)
-                        .header("Authorization", "Basic " + basic)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .body(Map.of(
-                                "From", smsSenderId,
-                                "To", phone,
-                                "Content", text
-                        ))
-                        .retrieve().toBodilessEntity();
-            }
-            case "twilio" -> {
-                requireConfigured("elepay.notifications.sms.api-key", smsApiKey);
-                requireConfigured("elepay.notifications.sms.api-secret", smsApiSecret);
-                String url = smsApiUrl.isBlank()
-                        ? "https://api.twilio.com/2010-04-01/Accounts/" + smsApiKey + "/Messages.json"
-                        : smsApiUrl;
-                String basic = Base64.getEncoder().encodeToString((smsApiKey + ":" + smsApiSecret).getBytes(StandardCharsets.UTF_8));
-                MultiValueMap<String, String> form = new LinkedMultiValueMap<>();
-                form.add("From", smsSenderId);
-                form.add("To", phone);
-                form.add("Body", text);
-                http.post().uri(url)
-                        .header("Authorization", "Basic " + basic)
-                        .contentType(MediaType.APPLICATION_FORM_URLENCODED)
-                        .body(form)
-                        .retrieve().toBodilessEntity();
-            }
             case "webhook" -> {
                 requireConfigured("elepay.notifications.sms.api-url", smsApiUrl);
                 var req = http.post().uri(smsApiUrl).contentType(MediaType.APPLICATION_JSON);
@@ -306,6 +231,26 @@ public class VerificationDelivery {
             default -> throw new IllegalStateException("Unsupported SMS verification provider: " + smsProvider);
         }
         log.info("Verification SMS dispatched via {} to {} for {}", smsProvider, maskPhone(phone), purposeLabel);
+    }
+
+    /** A transaction receipt is sent only to a configured, idempotent production SMS relay. */
+    public void requireReceiptSmsGateway() {
+        if (!isProduction() || !"webhook".equals(smsProvider) || !smsApiUrl.startsWith("https://")
+                || smsApiKey.isBlank()) {
+            throw new IllegalStateException("Payment receipt SMS requires an authenticated HTTPS SMS webhook");
+        }
+    }
+
+    public void sendPaymentReceiptSms(String phone, String body, String idempotencyKey) {
+        requireReceiptSmsGateway();
+        var response = http.post().uri(smsApiUrl).contentType(MediaType.APPLICATION_JSON)
+                .header("Authorization", "Bearer " + smsApiKey)
+                .header("Idempotency-Key", idempotencyKey)
+                .body(Map.of("channel", "sms", "from", smsSenderId, "to", phone, "message", body))
+                .retrieve().toBodilessEntity();
+        if (!response.getStatusCode().is2xxSuccessful()) {
+            throw new IllegalStateException("SMS gateway did not accept payment receipt");
+        }
     }
 
     /** Test/dev-only helper to inspect the last dispatched code for a channel and destination. */
@@ -343,8 +288,7 @@ public class VerificationDelivery {
     }
 
     private boolean isProduction() {
-        return env != null && env.acceptsProfiles(Profiles.of("prod", "production", "pilot"))
-                && !env.acceptsProfiles(Profiles.of("test", "dev", "sandbox"));
+        return RuntimeMode.isProduction(env);
     }
 
     private static void requireConfigured(String prop, String val) {

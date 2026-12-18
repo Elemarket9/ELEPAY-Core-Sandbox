@@ -17,6 +17,8 @@ export interface WebConfig {
   oidcScope: string;
   oidcCallbackPath: string;
   devAuthEnabled: boolean;
+  /** Test API keys work only on a separate test server; the live platform refuses them. */
+  testKeysEnabled: boolean;
   authChallengeDefaultExpirySec: number;
 
   // Regional, Currency & Phone
@@ -124,6 +126,7 @@ export function buildConfig(env: EnvRecord): WebConfig {
     oidcCallbackPath: envStr(env, "VITE_OIDC_CALLBACK_PATH", "/app/callback"),
     // Never allow dev token login shortcuts in production builds.
     devAuthEnabled: isProd ? false : envBool(env, "VITE_ENABLE_DEV_AUTH", true),
+    testKeysEnabled: envBool(env, "VITE_TEST_KEYS_ENABLED", !isProd),
     authChallengeDefaultExpirySec: envPositiveInt(env, "VITE_AUTH_CHALLENGE_EXPIRY_SEC", 600),
 
     defaultCurrency: envStr(env, "VITE_DEFAULT_CURRENCY", "GHS").toUpperCase(),
@@ -134,8 +137,8 @@ export function buildConfig(env: EnvRecord): WebConfig {
     phoneNationalLength: envPositiveInt(env, "VITE_PHONE_NATIONAL_LENGTH", 9),
     defaultTaxPercent,
 
-    brandName: envStr(env, "VITE_BRAND_NAME", "ELEPAY"),
-    brandRegionTag: envStr(env, "VITE_BRAND_REGION_TAG", "GH"),
+    brandName: envStr(env, "VITE_BRAND_NAME", "ELEPAY Core"),
+    brandRegionTag: envStr(env, "VITE_BRAND_REGION_TAG", ""),
     supportEmail: envStr(env, "VITE_SUPPORT_EMAIL", ""),
     supportUrl: envStr(env, "VITE_SUPPORT_URL", ""),
 

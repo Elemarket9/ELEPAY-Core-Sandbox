@@ -95,7 +95,7 @@ export function SignInScreen({ initialBaseUrl, onSignedIn }: Props) {
         setSmsCode("");
         setNotice("Account created. Enter both your email and SMS codes to activate.");
       } else if (mode === "dev") {
-        if (!subject.trim()) throw new Error("Enter a subject (e.g. merchant-owner@elepay.gh).");
+        if (!subject.trim()) throw new Error("Enter a subject.");
         const token = await client.signInDev(subject.trim());
         onSignedIn(client.getBaseUrl(), token);
       } else {
@@ -145,7 +145,7 @@ export function SignInScreen({ initialBaseUrl, onSignedIn }: Props) {
           <Text style={styles.brandMark}>E</Text>
         </View>
         <Text style={styles.title}>ELEPAY Merchant</Text>
-        <Text style={styles.subtitle}>Live balances, MoMo &amp; GhQR collections, and instant payouts.</Text>
+        <Text style={styles.subtitle}>Live balances, mobile money &amp; GhQR collections, and instant payouts.</Text>
 
         <View style={styles.card}>
           <Text style={styles.label}>ELEPAY API Server URL</Text>
@@ -156,7 +156,7 @@ export function SignInScreen({ initialBaseUrl, onSignedIn }: Props) {
             autoCapitalize="none"
             autoCorrect={false}
             editable={!challengeId}
-            placeholder={getMobileConfig().apiUrl || "https://api.example.com"}
+            placeholder={getMobileConfig().apiUrl || "https://"}
             placeholderTextColor={colors.subtle}
           />
 
@@ -219,7 +219,7 @@ export function SignInScreen({ initialBaseUrl, onSignedIn }: Props) {
                 onChangeText={setIdentifier}
                 autoCapitalize="none"
                 autoCorrect={false}
-                placeholder="owner@business.gh or 0241234567"
+                placeholder="Email or 0241234567"
                 placeholderTextColor={colors.subtle}
               />
               <Text style={styles.label}>Password</Text>
@@ -249,7 +249,7 @@ export function SignInScreen({ initialBaseUrl, onSignedIn }: Props) {
                 onChangeText={setEmail}
                 autoCapitalize="none"
                 keyboardType="email-address"
-                placeholder="ama@business.gh"
+                placeholder="Email address"
                 placeholderTextColor={colors.subtle}
               />
               <Text style={styles.label}>Phone Number (SMS)</Text>
@@ -280,7 +280,7 @@ export function SignInScreen({ initialBaseUrl, onSignedIn }: Props) {
                 onChangeText={setSubject}
                 autoCapitalize="none"
                 autoCorrect={false}
-                placeholder="owner@accrakitchen.gh"
+                placeholder="Email address"
                 placeholderTextColor={colors.subtle}
               />
             </>

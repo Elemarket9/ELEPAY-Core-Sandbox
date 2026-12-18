@@ -1,7 +1,7 @@
 # ELEPAY-Core Sandbox (Hosted VPS Guide)
 
 > **SANDBOX ONLY — NEVER USE WITH REAL MONEY.**
-> This repository (`Elemarket9/ELEPAY-Core-Sandbox`) is a hosted sandbox copy of `Elemarket9/ELEPAY-Core` running simulated payment rails and dev token minting.
+> This repository (`Elemarket9/ELEPAY-Core-Sandbox`) is a hosted sandbox copy of `Elemarket9/ELEPAY-Core` running simulated payment rails and sandbox-only username/password accounts.
 
 ## Quick Launch on Your VPS
 
@@ -18,7 +18,7 @@ cp .env.sandbox.example .env.sandbox
 chmod 600 .env.sandbox
 ```
 
-Edit `.env.sandbox` and set `ELEPAY_PUBLIC_BASE_URL` / `ELEPAY_CORS_ALLOWED_ORIGINS` to your sandbox domain, plus generated secrets:
+Edit `.env.sandbox` and set `ELEPAY_PUBLIC_BASE_URL` / `ELEPAY_CORS_ALLOWED_ORIGINS` to your sandbox domain, plus generated secrets. Create a dedicated `ELEPAY_AUTH_JWT_SECRET` for this sandbox; never reuse a production key. Public tester mode denies the legacy dev-token and raw simulation endpoints.
 
 ```bash
 # Quick secret generator:

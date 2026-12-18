@@ -25,15 +25,85 @@ class ProductionSafetyCheckTest {
                 .withProperty("server.forward-headers-strategy", "native")
                 .withProperty("elepay.pos.dukpt.bdk-hex", "A1B2C3D4E5F60718293A4B5C6D7E8F90")
                 .withProperty("elepay.environment", "production")
+                .withProperty("elepay.public-base-url", "https://pay.platform.example")
                 .withProperty("elepay.security.trusted-proxies", "10.0.0.0/8")
                 .withProperty("server.tomcat.remoteip.internal-proxies", "10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}")
-                .withProperty("elepay.outbound.partner-egress.allowed-hosts", "api.ghipss.com,proxy.momoapi.mtn.com");
+                .withProperty("elepay.outbound.partner-egress.allowed-hosts", "api.partner.example")
+                .withProperty("elepay.auth.security-key.rp-id", "platform.example")
+                .withProperty("elepay.auth.security-key.origins", "https://console.platform.example")
+                .withProperty("elepay.auth.security-key.required", "true");
     }
 
     @Test
     void aProperlyConfiguredProductionStarts() {
         assertThat(ProductionSafetyCheck.problems(safe())).isEmpty();
         new ProductionSafetyCheck(safe());
+    }
+
+    @Test
+    void aPartnersTestSystemIsRefused() {
+        for (var setting : java.util.Map.of(
+                "elepay.rails.mtn.sandbox-enabled", "true",
+                "elepay.rails.mtn.target-environment", "sandbox",
+                "elepay.rails.card.mode", "partner-test",
+                "elepay.rails.mtn.base-url", "https://sandbox.momodeveloper.mtn.com",
+                "elepay.rails.ghipss.base-url", "https://gip-uat.ghipss.com",
+                "elepay.custodian.h2h.base-url", "https://api.test.bank.example/v1").entrySet()) {
+            assertThat(ProductionSafetyCheck.problems(safe().withProperty(setting.getKey(), setting.getValue())
+                    .withProperty("elepay.outbound.partner-egress.allowed-hosts",
+                            "sandbox.momodeveloper.mtn.com,gip-uat.ghipss.com,api.test.bank.example")))
+                    .as(setting.toString()).hasSize(1);
+        }
+        assertThat(ProductionSafetyCheck.problems(safe()
+                .withProperty("elepay.rails.mtn.base-url", "https://proxy.momoapi.mtn.com")
+                .withProperty("elepay.rails.card.mode", "live")
+                .withProperty("elepay.notifications.sms.api-url", "https://latest.contest.example")
+                .withProperty("elepay.outbound.partner-egress.allowed-hosts",
+                        "proxy.momoapi.mtn.com,latest.contest.example"))).isEmpty();
+    }
+
+    @Test
+    void everyPartnerAddressMustAlsoBeOnTheOperatorsAllowlist() {
+        var env = safe().withProperty("elepay.outbound.partner-egress.allowed-hosts", "");
+        assertThat(ProductionSafetyCheck.problems(env)).as("nothing connected, nothing to allow").isEmpty();
+
+        env.withProperty("elepay.rails.mtn.base-url", "https://momo.partner.example");
+        assertThat(ProductionSafetyCheck.problems(env)).hasSize(1)
+                .allMatch(p -> p.contains("momo.partner.example") && p.contains("ELEPAY_PARTNER_EGRESS_HOSTS"));
+
+        env.withProperty("elepay.outbound.partner-egress.allowed-hosts", "sms.partner.example, MOMO.partner.example");
+        assertThat(ProductionSafetyCheck.problems(env)).isEmpty();
+        env.withProperty("elepay.rails.mtn.base-url", "https://momo.partner.example.attacker.example");
+        assertThat(ProductionSafetyCheck.problems(env)).hasSize(1);
+        env.withProperty("elepay.rails.mtn.base-url", "http://momo.partner.example");
+        assertThat(ProductionSafetyCheck.problems(env)).hasSize(1).allMatch(p -> p.contains("https"));
+    }
+
+    /** A network nobody has heard of yet gets the same checks, also when it is configured by environment variable. */
+    @Test
+    void everyNetworkIsCheckedWhateverItsName() {
+        for (String prefix : new String[] {"elepay.rails.new-network.", "ELEPAY_RAILS_NEWNETWORK_"}) {
+            boolean variable = prefix.startsWith("ELEPAY");
+            String url = prefix + (variable ? "BASE_URL" : "base-url");
+            assertThat(ProductionSafetyCheck.problems(safe().withProperty(url, "https://pay.network.example")))
+                    .hasSize(1).allMatch(p -> p.contains("pay.network.example"));
+            assertThat(ProductionSafetyCheck.problems(safe().withProperty(url, "https://pay.network.example")
+                    .withProperty("elepay.outbound.partner-egress.allowed-hosts", "pay.network.example"))).isEmpty();
+            assertThat(ProductionSafetyCheck.problems(safe()
+                    .withProperty(prefix + (variable ? "TARGET_ENVIRONMENT" : "target-environment"), "sandbox")))
+                    .hasSize(1).allMatch(p -> p.contains("live environment"));
+            assertThat(ProductionSafetyCheck.problems(safe()
+                    .withProperty(prefix + (variable ? "CALLBACK_URL" : "callback-url"), "https://pay.platform.example/cb")))
+                    .as("our own address").isEmpty();
+        }
+    }
+
+    @Test
+    void thePublicAddressMustBeRealAndSecure() {
+        for (String url : new String[] {"", "http://pay.platform.example", "https://localhost", "http://127.0.0.1:8080", "not a url"}) {
+            assertThat(ProductionSafetyCheck.problems(safe().withProperty("elepay.public-base-url", url)))
+                    .as(url).hasSize(1).allMatch(p -> p.contains("ELEPAY_PUBLIC_BASE_URL"));
+        }
     }
 
     @Test
@@ -83,13 +153,6 @@ class ProductionSafetyCheckTest {
                 .withProperty("elepay.vault.legacy-master-key", "file:/etc/elepay/legacy.key");
         assertThat(ProductionSafetyCheck.problems(diskLegacy))
                 .anyMatch(p -> p.contains("elepay.vault.legacy-master-key") && p.contains("disk secret file path"));
-    }
-
-    @Test
-    void emtechBogSandboxIsRefusedInProduction() {
-        var env = safe().withProperty("elepay.emtech.enabled", "true");
-        assertThat(ProductionSafetyCheck.problems(env))
-                .anyMatch(p -> p.contains("elepay.emtech.enabled"));
     }
 
     @Test

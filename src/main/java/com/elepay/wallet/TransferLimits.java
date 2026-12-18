@@ -10,15 +10,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
-/**
- * Bank of Ghana (BoG) KYC Tier Limits and velocity enforcement (Algorithm 039).
- *
- * <ul>
- *   <li>Tier 1: Max balance 1,000 GHS (100,000 pesewas), Daily 1,000 GHS (100,000 pesewas), Monthly 10,000 GHS (1,000,000 pesewas).</li>
- *   <li>Tier 2: Max balance 10,000 GHS (1,000,000 pesewas), Daily 5,000 GHS (500,000 pesewas), Monthly 50,000 GHS (5,000,000 pesewas).</li>
- *   <li>Tier 3: Max balance 50,000 GHS (5,000,000 pesewas), Daily 20,000 GHS (2,000,000 pesewas), Monthly 200,000 GHS (20,000,000 pesewas).</li>
- * </ul>
- */
+/** Wallet velocity and tier limits. Approved settings can lower the tier ceilings. */
 @Component
 public class TransferLimits {
     public interface PersonalizedLimitProvider {
@@ -41,6 +33,18 @@ public class TransferLimits {
         }
     }
 
+    private com.elepay.common.SettingValues settings() {
+        return liveSettings == null ? com.elepay.common.SettingValues.DEFAULTS : liveSettings;
+    }
+
+    TierLimit effectiveTier(int tier) {
+        return WalletSettings.tier(tier, settings());
+    }
+
+    java.util.List<TierLimit> effectiveTiers() {
+        return WalletSettings.tiers(settings());
+    }
+
     private final JdbcClient db;
     private final com.elepay.ledger.Ledger ledger;
     private final PersonalizedLimitProvider personalizedLimitProvider;
@@ -48,12 +52,37 @@ public class TransferLimits {
     private final long perDay;
     private final int perMinute;
 
+    private com.elepay.common.SettingValues liveSettings;
+
+    /** Business values are console settings (maker-checker), not environment variables. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setPlatformSettings(com.elepay.common.PlatformSettings platformSettings) {
+        this.liveSettings = platformSettings;
+    }
+
+    private long perTransfer() {
+        return liveSettings != null ? liveSettings.getLong(WalletSettings.MAX_TRANSFER) : perTransfer;
+    }
+
+    private long perDay() {
+        return liveSettings != null ? liveSettings.getLong(WalletSettings.MAX_DAILY) : perDay;
+    }
+
+    private int perMinute() {
+        return liveSettings != null ? liveSettings.getInt(WalletSettings.MAX_PER_MINUTE) : perMinute;
+    }
+
     @org.springframework.beans.factory.annotation.Autowired
     public TransferLimits(JdbcClient db, com.elepay.ledger.Ledger ledger,
-                          @org.springframework.beans.factory.annotation.Autowired(required = false) PersonalizedLimitProvider personalizedLimitProvider,
-                          @Value("${elepay.wallet.limits.transfer-pesewas:0}") long perTransfer,
-                          @Value("${elepay.wallet.limits.daily-pesewas:0}") long perDay,
-                          @Value("${elepay.wallet.limits.transfers-per-minute:0}") int perMinute) {
+                          @org.springframework.beans.factory.annotation.Autowired(required = false) PersonalizedLimitProvider personalizedLimitProvider) {
+        this(db, ledger, personalizedLimitProvider, 0L, 0L, 0);
+    }
+
+    public TransferLimits(JdbcClient db, com.elepay.ledger.Ledger ledger,
+                          PersonalizedLimitProvider personalizedLimitProvider,
+                          long perTransfer,
+                          long perDay,
+                          int perMinute) {
         if (perTransfer < 0 || perDay < 0 || perMinute < 0) {
             throw new IllegalArgumentException("Wallet transfer limits must be non-negative");
         }
@@ -66,9 +95,9 @@ public class TransferLimits {
     }
 
     public TransferLimits(JdbcClient db, com.elepay.ledger.Ledger ledger,
-                          @Value("${elepay.wallet.limits.transfer-pesewas:0}") long perTransfer,
-                          @Value("${elepay.wallet.limits.daily-pesewas:0}") long perDay,
-                          @Value("${elepay.wallet.limits.transfers-per-minute:0}") int perMinute) {
+                          long perTransfer,
+                          long perDay,
+                          int perMinute) {
         this(db, ledger, null, perTransfer, perDay, perMinute);
     }
 
@@ -77,6 +106,7 @@ public class TransferLimits {
         if (amount <= 0) {
             throw ApiException.badRequest("invalid_amount", "Transfer amount must be positive");
         }
+        long perTransfer = perTransfer();
         if (perTransfer > 0 && amount > perTransfer) {
             throw ApiException.conflict("transfer_limit", "Amount exceeds the limit for one transfer");
         }
@@ -104,7 +134,7 @@ public class TransferLimits {
             throw ApiException.conflict("wallet_unavailable", "The sending wallet is unavailable");
         }
 
-        TierLimit tierLimit = TierLimit.forTier(status.kycTier());
+        TierLimit tierLimit = effectiveTier(status.kycTier());
 
         Usage usage = db.sql("""
                 SELECT coalesce(sum(o.amount) FILTER (WHERE o.created_at >=
@@ -121,6 +151,7 @@ public class TransferLimits {
                 .query((row, index) -> new Usage(row.getBigDecimal(1), row.getBigDecimal(2), row.getLong(3)))
                 .single();
 
+        int perMinute = perMinute();
         if (perMinute > 0 && usage.recent() >= perMinute) {
             throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
                     "transfer_rate_limit", "Too many recent transfers. Wait a minute and try again.");
@@ -129,6 +160,7 @@ public class TransferLimits {
         // Check sender daily limit (personalized if present, strictly clamped to BoG statutory tier ceiling & perDay)
         long personalizedDaily = personalized.map(PersonalizedLimitProvider.Limit::maxDailyPesewas).orElse(tierLimit.dailyLimit());
         long dailyBaseline = Math.min(tierLimit.dailyLimit(), personalizedDaily);
+        long perDay = perDay();
         long effectiveDailyLimit = perDay > 0 ? Math.min(perDay, dailyBaseline) : dailyBaseline;
         if (usage.daily().add(BigDecimal.valueOf(amount)).compareTo(BigDecimal.valueOf(effectiveDailyLimit)) > 0) {
             throw ApiException.conflict("daily_transfer_limit",
@@ -157,7 +189,7 @@ public class TransferLimits {
                 SELECT status = 'active', kyc_tier FROM customer WHERE id = :recipient FOR UPDATE
                 """)
                 .param("recipient", recipient)
-                .query((rs, i) -> new RecipientInfo(rs.getBoolean(1), rs.getInt(2), ledger.balance(CustomerDirectory.available(recipient))))
+                .query((rs, i) -> new RecipientInfo(rs.getBoolean(1), rs.getInt(2), heldBalance(recipient)))
                 .optional()
                 .orElseThrow(() -> ApiException.conflict("wallet_unavailable", "Recipient wallet is unavailable"));
 
@@ -165,7 +197,7 @@ public class TransferLimits {
             throw ApiException.conflict("wallet_unavailable", "Recipient wallet is unavailable");
         }
 
-        TierLimit recLimit = TierLimit.forTier(rec.kycTier());
+        TierLimit recLimit = effectiveTier(rec.kycTier());
         long newBalance = Math.addExact(rec.balance(), amount);
         if (newBalance > recLimit.maxBalance()) {
             throw ApiException.conflict("recipient_balance_limit",
@@ -186,16 +218,29 @@ public class TransferLimits {
         if (status == null || !status.active()) {
             throw ApiException.conflict("wallet_unavailable", "The wallet is unavailable");
         }
-        TierLimit tier = TierLimit.forTier(status.kycTier());
+        TierLimit tier = effectiveTier(status.kycTier());
         if (amount > tier.maxBalance()) {
             throw ApiException.conflict("tier_balance_limit",
                     "Amount exceeds the maximum balance for KYC tier " + status.kycTier());
         }
-        long balance = ledger.balance(CustomerDirectory.available(customer));
+        long balance = heldBalance(customer);
         if (Math.addExact(balance, amount) > tier.maxBalance()) {
             throw ApiException.conflict("tier_balance_limit",
                     "The credit would exceed the maximum balance for KYC tier " + status.kycTier());
         }
+    }
+
+    /**
+     * Everything the customer holds with ELEPAY: available plus any pending or reserved (for example savings)
+     * balance. The BoG tier maximum applies to the total, so moving money between buckets cannot get round it.
+     */
+    private long heldBalance(UUID customer) {
+        long total = 0;
+        for (String bucket : java.util.List.of("available", "pending", "reserved")) {
+            total = Math.addExact(total, ledger.balance(com.elepay.ledger.Ledger.code("customer", customer, bucket,
+                    com.elepay.ledger.Ledger.GHS)));
+        }
+        return total;
     }
 
     private record Usage(BigDecimal daily, BigDecimal monthly, long recent) {}

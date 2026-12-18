@@ -23,7 +23,6 @@ import {
   getMobileConfig,
   isTerminalStatusFailed,
   isTerminalStatusPaid,
-  MOMO_NETWORKS,
   MomoNetwork,
   newKey,
   normalizeGhanaPhone,
@@ -40,11 +39,12 @@ import {
 
 const TENDER_BUTTONS = [
   ["CASH", "Cash"],
-  ["EXTERNAL_MOMO", "Own MoMo"],
+  ["EXTERNAL_MOMO", "Own mobile money"],
   ["EXTERNAL_POS", "Ext POS"],
   ["EXTERNAL_CARD", "Ext Card"],
   ["BANK_TRANSFER", "Bank"],
-  ["MOMO", "ELEPAY MoMo"],
+  ["TAP", "Tap phone"],
+  ["MOMO", "ELEPAY mobile money"],
   ["GHQR", "ELEPAY GhQR"],
   ["CARD", "ELEPAY Card"],
 ] as const;
@@ -59,9 +59,9 @@ const EXTERNAL_META: Record<ExternalTenderMode, { label: string; placeholder: st
     hint: "Record a verified bank transfer (outside the cash drawer; not settled by ELEPAY).",
   },
   EXTERNAL_MOMO: {
-    label: "Own MoMo",
-    placeholder: "e.g. MTN-TXN-8841209",
-    hint: "Record payment received on your own MoMo SIM (outside cash drawer; ELEPAY never touches funds).",
+    label: "Own mobile money",
+    placeholder: "e.g. TXN-8841209",
+    hint: "Record payment received on your own mobile money SIM (outside cash drawer; ELEPAY never touches funds).",
   },
   EXTERNAL_POS: {
     label: "External POS",
@@ -132,6 +132,7 @@ interface Props {
   onClose: () => void;
   client: ElepayClient;
   merchantId: string;
+  terminalId: string | null;
   totalPesewas: number;
   ensureOrder: () => Promise<PosOrder>;
   onOrderPaid: (order: PosOrder) => Promise<void>;
@@ -146,6 +147,7 @@ export function TenderModal({
   onClose,
   client,
   merchantId,
+  terminalId,
   totalPesewas,
   ensureOrder,
   onOrderPaid,
@@ -160,13 +162,15 @@ export function TenderModal({
   const [cashInput, setCashInput] = useState("");
   const [bankAmountInput, setBankAmountInput] = useState("");
   const [bankReference, setBankReference] = useState("");
-  const [momoNetwork, setMomoNetwork] = useState<MomoNetwork>("mtn");
+  const [momoNetwork, setMomoNetwork] = useState<MomoNetwork>("");
   const [momoPhone, setMomoPhone] = useState("");
   const [activeOrder, setActiveOrder] = useState<PosOrder | null>(initialOrder);
   const [pendingRef, setPendingRef] = useState<string | null>(null);
   const [pollStatus, setPollStatus] = useState<string | null>(null);
   const [qrPayload, setQrPayload] = useState<string | null>(null);
   const [cardPayUrl, setCardPayUrl] = useState<string | null>(null);
+  const [tapArmed, setTapArmed] = useState(false);
+  const [tapStatus, setTapStatus] = useState({ waiting: false, tapped: false });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -224,7 +228,7 @@ export function TenderModal({
   }, [client, merchantId, visible]);
 
   useEffect(() => {
-    if (!elepayTendersAllowed && (mode === "MOMO" || mode === "GHQR" || mode === "CARD")) {
+    if (!elepayTendersAllowed && (mode === "TAP" || mode === "MOMO" || mode === "GHQR" || mode === "CARD")) {
       setMode("CASH");
     }
   }, [elepayTendersAllowed, mode]);
@@ -397,7 +401,8 @@ export function TenderModal({
   );
 
   const startPolling = useCallback(
-    (ord: PosOrder, refToPoll: string, usedFallback: boolean) => {
+    // After a tap the customer can try again on their own phone, so one failed attempt does not end the wait.
+    (ord: PosOrder, refToPoll: string, usedFallback: boolean, customerCanRetry = false) => {
       stopPolling();
       const { tenderPollIntervalMs, tenderPollMaxMs } = getMobileConfig();
       const gen = ++pollGenRef.current;
@@ -418,7 +423,7 @@ export function TenderModal({
             await completeDigitalOrder(ord, usedFallback, false);
           } else if (
             isTerminalStatusFailed(st.status) ||
-            (st.status.toLowerCase() === "open" && isTerminalStatusFailed(st.railStatus))
+            (!customerCanRetry && st.status.toLowerCase() === "open" && isTerminalStatusFailed(st.railStatus))
           ) {
             stopPolling();
             attemptKeyRef.current = null;
@@ -676,12 +681,76 @@ export function TenderModal({
     }
   }
 
+  /** Shows this bill on the till's NFC tag. Repeating it reuses the same checkout, so it can never charge twice. */
+  async function startTap(qrOnly = false) {
+    setError(null);
+    setNotice(null);
+    if (!qrOnly && !terminalId) {
+      setError("Choose this till's terminal first.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const ord = await ensureOrder();
+      setActiveOrder(ord);
+      if (qrOnly) {
+        const checkout = normalizeTenderResult(await client.call<TenderInitiation>(`/v1/pos/orders/${ord.id}/tenders`, {
+          idempotencyKey: newKey(),
+          body: { tenderType: "WALLET", ...(effectiveSplitKey ? { splitKey: effectiveSplitKey } : {}) },
+        }));
+        if (!checkout.checkoutRef || !checkout.payUrl) throw new Error("No checkout link was returned.");
+        const url = new URL(checkout.payUrl);
+        if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) {
+          throw new Error("The checkout link is invalid.");
+        }
+        setTapArmed(false);
+        setPendingRef(checkout.checkoutRef);
+        setQrPayload(url.toString());
+        startPolling(ord, checkout.checkoutRef, false, true);
+        return;
+      }
+      const shown = await client.call<{ checkoutRef: string; payUrl: string }>(`/v1/pos/orders/${ord.id}/tap`, {
+        body: { terminalId, ...(effectiveSplitKey ? { splitKey: effectiveSplitKey } : {}) },
+      });
+      setTapArmed(true);
+      setTapStatus({ waiting: true, tapped: false });
+      setPendingRef(shown.checkoutRef);
+      setQrPayload(shown.payUrl);
+      startPolling(ord, shown.checkoutRef, false, true);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const tapOrderId = mode === "TAP" && tapArmed && pendingRef ? activeOrder?.id ?? null : null;
+  useEffect(() => {
+    if (!tapOrderId) return;
+    let stopped = false;
+    const timer = setInterval(() => {
+      client
+        .call<{ waiting: boolean; tapped: boolean }>(`/v1/pos/orders/${tapOrderId}/tap`)
+        .then((s) => {
+          if (!stopped) setTapStatus(s);
+        })
+        .catch(() => {
+          // Keep the last known state through a dropped connection.
+        });
+    }, getMobileConfig().tenderPollIntervalMs);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [client, tapOrderId]);
+
   async function startMomoPush() {
     setError(null);
     setNotice(null);
+    if (!availableTenders.momoNetworks?.includes(momoNetwork)) { setError("Choose an available mobile money network."); return; }
     const msisdn = normalizeGhanaPhone(momoPhone);
     if (!msisdn) {
-      setError("Enter a valid Ghana MoMo number, e.g. 024 123 4567");
+      setError("Enter a valid Ghana mobile money number, e.g. 024 123 4567");
       return;
     }
     setBusy(true);
@@ -713,7 +782,7 @@ export function TenderModal({
           return;
         }
         if (isTerminalStatusFailed(norm.paymentStatus)) {
-          throw new Error(norm.prompt ?? "MoMo payment failed.");
+          throw new Error(norm.prompt ?? "Mobile money payment failed.");
         }
       } catch (err) {
         if (err instanceof ApiError && err.status === 404) {
@@ -1017,7 +1086,7 @@ export function TenderModal({
 
             <View style={styles.modeRow}>
               {TENDER_BUTTONS.filter(([k]) =>
-                (elepayTendersAllowed || (k !== "MOMO" && k !== "GHQR" && k !== "CARD")) &&
+                (elepayTendersAllowed || (k !== "TAP" && k !== "MOMO" && k !== "GHQR" && k !== "CARD")) &&
                 allowedTenderModes([k], availableTenders).includes(k),
               ).map(([k, label]) => (
                 <Pressable
@@ -1040,13 +1109,35 @@ export function TenderModal({
             {pendingRef ? (
               <View style={styles.pendingBox}>
                 <ActivityIndicator color={colors.info} />
-                <Text style={styles.pendingTitle}>Awaiting live rail confirmation</Text>
+                <Text style={styles.pendingTitle}>
+                  {mode === "TAP" && !tapArmed
+                    ? "Checkout QR ready. Waiting for payment"
+                    : mode !== "TAP"
+                    ? "Awaiting live rail confirmation"
+                    : tapStatus.tapped
+                      ? "Phone connected. Waiting for the customer to approve"
+                      : tapStatus.waiting
+                        ? "Ready. Tap the customer's phone on the tag"
+                        : "Tap window closed"}
+                </Text>
+                {mode === "TAP" && tapArmed && !tapStatus.tapped && (
+                  <Text style={[styles.pendingMeta, { textAlign: "center" }]}>
+                    {tapStatus.waiting
+                      ? "Ask the customer to unlock their phone and hold it to the tag. If it has no NFC, they can scan the code below."
+                      : "The tag has stopped showing this bill. Show it again when the customer is ready."}
+                  </Text>
+                )}
+                {mode === "TAP" && tapArmed && !tapStatus.waiting && !tapStatus.tapped && (
+                  <Pressable style={styles.secondaryBtn} disabled={busy} onPress={() => void startTap()}>
+                    <Text style={styles.secondaryBtnText}>Show bill again</Text>
+                  </Pressable>
+                )}
                 <Text style={styles.pendingMeta}>
                   Ref: {pendingRef} · Status: {pollStatus ?? "PENDING"}
                 </Text>
                 {mode === "MOMO" && (
                   <Text style={[styles.pendingMeta, { textAlign: "center", fontWeight: "700", color: colors.warn }]}>
-                    Ask customer to approve prompt with MoMo PIN, or dial *170# → 6 (My Wallet) → 3 (My Approvals).
+                    Ask the customer to approve with their mobile money PIN. No prompt? They can look for pending approvals in their mobile money menu or app.
                   </Text>
                 )}
                 {qrPayload && (
@@ -1153,21 +1244,32 @@ export function TenderModal({
                   )}
                 </Pressable>
               </View>
+            ) : mode === "TAP" ? (
+              <View>
+                <Text style={styles.mutedText}>
+                  The customer taps their own phone on this till's tag, and this bill opens for them to approve.
+                </Text>
+                {terminalId && (
+                  <Pressable style={styles.primaryBtn} disabled={busy} onPress={() => void startTap()}>
+                    {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>Ready to tap ({formatMoney(remainingDue)})</Text>}
+                  </Pressable>
+                )}
+                <Pressable style={styles.secondaryBtn} disabled={busy} onPress={() => void startTap(true)}>
+                  <Text style={styles.secondaryBtnText}>Show checkout QR without NFC</Text>
+                </Pressable>
+              </View>
             ) : mode === "MOMO" ? (
               <View>
                 <Text style={styles.label}>Mobile Money Network</Text>
                 <View style={styles.modeRow}>
-                  {MOMO_NETWORKS.map((n) => (
-                    <Pressable
-                      key={n.value}
-                      style={[styles.modeBtn, momoNetwork === n.value && styles.modeBtnActive]}
-                      onPress={() => setMomoNetwork(n.value)}
-                    >
-                      <Text style={[styles.modeBtnText, momoNetwork === n.value && styles.modeBtnTextActive]}>{n.label}</Text>
+                  {(availableTenders.momoNetworks ?? []).map(code => (
+                    <Pressable key={code} onPress={() => setMomoNetwork(code)}
+                      style={[styles.modeBtn, momoNetwork === code && styles.modeBtnActive]}>
+                      <Text style={[styles.modeBtnText, momoNetwork === code && styles.modeBtnTextActive]}>{code.toUpperCase()}</Text>
                     </Pressable>
                   ))}
                 </View>
-                <Text style={styles.label}>Customer MoMo Number</Text>
+                <Text style={styles.label}>Customer mobile money number</Text>
                 <TextInput
                   style={styles.input}
                   keyboardType="phone-pad"
@@ -1177,13 +1279,13 @@ export function TenderModal({
                   placeholderTextColor={colors.subtle}
                 />
                 <Pressable style={styles.primaryBtn} disabled={busy} onPress={() => void startMomoPush()}>
-                  {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>Send MoMo Push ({formatMoney(remainingDue)})</Text>}
+                  {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>Send payment prompt ({formatMoney(remainingDue)})</Text>}
                 </Pressable>
               </View>
             ) : mode === "GHQR" ? (
               <View>
                 <Text style={styles.mutedText}>
-                  Generate a dynamic EMVCo GhQR code for the customer to scan with any Ghana bank or MoMo app.
+                  Generate a dynamic EMVCo GhQR code for the customer to scan with any Ghana bank or mobile money app.
                 </Text>
                 <Pressable style={styles.primaryBtn} disabled={busy} onPress={() => void startGhQr()}>
                   {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>Display GhQR ({formatMoney(remainingDue)})</Text>}

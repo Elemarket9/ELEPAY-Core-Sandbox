@@ -33,8 +33,7 @@ import org.springframework.stereotype.Component;
  *       {@link #validate(String)} / {@link #problem(String)} / {@link #resolveForConnection(String)}.
  *       These enforce the SSRF guard but NOT the partner allowlist (unless the global
  *       {@code strictAllowlistEnabled} flag is set, which is off by default so merchant delivery works).</li>
- *   <li><b>Internal / partner / system calls</b> (e.g. {@code com.elepay.emtech.EmtechClient} and
- *       partner-rail clients): use {@link #validatePartnerEgress(String)}, which enforces the SSRF
+ *   <li><b>Internal / partner / system calls</b>: use {@link #validatePartnerEgress(String)}, which enforces the SSRF
  *       guard AND the partner host allowlist regardless of the global strict flag.</li>
  * </ul>
  * Do NOT flip {@code strictAllowlistEnabled} on globally to protect partner calls: that would also
@@ -43,24 +42,6 @@ import org.springframework.stereotype.Component;
 @Component
 public class OutboundUrlGuard {
     private static final Set<Integer> HTTPS_PORTS = Set.of(-1, 443, 8443);
-    public static final Set<String> DEFAULT_STAGE1_ALLOWED_HOSTS = Set.of(
-            "custodian.gcb.com.gh",
-            "custodian.ecobank.com.gh",
-            "custodian.stanbic.com.gh",
-            "proxy.momoapi.mtn.com",
-            "momoapi.momo.africa",
-            "api.telecelcash.com.gh",
-            "openapi.telecel.com.gh",
-            "api.airteltigomoney.com.gh",
-            "openapi.at.com.gh",
-            "gip.ghipss.com",
-            "api.ghipss.com",
-            "switch.ghipss.com",
-            "api.emtech.com",
-            "fcm.googleapis.com",
-            "oauth2.googleapis.com"
-    );
-
     private final boolean allowHttp;
     private final boolean allowPrivateHosts;
     private volatile boolean strictAllowlistEnabled;
@@ -74,7 +55,7 @@ public class OutboundUrlGuard {
     private final List<Cidr> allowedCidrs;
 
     public OutboundUrlGuard(boolean allowHttp, boolean allowPrivateHosts) {
-        this(allowHttp, allowPrivateHosts, false, DEFAULT_STAGE1_ALLOWED_HOSTS, Set.of(), Set.of());
+        this(allowHttp, allowPrivateHosts, false, Set.of(), Set.of(), Set.of());
     }
 
     public OutboundUrlGuard(boolean allowHttp, boolean allowPrivateHosts, boolean strictAllowlistEnabled,
@@ -95,7 +76,7 @@ public class OutboundUrlGuard {
             @Value("${elepay.outbound.allow-http:false}") boolean allowHttp,
             @Value("${elepay.outbound.allow-private-hosts:false}") boolean allowPrivateHosts,
             @Value("${elepay.outbound.strict-allowlist-enabled:false}") boolean strictAllowlistEnabled,
-            @Value("${elepay.outbound.allowed-hosts:custodian.gcb.com.gh,custodian.ecobank.com.gh,custodian.stanbic.com.gh,proxy.momoapi.mtn.com,momoapi.momo.africa,api.telecelcash.com.gh,openapi.telecel.com.gh,api.airteltigomoney.com.gh,openapi.at.com.gh,gip.ghipss.com,api.ghipss.com,switch.ghipss.com,api.emtech.com,fcm.googleapis.com,oauth2.googleapis.com}") Set<String> allowedHosts,
+            @Value("${elepay.outbound.allowed-hosts:}") Set<String> allowedHosts,
             @Value("${elepay.outbound.allowed-cidrs:}") Set<String> allowedCidrs,
             @Value("${elepay.outbound.partner-egress.allowed-hosts:}") Set<String> partnerEgressHosts
     ) {
@@ -104,7 +85,7 @@ public class OutboundUrlGuard {
         this.strictAllowlistEnabled = strictAllowlistEnabled;
         this.allowedHosts = allowedHosts != null && !allowedHosts.isEmpty()
                 ? allowedHosts.stream().map(h -> h.trim().toLowerCase(Locale.ROOT)).collect(java.util.stream.Collectors.toUnmodifiableSet())
-                : DEFAULT_STAGE1_ALLOWED_HOSTS;
+                : Set.of();
         this.partnerEgressHosts = partnerEgressHosts != null && !partnerEgressHosts.isEmpty()
                 ? partnerEgressHosts.stream().map(h -> h.trim().toLowerCase(Locale.ROOT)).collect(java.util.stream.Collectors.toUnmodifiableSet())
                 : this.allowedHosts;
@@ -141,8 +122,8 @@ public class OutboundUrlGuard {
     /**
      * Validates a URL destined for an internal/partner/system call. Applies the always-on SSRF guard
      * (via {@link #problem(String)}) AND enforces the partner host allowlist, independently of the global
-     * {@code strictAllowlistEnabled} flag. Use this at partner-rail and partner-API call sites (e.g.
-     * {@code EmtechClient}); do NOT use it for merchant webhook delivery.
+     * {@code strictAllowlistEnabled} flag. Use this at partner-rail and partner-API call sites.
+     * Merchant webhooks use the separate delivery policy.
      *
      * @throws ApiException {@code 400 unsafe_url} if the URL fails the SSRF guard, or
      *         {@code 403 egress_host_not_allowlisted} if its host is not on the partner allowlist.

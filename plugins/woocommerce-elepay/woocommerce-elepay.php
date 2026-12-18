@@ -1,11 +1,9 @@
 <?php
 /**
  * Plugin Name: ELEPAY Payment Gateway for WooCommerce
- * Plugin URI: https://elepay.com/developer/woocommerce
- * Description: Accept direct Ghanaian payment rails (MTN MoMo, Telecel Cash, AT Money, GhIPSS GhQR, Direct Card) seamlessly on your WooCommerce store via ELEPAY.
- * Version: 1.2.0
+ * Description: Offer ELEPAY checkout in your WooCommerce store.
+ * Version: 1.3.0
  * Author: ELEPAY Technologies Ltd
- * Author URI: https://elepay.com
  * Text Domain: woocommerce-elepay
  * Domain Path: /languages
  * Requires at least: 5.8
@@ -20,7 +18,7 @@ if (!defined('ABSPATH')) {
     exit; // Exit if accessed directly
 }
 
-define('WC_ELEPAY_VERSION', '1.2.0');
+define('WC_ELEPAY_VERSION', '1.3.0');
 define('WC_ELEPAY_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('WC_ELEPAY_PLUGIN_URL', plugin_dir_url(__FILE__));
 
@@ -93,7 +91,6 @@ function wc_elepay_register_blocks_support() {
 function wc_elepay_plugin_action_links($links) {
     $plugin_links = array(
         '<a href="' . admin_url('admin.php?page=wc-settings&tab=checkout&section=elepay') . '">' . __('Settings', 'woocommerce-elepay') . '</a>',
-        '<a href="https://elepay.com/developer/docs" target="_blank">' . __('Docs', 'woocommerce-elepay') . '</a>',
     );
     return array_merge($plugin_links, $links);
 }

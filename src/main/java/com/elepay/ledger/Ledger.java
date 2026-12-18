@@ -352,13 +352,17 @@ public class Ledger {
         return "system:clearing:" + provider + ":" + GHS;
     }
 
-    public static final String CLEARING_MOMO = "system:clearing:sandbox:GHS";
     public static final String REVENUE = "system:revenue:GHS";
     public static final String DEFERRED_REVENUE = "system:deferred_revenue:GHS";
     public static final String REVENUE_EARNED = "system:revenue:earned:GHS";
     public static final String REVENUE_SWEEP_RESERVED = "system:revenue_sweep_reserved:GHS";
     public static final String SUSPENSE = "system:suspense:GHS";
     public static final String REFUNDS_IN_FLIGHT = "system:refunds_in_flight:GHS";
+    /**
+     * Amounts paid out by a rail after ELEPAY had recorded the payment as failed and the owner's balance no longer
+     * covered them (negative balance = owed back to the platform). Opened on first use, allows negative.
+     */
+    public static final String LATE_RAIL_SUCCESS_RECEIVABLE = "system:late_rail_success_receivable:GHS";
 
     /** Configured number of stripes per hot system account (1..256). */
     public int stripeCount() {

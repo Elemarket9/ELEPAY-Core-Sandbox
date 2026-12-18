@@ -1,15 +1,37 @@
+import { sandboxView, sandboxWeb } from "./sandboxNavigation";
 import { useEffect, useState } from "react";
 import { api, ApiError, newKey } from "./api";
 import { config } from "./config";
 import { formatMoney, normalizeGhanaPhone, parseMoney } from "./money";
 
-interface Account { code: string; bucket: string; balance: number }
+interface Account { code: string; bucket: string; balance: number; currency: string }
 interface Lookup {
   status: string; rail: string; destination: string; verifiedName: string | null;
   confirmationId: string | null; expiresAt: string | null; message: string | null;
 }
 interface Preview { verifiedName: string; destination: string; amount: number; fee: number; total: number; expiresAt: string; rail: string }
 interface Operation { reference: string; kind: string; amount: number; status: string; counterparty: string | null; createdAt: string }
+
+export function activityAmount(operation: Pick<Operation, "kind" | "amount">): number {
+  return ["payment", "transfer_out", "withdrawal", "mandate_charge"].includes(operation.kind)
+    ? -Math.abs(operation.amount) : operation.amount;
+}
+
+export function activityCounterparty(operation: Pick<Operation, "kind" | "counterparty">): string {
+  return operation.counterparty || (operation.kind === "transfer_out" || operation.kind === "transfer_in"
+    ? "Counterparty not recorded" : "—");
+}
+
+export function walletBalanceDisplay(accounts: Account[], bucket: string, loading: boolean, unavailable: boolean): string {
+  if (loading) return "Loading…";
+  if (unavailable) return "Unavailable";
+  const account = accounts.find((a) => a.bucket === bucket);
+  return account ? formatMoney(account.balance, account.currency) : "Unavailable";
+}
+
+export function walletActivityAvailable(loading: boolean, activityError: string | null, walletError: string | null, moduleDisabled: boolean): boolean {
+  return !activityError && !loading && !walletError && !moduleDisabled;
+}
 
 const WALLET_TABS = ["Send Money", "Airtime & Data", "Pay Bills", "Virtual Cards", "Savings Goals", "Export Statements"] as const;
 
@@ -22,17 +44,44 @@ export function Wallet() {
   const [operations, setOperations] = useState<Operation[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [activityError, setActivityError] = useState<string | null>(null);
+  const [funding, setFunding] = useState(false);
+  const [fundingNotice, setFundingNotice] = useState<string | null>(null);
+
+  async function fundTestWallet() {
+    if (funding) return;
+    setFunding(true);
+    setFundingNotice(null);
+    try {
+      const result = await api<{ amount: number; replay: boolean }>("/v1/auth/sandbox/fund-wallet", { method: "POST" });
+      setFundingNotice(result.replay ? "The one-time test credit was already added." : formatMoney(result.amount) + " in test credit added.");
+      await load();
+    } catch (e) {
+      setFundingNotice(e instanceof Error ? e.message : String(e));
+    } finally {
+      setFunding(false);
+    }
+  }
   const [moduleDisabled, setModuleDisabled] = useState(false);
-  const [activeTab, setActiveTab] = useState<(typeof WALLET_TABS)[number]>("Send Money");
+  const [activeTab, setActiveTab] = useState<(typeof WALLET_TABS)[number]>(() => sandboxView(WALLET_TABS, "Send Money"));
 
   async function load() {
     setError(null);
     setModuleDisabled(false);
     setLoading(true);
+    setActivityError(null);
+    setAccounts([]);
+    setOperations([]);
     try {
       const w = await api<{ accounts: Account[] }>("/v1/wallet");
       setAccounts(w.accounts);
-      setOperations(await api<Operation[]>(`/v1/wallet/operations?limit=${config.walletOperationsLimit}`));
+      try {
+        setOperations(await api<Operation[]>(`/v1/wallet/operations?limit=${config.walletOperationsLimit}`));
+      } catch (e) {
+        setActivityError(e instanceof ApiError && e.status === 429
+          ? "Too many requests. Wait a moment before reloading activity."
+          : "Wallet activity is unavailable. Try again.");
+      }
     } catch (e) {
       if (e instanceof ApiError && e.code === "FEATURE_NOT_ENABLED") {
         setModuleDisabled(true);
@@ -47,11 +96,7 @@ export function Wallet() {
   }
   useEffect(() => { void load(); }, []);
 
-  const bal = (bucket: string): string => {
-    if (loading) return "Loading…";
-    const account = accounts.find((a) => a.bucket === bucket);
-    return account ? formatMoney(account.balance) : "Unavailable";
-  };
+  const bal = (bucket: string): string => walletBalanceDisplay(accounts, bucket, loading, !!error || moduleDisabled);
 
   return (
     <main>
@@ -66,6 +111,16 @@ export function Wallet() {
         <div className="card"><div className="muted">Reserved</div><div>{bal("reserved")}</div></div>
       </div>
 
+      {sandboxWeb && !moduleDisabled && (
+        <div className="notice">
+          <p>Use test credit on the sandbox only. It has no cash value.</p>
+          <button type="button" disabled={funding} onClick={() => void fundTestWallet()}>
+            {funding ? "Adding test credit…" : "Add GH₵100 test credit"}
+          </button>
+          {fundingNotice && <p role="status">{fundingNotice}</p>}
+        </div>
+      )}
+
       <nav className="tabs">
         {WALLET_TABS.map((t) => (
           <button key={t} className={t === activeTab ? "active" : ""} onClick={() => setActiveTab(t)}>
@@ -79,9 +134,10 @@ export function Wallet() {
       {activeTab === "Pay Bills" && <PayBills />}
       {activeTab === "Virtual Cards" && <VirtualCards />}
       {activeTab === "Savings Goals" && <SavingsGoals />}
-      {activeTab === "Export Statements" && <ExportStatements operations={operations} />}
+      {activeTab === "Export Statements" && (!walletActivityAvailable(loading, activityError, error, moduleDisabled) ? <p>Load wallet activity before exporting a statement.</p> : <ExportStatements operations={operations} />)}
 
       <h2 style={{ marginTop: "2rem" }}>Recent Activity</h2>
+      {(activityError || error) && <p role="alert">{activityError} <button type="button" onClick={() => void load()}>Retry wallet</button></p>}
       <table className="grid">
         <thead>
           <tr>
@@ -98,9 +154,9 @@ export function Wallet() {
             <tr key={o.reference}>
               <td className="mono small">{o.reference}</td>
               <td>{o.kind}</td>
-              <td>{o.counterparty ?? "—"}</td>
-              <td className="num">{formatMoney(o.amount)}</td>
-              <td><span className={`tag ${o.status === "completed" || o.status === "success" ? "active" : "pending"}`}>{o.status}</span></td>
+              <td>{activityCounterparty(o)}</td>
+              <td className="num">{formatMoney(activityAmount(o), accounts.find(a => a.bucket === "available")?.currency)}</td>
+              <td><span className={`tag ${operationStatusClass(o.status)}`}>{operationStatusLabel(o.kind, o.status)}</span></td>
               <td>
                 <button
                   className="small secondary"
@@ -112,7 +168,7 @@ export function Wallet() {
             </tr>
           ))}
           {operations.length === 0 && (
-            <tr><td colSpan={6} className="muted">{loading ? "Loading…" : "No transactions found."}</td></tr>
+            <tr><td colSpan={6} className="muted">{loading ? "Loading…" : (activityError || error || moduleDisabled) ? "Wallet activity not loaded." : "No transactions found."}</td></tr>
           )}
         </tbody>
       </table>
@@ -126,13 +182,23 @@ export function Wallet() {
 function SendMoney({ onSent }: { onSent: () => void }) {
   const [rail, setRail] = useState("wallet");
   const [phone, setPhone] = useState("");
-  const [network, setNetwork] = useState("mtn");
+  const [network, setNetwork] = useState("");
+  const [networks, setNetworks] = useState<string[]>([]);
   const [lookup, setLookup] = useState<Lookup | null>(null);
   const [amount, setAmount] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const [key, setKey] = useState(newKey());
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (rail !== "momo") return;
+    let active = true;
+    void api<string[]>("/v1/wallet/recipients/networks").then(values => {
+      if (active) setNetworks(values);
+    }).catch(() => { if (active) setMessage("Unable to load mobile money networks."); });
+    return () => { active = false; };
+  }, [rail]);
 
   function edit(next: string) {
     setPhone(next);
@@ -142,6 +208,7 @@ function SendMoney({ onSent }: { onSent: () => void }) {
 
   async function check() {
     if (busy) return;
+    if (rail === "momo" && !networks.includes(network)) { setMessage("Choose a mobile money network."); return; }
     const msisdn = normalizeGhanaPhone(phone);
     if (!msisdn) { setMessage(`Enter the full number, e.g. 024 123 4567 or +${config.phoneCountryCode} 24 123 4567`); return; }
     setBusy(true);
@@ -186,12 +253,13 @@ function SendMoney({ onSent }: { onSent: () => void }) {
   return (
     <section className="panel">
       <h2>Send money</h2>
-      <label>Send to<select value={rail} onChange={(e) => { setRail(e.target.value); edit(phone); }}>
+      <label>Send to<select value={rail} onChange={(e) => { setRail(e.target.value); setNetwork(""); setNetworks([]); edit(phone); }}>
         <option value="wallet">ELEPAY wallet</option><option value="momo">Mobile money</option>
       </select></label>
       <label>Phone number<input inputMode="tel" value={phone} onChange={(e) => edit(e.target.value)} onBlur={() => phone && void check()} /></label>
-      {rail === "momo" && <label>Network<select value={network} onChange={(e) => { setNetwork(e.target.value); setLookup(null); }}>
-        <option value="mtn">MTN</option><option value="telecel">Telecel</option><option value="airteltigo">AirtelTigo</option>
+      {rail === "momo" && <label>Network<select value={network} onChange={(e) => { setNetwork(e.target.value); edit(phone); setMessage(null); }}>
+        <option value="">Select a network</option>
+        {networks.map(name => <option key={name} value={name}>{name.toUpperCase()}</option>)}
       </select></label>}
       {!lookup && <button disabled={busy} onClick={() => void check()}>{busy ? "Checking…" : "Check recipient"}</button>}
       {lookup && lookup.status !== "verified" && <p className="notice warn">{lookup.message}</p>}
@@ -280,32 +348,46 @@ export function sanitizeCsvCell(value: string | number | null | undefined): stri
 
 export type StatementRange = "all" | "30d" | "90d" | "ytd";
 
+function statementBusinessYear(date: Date, timeZone = config.defaultTimezone): number {
+  try {
+    const year = new Intl.DateTimeFormat("en", { timeZone, calendar: "gregory", year: "numeric" })
+      .formatToParts(date).find(part => part.type === "year")?.value;
+    if (year) return Number(year);
+  } catch {
+    // As with other business-date formatting, fall back to UTC for an unsupported timezone.
+  }
+  return date.getUTCFullYear();
+}
+
 export function filterOperationsByRange<T extends { createdAt: string }>(
   operations: T[],
   range: StatementRange | string,
   now: Date = new Date(),
+  timeZone = config.defaultTimezone,
 ): T[] {
   if (range === "all") return operations;
   const nowMs = now.getTime();
-  let cutoffMs: number;
+  let cutoffMs = Number.NEGATIVE_INFINITY;
+  let year: number | undefined;
   if (range === "30d") {
     cutoffMs = nowMs - 30 * 24 * 60 * 60 * 1000;
   } else if (range === "90d") {
     cutoffMs = nowMs - 90 * 24 * 60 * 60 * 1000;
   } else if (range === "ytd") {
-    cutoffMs = new Date(now.getFullYear(), 0, 1).getTime();
+    year = statementBusinessYear(now, timeZone);
   } else {
     return operations;
   }
   return operations.filter((op) => {
     const t = Date.parse(op.createdAt);
-    return Number.isFinite(t) && t >= cutoffMs;
+    return Number.isFinite(t) && t >= cutoffMs && t <= nowMs
+      && (year === undefined || statementBusinessYear(new Date(t), timeZone) === year);
   });
 }
 
-function ExportStatements({ operations }: { operations: Operation[] }) {
+export function ExportStatements({ operations }: { operations: Operation[] }) {
   const [range, setRange] = useState<StatementRange>("all");
-  const currentYear = new Date().getFullYear();
+  const currentYear = statementBusinessYear(new Date());
 
   function exportCsv() {
     const filtered = filterOperationsByRange(operations, range);
@@ -336,10 +418,8 @@ function ExportStatements({ operations }: { operations: Operation[] }) {
   return (
     <section className="panel">
       <h2>Export Account Statements &amp; Receipts</h2>
-      <p className="muted small">Download bank-grade financial statements for tax filing, loan verification, or accounting records.</p>
-      {operations.length >= 200 && (
-        <p className="notice warn small">Showing the latest 200 operations (server export limit). Older history is omitted from this CSV.</p>
-      )}
+      <p className="muted small">Export wallet activity for your records. This is not a certified account statement.</p>
+      <p className="notice warn small">Export is limited to the {operations.length} loaded operations and the selected date range. Older history may be omitted.</p>
 
       <div className="flex-row" style={{ margin: "1rem 0" }}>
         <label className="choice">Date Range:
@@ -365,8 +445,8 @@ function downloadTransactionSummary(o: Operation) {
 --------------------------------------
 Reference: ${o.reference}
 Type: ${o.kind}
-Counterparty: ${o.counterparty ?? "ELEPAY Customer"}
-Amount: ${formatMoney(o.amount)}
+Counterparty: ${activityCounterparty(o)}
+Amount: ${formatMoney(activityAmount(o))}
 Status: ${o.status.toUpperCase()}
 Date: ${new Date(o.createdAt).toLocaleString()}
 --------------------------------------
@@ -382,4 +462,17 @@ Verify payment completion using the transaction reference and authoritative back
   link.click();
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
+}
+
+/** A top-up that could not be credited (for example, over the KYC tier limit) is sent back to the payer. */
+export function operationStatusLabel(kind: string, status: string): string {
+  if (status === "returned" && kind === "topup") return "returned to sender";
+  return status;
+}
+
+export function operationStatusClass(status: string): string {
+  if (status === "completed" || status === "success") return "active";
+  if (status === "failed") return "failed";
+  if (status === "returned") return "warn";
+  return "pending";
 }

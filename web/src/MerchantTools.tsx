@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, newKey } from "./api";
 import { config } from "./config";
+import { useApiQuery } from "./useApiQuery";
+import { InvoicePreview } from "./InvoicePreview";
 import { formatMoney, parseMoney } from "./money";
 import {
   buildPosOrderPayload,
   computeCartTotals,
+  computeLineTotal,
   DiningTable as PosDiningTable,
   formatKdsStatusLabel,
   HeldCart,
@@ -17,9 +20,11 @@ import {
   PosOrder,
   PosOrderItem,
   PosReceipt,
+  PosShift,
   PosTerminal,
 } from "./pos/posHelpers";
 import { PosTerminalBar } from "./pos/PosTerminalBar";
+import { canParkKitchenTableOrder, tableCashBlockReason } from "./pos/tableWorkflow";
 import {
   buildItemSplitGroups,
   normalizeSplitPlan,
@@ -27,6 +32,8 @@ import {
   type SplitPlan,
   type SubBill,
 } from "./pos/PosTenderPanel";
+import { OfflineSalesPanel } from "./pos/OfflineSalesPanel";
+import { isConnectionProblem } from "./pos/offlineSales";
 import { IconCheckCircle, IconChefHat, IconPrinter, IconSearch } from "./ui/Icons";
 
 /*
@@ -74,6 +81,26 @@ export interface CatalogRow {
 }
 interface Category { id: string; name: string }
 interface Warehouse { id: string; code: string; name: string }
+/** A paid till sale whose stock was not taken off (see StockService.UnrecordedSale). */
+export interface UnrecordedSale { orderId: string; problem: string; branchId: string | null; itemsJson: string; createdAt: string }
+
+const UNRECORDED_REASONS: Record<string, string> = {
+  no_store: "the branch has no stock store",
+  two_stores: "more than one store could hold it",
+  not_enough_stock: "there was not enough stock recorded",
+  not_enough_ingredients: "there were not enough ingredients recorded",
+};
+
+/** One line per sale, saying why its stock was not taken off. */
+export function unrecordedSaleLine(sale: UnrecordedSale): string {
+  let items = "";
+  try {
+    const parsed = JSON.parse(sale.itemsJson) as { item?: string; quantity?: number | string }[];
+    items = parsed.filter((l) => l.item).map((l) => `${Number(l.quantity)} × ${l.item}`).join(", ");
+  } catch { /* the reason alone still helps */ }
+  const reason = UNRECORDED_REASONS[sale.problem] ?? "stock could not be updated";
+  return `${new Date(sale.createdAt).toLocaleString()}: ${items ? items + " " : ""}not taken off stock, because ${reason}`;
+}
 
 function itemLabel(r: CatalogRow) {
   return r.variantName && r.variantName !== "Standard" ? `${r.productName} (${r.variantName})` : r.productName;
@@ -89,6 +116,7 @@ async function mainWarehouse(merchantId: string): Promise<Warehouse> {
 export function InventoryAndStock({ merchantId }: { merchantId: string }) {
   const [rows, reload, loadError, loading] = useLoad<CatalogRow[]>(`/v1/inventory/catalog/merchant/${merchantId}`, []);
   const [categories, reloadCategories] = useLoad<Category[]>(`/v1/inventory/categories/merchant/${merchantId}`, []);
+  const [unrecorded] = useLoad<UnrecordedSale[]>(`/v1/inventory/stock/unrecorded-sales/${merchantId}`, []);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [search, setSearch] = useState("");
@@ -152,6 +180,12 @@ export function InventoryAndStock({ merchantId }: { merchantId: string }) {
       {loadError && <p className="error">{loadError}</p>}
       {error && <p className="error">{error}</p>}
       {notice && <p className="notice ok">{notice}</p>}
+      {unrecorded.length > 0 && (
+        <div className="notice warn" role="alert">
+          <p>{unrecorded.length === 1 ? "1 paid sale" : `${unrecorded.length} paid sales`} did not reduce your stock. Check these items and use Update stock to correct them.</p>
+          <ul>{unrecorded.slice(0, 10).map((u) => <li key={`${u.orderId}-${u.problem}-${u.createdAt}`}>{unrecordedSaleLine(u)}</li>)}</ul>
+        </div>
+      )}
       {low.length > 0 && <p className="notice warn">Running low: {low.map((r) => `${itemLabel(r)} (${Number(r.onHand)} left)`).join(", ")}</p>}
       {adding && (
         <form className="panel" onSubmit={addProduct}>
@@ -216,8 +250,10 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
   const [catalog, reloadCatalog, loadError] = useLoad<CatalogRow[]>(`/v1/inventory/catalog/merchant/${merchant.id}`, []);
   const [tables, reloadTables] = useLoad<PosDiningTable[]>(`/v1/restaurant/tables/merchant/${merchant.id}`, []);
   const [moduleDisabled, setModuleDisabled] = useState(false);
+  const disablePos = useCallback(() => setModuleDisabled(true), []);
 
   const [terminal, setTerminal] = useState<PosTerminal | null>(null);
+  const [activeShift, setActiveShift] = useState<PosShift | null>(null);
   const [cashier, setCashier] = useState<{ id: string; badgeNumber: string; name?: string } | null>(null);
 
   const [search, setSearch] = useState("");
@@ -225,6 +261,60 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
   const [cart, setCart] = useState<PosCartLine[]>([]);
   const [orderType, setOrderType] = useState<OrderType>("STANDARD");
   const [tableId, setTableId] = useState<string>("");
+  const [tableOrder, setTableOrder] = useState<PosOrder | null>(null);
+  const [tableCash, setTableCash] = useState("");
+  const tableCashKey = useRef<{ signature: string; key: string } | null>(null);
+  const tableRequest = useRef(0);
+  const kitchenFiring = useRef(false);
+  const tenderAttempted = useRef(false);
+  const parking = useRef(false);
+  const [parkedNotice, setParkedNotice] = useState<{ orderNumber: string; tableNumber: string } | null>(null);
+  const tableCashBlock = tableCashBlockReason(terminal, cashier, activeShift);
+  const selectedTableOrderId = orderType === "DINE_IN"
+    ? tables.find((t) => t.id === tableId)?.currentOrderId : null;
+
+  async function loadTableOrder(orderId: string) {
+    const request = ++tableRequest.current;
+    setError(null);
+    setBusy(true);
+    try {
+      const existing = await api<PosOrder>(`/v1/pos/orders/${orderId}`);
+      if (request !== tableRequest.current) return;
+      setTableOrder(existing);
+      setTableCash("");
+    } catch (e) {
+      if (request === tableRequest.current) setError(message(e));
+    } finally {
+      if (request === tableRequest.current) setBusy(false);
+    }
+  }
+
+  async function acceptTableCash() {
+    if (busy || parking.current || !tableOrder) return;
+    if (tableCashBlock || !terminal || !cashier) { setError(tableCashBlock); return; }
+    const cash = money(tableCash);
+    const due = tableOrder.totalPesewas - tableOrder.paidPesewas;
+    if (cash === null || cash < due || due <= 0) { setError("Enter the cash received, at least the balance due."); return; }
+    tenderAttempted.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      const signature = `${tableOrder.id}:${terminal.id}:${cashier.id}:${cash}`;
+      if (tableCashKey.current?.signature !== signature) tableCashKey.current = { signature, key: newKey() };
+      const paid = await api<PosOrder>(`/v1/pos/orders/${tableOrder.id}/register-cash`, {
+        body: { terminalId: terminal.id, cashierId: cashier.id, amountPesewas: cash },
+        idempotencyKey: tableCashKey.current.key,
+      });
+      // Keep the paid order recoverable if fetching its receipt fails.
+      setTableOrder(paid);
+      await finish(paid);
+      setTableOrder(null);
+      setTableCash("");
+    } catch (e) {
+      setError(message(e));
+    } finally { setBusy(false); }
+  }
+
   const [discount, setDiscount] = useState("");
   const [discountReason, setDiscountReason] = useState("");
   const [discountManagerBadge, setDiscountManagerBadge] = useState("");
@@ -234,6 +324,25 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
   const [order, setOrder] = useState<PosOrder | null>(null);
   const [orderKey, setOrderKey] = useState<string>(() => newKey());
   const [receipt, setReceipt] = useState<{ receipt: PosReceipt; order: PosOrder } | null>(null);
+  const [receiptLink, setReceiptLink] = useState<string | null>(null);
+  /** The server could not be reached for this sale. Only then is an offline cash sale offered. */
+  const [unreachable, setUnreachable] = useState(() => navigator.onLine === false);
+  const connected = useCallback(() => setUnreachable(false), []);
+  useEffect(() => {
+    const lost = () => setUnreachable(true);
+    window.addEventListener("offline", lost);
+    window.addEventListener("online", connected);
+    return () => { window.removeEventListener("offline", lost); window.removeEventListener("online", connected); };
+  }, [connected]);
+
+  async function shareReceipt(orderId: string) {
+    setError(null);
+    try {
+      const { url } = await api<{ url: string }>(`/v1/pos/orders/${orderId}/receipt/share`, { method: "POST" });
+      setReceiptLink(url);
+      if (navigator.share) await navigator.share({ title: "Receipt", url }).catch(() => undefined);
+    } catch (e) { setError(message(e)); }
+  }
 
   const [heldCarts, setHeldCarts] = useState<HeldCart[]>([]);
   const [holdCustomer, setHoldCustomer] = useState("");
@@ -299,9 +408,22 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
   const setSeat = (id: string, seatNumber: number | null) => setCart((c) =>
     c.map((x) => x.variantId === id ? { ...x, seatNumber } : x));
 
+  function clearDraftCart() {
+    setCart([]);
+    setDiscount("");
+    setDiscountReason("");
+    setDiscountManagerBadge("");
+    setDiscountManagerPin("");
+    setOrderKey(newKey());
+    tenderAttempted.current = false;
+  }
+
   async function ensureOrder(): Promise<PosOrder> {
     if (order) return order;
+    if (orderType === "DINE_IN" && !tableId) throw new Error("Select a table for this dine-in order.");
+    if (selectedTableOrderId) throw new Error("This table already has an order. Load its existing bill.");
     if (discountP === null) throw new Error("Enter the discount like 5.00");
+    if (discountP > subtotal) throw new Error("Discount cannot exceed the item subtotal.");
     if (!taxValid) throw new Error("Tax must be between 0 and 100%");
     if (effectiveDiscount > 0 && !discountReason.trim()) {
       throw new Error("Enter a discount reason before creating the order");
@@ -313,6 +435,7 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
         terminalId: terminal?.id ?? null,
         cashierId: cashier?.id ?? null,
         orderType,
+        tableId,
         lines: cart,
         discountPesewas: effectiveDiscount,
         taxPesewas: tax,
@@ -325,19 +448,70 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
         idempotencyKey: orderKey,
       });
       setOrder(created);
-      if (orderType === "DINE_IN" && tableId) {
-        try {
-          await api(`/v1/restaurant/tables/${tableId}/seat?orderId=${encodeURIComponent(created.id)}`, { method: "POST" });
-          void reloadTables();
-        } catch (seatErr) {
-          setError(`Order created, but could not seat table: ${message(seatErr)}`);
-        }
-      }
+      setUnreachable(false);
+      if (orderType === "DINE_IN") void reloadTables();
       return created;
     } catch (e) {
       if (isFeatureNotEnabled(e)) setModuleDisabled(true);
+      setUnreachable(isConnectionProblem(e));
       throw e;
     }
+  }
+
+  async function fireCurrentOrder() {
+    if (busy || kitchenFiring.current || parking.current) return;
+    kitchenFiring.current = true;
+    setBusy(true);
+    try { await sendToKitchen(await ensureOrder()); }
+    catch (e) { setError(message(e)); }
+    finally { kitchenFiring.current = false; setBusy(false); }
+  }
+
+  async function parkKitchenOrder() {
+    if (!order || busy || parking.current || kitchenFiring.current || !kdsTicket
+      || splitPlan || tenderAttempted.current || orderType !== "DINE_IN" || !tableId) return;
+    parking.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      // Verify that this saved order is still attached to a table before releasing the cart.
+      const [freshTables, freshOrder] = await Promise.all([
+        api<PosDiningTable[]>(`/v1/restaurant/tables/merchant/${merchant.id}`),
+        api<PosOrder>(`/v1/pos/orders/${order.id}`),
+      ]);
+      const linkedTable = freshTables.find(t => t.id === tableId);
+      if (!linkedTable || !canParkKitchenTableOrder(freshOrder, linkedTable)) {
+        setError("This order is not linked to that table anymore. It is still open here; refresh the table before switching.");
+        return;
+      }
+      // A tender must not have started while the table link was being checked.
+      if (tenderAttempted.current) return;
+      setParkedNotice({ orderNumber: order.orderNumber, tableNumber: linkedTable.tableNumber });
+      setOrder(null);
+      clearDraftCart();
+      setTableId("");
+      setTableOrder(null);
+      setTableCash("");
+      setHoldCustomer("");
+      setKdsTicket(null);
+      setSplitPlan(null);
+      setSelectedSplitKey(null);
+      setSplitOrderItems([]);
+      setItemAssignments({});
+      setVoidModalOpen(false);
+      setVoidReason("");
+      setVoidManagerBadge("");
+      setVoidManagerPin("");
+      setVoidRefundPayments(false);
+      void reloadTables();
+    } catch (err) { setError(`Could not check the saved table order: ${message(err)}`); }
+    finally { parking.current = false; setBusy(false); }
+  }
+
+  async function ensureTenderOrder() {
+    if (parking.current || kitchenFiring.current) throw new Error("Wait for the current order action to finish.");
+    tenderAttempted.current = true;
+    return ensureOrder();
   }
 
   async function sendToKitchen(targetOrder: PosOrder) {
@@ -385,6 +559,7 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
         },
       });
       setOrder(null);
+      tenderAttempted.current = false;
       setCart([]);
       setDiscount("");
       setDiscountReason("");
@@ -428,12 +603,14 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
     setKdsTicket(null);
     setTableId("");
     setOrder(null);
+    tenderAttempted.current = false;
     setOrderKey(newKey());
     setSplitPlan(null);
     setSelectedSplitKey(null);
     setSplitOrderItems([]);
     setItemAssignments({});
     void reloadCatalog();
+    void reloadTables();
   }
 
   async function holdCurrentCart() {
@@ -665,11 +842,14 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
         </div>
         <pre className="receipt">{receipt.receipt.escposFormattedText}</pre>
         <div className="flex-row">
-          <button onClick={() => { setReceipt(null); setKdsTicket(null); }}>New sale</button>
+          <button onClick={() => { setReceipt(null); setReceiptLink(null); setKdsTicket(null); }}>New sale</button>
+          <button type="button" className="secondary" onClick={() => void shareReceipt(receipt.order.id)}>Share receipt link</button>
           <button type="button" className="secondary" onClick={() => window.print()}>
             <IconPrinter size={15} /> Print receipt
           </button>
         </div>
+        {error && <p className="notice error" role="alert">{error}</p>}
+        {receiptLink && <label>Receipt link<input className="mono" readOnly value={receiptLink} onFocus={(e) => e.target.select()} /></label>}
       </div>
     );
   }
@@ -682,7 +862,17 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
         cashierId={cashier?.id ?? null}
         onSelectTerminal={setTerminal}
         onSelectCashier={setCashier}
-        onModuleDisabled={() => setModuleDisabled(true)}
+        onModuleDisabled={disablePos}
+        onActiveShiftChange={setActiveShift}
+      />
+      <OfflineSalesPanel
+        merchantId={merchant.id}
+        sale={unreachable && !order && !selectedTableOrderId && cart.length > 0 && terminal && cashier && orderType !== "DINE_IN"
+          && effectiveDiscount === 0 && taxValid
+          ? { branchId: terminal.branchId, terminalId: terminal.id, cashierId: cashier.id, lines: cart, taxPesewas: tax, totalPesewas: total, forKitchen: orderType !== "STANDARD" }
+          : null}
+        onSaved={clearDraftCart}
+        onConnected={connected}
       />
 
       <div className="pos-layout">
@@ -795,15 +985,15 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
           <div className="grid-2" style={{ marginBottom: "0.75rem" }}>
             <label style={{ margin: 0 }}>
               Order Type
-              <select value={orderType} disabled={!!order} onChange={(e) => setOrderType(e.target.value as OrderType)}>
+              <select value={orderType} disabled={!!order || busy} onChange={(e) => { setTableOrder(null); setOrderType(e.target.value as OrderType); }}>
                 {ORDER_TYPES.map((ot) => <option key={ot.value} value={ot.value}>{ot.label}</option>)}
               </select>
             </label>
             {orderType === "DINE_IN" && (
               <label style={{ margin: 0 }}>
                 Table
-                <select value={tableId} disabled={!!order} onChange={(e) => setTableId(e.target.value)}>
-                  <option value="">-- Select table --</option>
+                <select value={tableId} disabled={!!order || busy} onChange={(e) => { setTableOrder(null); setTableId(e.target.value); }}>
+                  <option value="">-- Select a table to continue --</option>
                   {tables.map((t) => (
                     <option key={t.id} value={t.id}>
                       Table {t.tableNumber} ({t.capacity} seats · {t.status})
@@ -813,6 +1003,42 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
               </label>
             )}
           </div>
+
+          {parkedNotice && <p className="notice ok" role="status">
+            Order <strong>{parkedNotice.orderNumber}</strong> stayed open on table {parkedNotice.tableNumber}. Select that table and load its bill to continue.
+            <button type="button" className="link small" onClick={() => setParkedNotice(null)}>Dismiss</button>
+          </p>}
+
+          {selectedTableOrderId && (
+            <section className="notice" aria-label="Existing table bill">
+              {!tableOrder && <p>To take payment, select a terminal, sign in with your cashier PIN, and open a shift.</p>}
+              {!tableOrder && (
+                <button type="button" disabled={busy || (cart.length > 0 && order?.id !== selectedTableOrderId)}
+                  onClick={() => void loadTableOrder(selectedTableOrderId)}>Load existing table bill</button>
+              )}
+              {cart.length > 0 && order?.id !== selectedTableOrderId && <p>
+                Clear this cart before loading the existing bill.{" "}
+                <button type="button" disabled={!!order || busy} onClick={clearDraftCart}>Clear new cart</button>
+              </p>}
+              {tableOrder && (
+                <>
+                  <p>{tableOrder.orderNumber} · Balance due {formatMoney(tableOrder.totalPesewas - tableOrder.paidPesewas)}</p>
+                  {tableOrder.status === "PAID" ? (
+                    <button type="button" onClick={() => void finish(tableOrder)
+                      .then(() => setTableOrder(null)).catch(e => setError(message(e)))}>Open receipt</button>
+                  ) : tableCashBlock ? (
+                    <p role="status">{tableCashBlock}</p>
+                  ) : (
+                    <>
+                      <label>Cash received for table bill<input inputMode="decimal" value={tableCash}
+                        onChange={e => setTableCash(e.target.value)} /></label>
+                      <button type="button" disabled={busy} onClick={() => void acceptTableCash()}>Record table cash</button>
+                    </>
+                  )}
+                </>
+              )}
+            </section>
+          )}
 
           {cart.length === 0 ? (
             <div style={{ textAlign: "center", padding: "1.75rem 1rem", background: "var(--surface-alt)", borderRadius: "var(--radius-sm)", border: "1px dashed var(--line-strong)" }}>
@@ -845,7 +1071,7 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
                           <button type="button" disabled={!!order} onClick={() => setQty(c.variantId, c.qty + 1)} aria-label="Increase quantity">+</button>
                         </div>
                       </td>
-                      <td className="num mono" style={{ fontWeight: 600 }}>{formatMoney(c.unitPricePesewas * c.qty)}</td>
+                      <td className="num mono" style={{ fontWeight: 600 }}>{formatMoney(computeLineTotal(c))}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -919,10 +1145,14 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
                       className="secondary small"
                       style={{ margin: 0 }}
                       disabled={busy}
-                      onClick={() => void sendToKitchen(order)}
+                      onClick={() => void fireCurrentOrder()}
                     >
                       <IconChefHat size={14} /> Send to Kitchen
                     </button>
+                  )}
+                  {kdsTicket && orderType === "DINE_IN" && !splitPlan && !tenderAttempted.current && (
+                    <button type="button" className="secondary small" disabled={busy}
+                      onClick={() => void parkKitchenOrder()}>Keep table order open and start next</button>
                   )}
                   <button
                     type="button"
@@ -1040,7 +1270,7 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
                   className="secondary small"
                   style={{ margin: 0 }}
                   disabled={busy}
-                  onClick={() => void ensureOrder().then(sendToKitchen).catch((e) => setError(message(e)))}
+                  onClick={() => void fireCurrentOrder()}
                 >
                   <IconChefHat size={14} /> Send to Kitchen
                 </button>
@@ -1200,18 +1430,17 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
             </details>
           )}
 
-          {cart.length > 0 && (
+          {cart.length > 0 && !selectedTableOrderId && (
             <PosTenderPanel
               merchantId={merchant.id}
               terminalId={terminal?.id ?? null}
               totalPesewas={total}
-              ensureOrder={ensureOrder}
+              ensureOrder={ensureTenderOrder}
               onOrderPaid={finish}
-              onModuleDisabled={() => setModuleDisabled(true)}
+              onModuleDisabled={disablePos}
               onClearCart={() => {
-                setCart([]);
+                clearDraftCart();
                 setOrder(null);
-                setOrderKey(newKey());
                 setSplitPlan(null);
                 setSelectedSplitKey(null);
                 setSplitOrderItems([]);
@@ -1237,16 +1466,22 @@ export { FloorPlanView } from "./pos/FloorPlanView";
 
 // =============================================================================================== Invoices & quotes
 
-interface Invoice { id: string; invoiceNumber: string; customerName: string; issueDate: string; dueDate: string; totalPesewas: number; paidAmountPesewas: number; status: string }
+interface Invoice { id: string; invoiceNumber: string; customerName: string; issueDate: string; dueDate: string; currency: string; totalPesewas: number; paidAmountPesewas: number; status: string }
 interface Quote { id: string; quoteNumber: string; customerName: string; issueDate: string; expiryDate: string; totalPesewas: number; status: string; convertedInvoiceId: string | null }
 interface DocLine { description: string; quantity: string; price: string; tax: string }
 
 export function InvoicesAndQuotes({ merchantId }: { merchantId: string }) {
-  const [invoices, reloadInvoices, invError] = useLoad<Invoice[]>(`/v1/invoicing/invoices/merchant/${merchantId}`, []);
-  const [quotes, reloadQuotes, qError] = useLoad<Quote[]>(`/v1/invoicing/quotes/merchant/${merchantId}`, []);
+  const invoicesQuery = useApiQuery<Invoice[]>(`/v1/invoicing/invoices/merchant/${merchantId}`);
+  const quotesQuery = useApiQuery<Quote[]>(`/v1/invoicing/quotes/merchant/${merchantId}`);
+  const invoices = invoicesQuery.data ?? [];
+  const quotes = quotesQuery.data ?? [];
+  const reloadInvoices = invoicesQuery.reload;
+  const reloadQuotes = quotesQuery.reload;
   const [creating, setCreating] = useState<"invoice" | "quote" | null>(null);
   const [customer, setCustomer] = useState({ name: "", phone: "", email: "", due: "" });
   const [lines, setLines] = useState<DocLine[]>([{ description: "", quantity: "1", price: "", tax: config.defaultTaxPercent }]);
+  const [invoiceView, setInvoiceView] = useState<{ merchantId: string; invoiceId: string } | null>(null);
+  const invoiceViewTrigger = useRef<HTMLButtonElement | null>(null);
   const [payment, setPayment] = useState<{ invoice: Invoice; amount: string; method: "CASH" | "BANK" | "MOMO" } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1267,7 +1502,7 @@ export function InvoicesAndQuotes({ merchantId }: { merchantId: string }) {
       await api(creating === "invoice" ? "/v1/invoicing/invoices" : "/v1/invoicing/quotes", { body: { merchantId, customerName: customer.name,
         customerPhone: customer.phone || null, customerEmail: customer.email || null, customerTin: null, issueDate: null, dueDate: customer.due || null, items, notes: null } });
       setCreating(null); setCustomer({ name: "", phone: "", email: "", due: "" }); setLines([{ description: "", quantity: "1", price: "", tax: config.defaultTaxPercent }]);
-      await Promise.all([reloadInvoices(), reloadQuotes()]);
+      reloadInvoices(); reloadQuotes();
     } catch (err) { setError(message(err)); } finally { setBusy(false); }
   }
 
@@ -1275,7 +1510,7 @@ export function InvoicesAndQuotes({ merchantId }: { merchantId: string }) {
     if (busy) return;
     setError(null);
     setBusy(true);
-    try { await api(`/v1/invoicing/quotes/${q.id}/convert`, { body: {} }); await Promise.all([reloadInvoices(), reloadQuotes()]); }
+    try { await api(`/v1/invoicing/quotes/${q.id}/convert`, { body: {} }); reloadInvoices(); reloadQuotes(); }
     catch (err) { setError(message(err)); }
     finally { setBusy(false); }
   }
@@ -1295,8 +1530,9 @@ export function InvoicesAndQuotes({ merchantId }: { merchantId: string }) {
         idempotencyKey: paymentKeyRef.current.key,
       });
       paymentKeyRef.current = null;
+      if (invoiceView?.invoiceId === payment.invoice.id) setInvoiceView(null);
       setPayment(null);
-      await reloadInvoices();
+      reloadInvoices();
     } catch (err) { setError(message(err)); }
     finally { setBusy(false); }
   }
@@ -1309,7 +1545,8 @@ export function InvoicesAndQuotes({ merchantId }: { merchantId: string }) {
         <button onClick={() => setCreating("invoice")}>New invoice</button>
         <button className="secondary" onClick={() => setCreating("quote")}>New quote</button>
       </div>
-      {(invError || qError || error) && <p className="error">{invError ?? qError ?? error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
+      <button type="button" className="small secondary" disabled={busy || invoicesQuery.loading || quotesQuery.loading} onClick={() => { reloadInvoices(); reloadQuotes(); }}>Refresh invoices and quotes</button>
       {creating && (
         <form className="panel" onSubmit={create} style={{ marginTop: "1rem" }}>
           <h4>{creating === "invoice" ? "New invoice" : "New quote"}</h4>
@@ -1335,23 +1572,24 @@ export function InvoicesAndQuotes({ merchantId }: { merchantId: string }) {
         </form>
       )}
       <h3>Invoices</h3>
-      {invoices.length === 0 ? <p className="muted">No invoices yet.</p> : (
+      {invoicesQuery.loading ? <p className="muted" role="status">Loading invoices…</p> : invoicesQuery.error ? <p className="notice error" role="alert">Invoices unavailable. {invoicesQuery.error}</p> : invoices.length === 0 ? <p className="muted">No invoices yet.</p> : (
         <table className="grid">
           <thead><tr><th>Number</th><th>Customer</th><th>Due</th><th>Total</th><th>Paid</th><th>Status</th><th /></tr></thead>
           <tbody>{invoices.map((inv) => (
             <tr key={inv.id}>
               <td className="mono">{inv.invoiceNumber}</td><td>{inv.customerName}</td><td className="small">{inv.dueDate}</td>
-              <td>{formatMoney(inv.totalPesewas)}</td><td>{formatMoney(inv.paidAmountPesewas)}</td>
+              <td>{formatMoney(inv.totalPesewas, inv.currency)}</td><td>{formatMoney(inv.paidAmountPesewas, inv.currency)}</td>
               <td><span className={`tag ${statusTag(inv.status)}`}>{inv.status.replace("_", " ").toLowerCase()}</span></td>
-              <td>{inv.status !== "PAID" && inv.status !== "VOID" && <button className="secondary small" disabled={busy} onClick={() => { paymentKeyRef.current = null; setPayment({ invoice: inv, amount: ((inv.totalPesewas - inv.paidAmountPesewas) / 100).toFixed(2), method: "CASH" }); }}>Record payment</button>}</td>
+              <td><button type="button" className="secondary small" onClick={(event) => { invoiceViewTrigger.current = event.currentTarget; setInvoiceView({ merchantId, invoiceId: inv.id }); }}>View invoice</button>{" "}{inv.status !== "PAID" && inv.status !== "VOID" && <button className="secondary small" disabled={busy} onClick={() => { paymentKeyRef.current = null; setPayment({ invoice: inv, amount: ((inv.totalPesewas - inv.paidAmountPesewas) / 100).toFixed(2), method: "CASH" }); }}>Record payment</button>}</td>
             </tr>))}</tbody>
         </table>
       )}
+      {invoiceView?.merchantId === merchantId && <InvoicePreview key={invoiceView.invoiceId} invoiceId={invoiceView.invoiceId} onClose={() => { setInvoiceView(null); invoiceViewTrigger.current?.focus(); }} />}
       {payment && (
         <form className="panel" onSubmit={recordPayment} style={{ marginTop: "1rem" }}>
           <h4>Payment received for {payment.invoice.invoiceNumber}</h4>
           <p className="small muted">Record money you already received. ELEPAY does not collect invoice payments for you yet.</p>
-          <label>Amount ({config.defaultCurrencySymbol})<input inputMode="decimal" value={payment.amount} onChange={(e) => setPayment({ ...payment, amount: e.target.value })} /></label>
+          <label>Amount ({payment.invoice.currency})<input inputMode="decimal" value={payment.amount} onChange={(e) => setPayment({ ...payment, amount: e.target.value })} /></label>
           <label>Received by<select value={payment.method} onChange={(e) => setPayment({ ...payment, method: e.target.value as "CASH" | "BANK" | "MOMO" })}>
             <option value="CASH">Cash</option><option value="BANK">Bank transfer</option><option value="MOMO">Mobile money</option></select></label>
           <button type="submit" disabled={busy}>{busy ? "Saving…" : "Save payment"}</button>
@@ -1359,14 +1597,14 @@ export function InvoicesAndQuotes({ merchantId }: { merchantId: string }) {
         </form>
       )}
       <h3>Quotes</h3>
-      {quotes.length === 0 ? <p className="muted">No quotes yet.</p> : (
+      {quotesQuery.loading ? <p className="muted" role="status">Loading quotes…</p> : quotesQuery.error ? <p className="notice error" role="alert">Quotes unavailable. {quotesQuery.error}</p> : quotes.length === 0 ? <p className="muted">No quotes yet.</p> : (
         <table className="grid">
           <thead><tr><th>Number</th><th>Customer</th><th>Valid until</th><th>Total</th><th>Status</th><th /></tr></thead>
           <tbody>{quotes.map((q) => (
             <tr key={q.id}>
               <td className="mono">{q.quoteNumber}</td><td>{q.customerName}</td><td className="small">{q.expiryDate}</td>
               <td>{formatMoney(q.totalPesewas)}</td><td><span className={`tag ${statusTag(q.status)}`}>{q.status.toLowerCase()}</span></td>
-              <td>{!q.convertedInvoiceId && q.status !== "CONVERTED" && <button className="secondary small" disabled={busy} onClick={() => void convert(q)}>Turn into invoice</button>}</td>
+              <td>{!q.convertedInvoiceId && !["CONVERTED", "DECLINED", "EXPIRED"].includes(q.status.toUpperCase()) && <button className="secondary small" disabled={busy} onClick={() => void convert(q)}>Turn into invoice</button>}</td>
             </tr>))}</tbody>
         </table>
       )}
@@ -1497,7 +1735,7 @@ export function PayrollAndEmployees({ merchantId }: { merchantId: string }) {
   const [employees, reloadEmployees, empError] = useLoad<Employee[]>(`/v1/payroll/employees/merchant/${merchantId}`, []);
   const [runs, reloadRuns, runError] = useLoad<PayrollRun[]>(`/v1/payroll/runs/merchant/${merchantId}`, []);
   const [adding, setAdding] = useState(false);
-  const [form, setForm] = useState({ name: "", phone: "", ssnit: "", tin: "", payBy: "momo" as "momo" | "bank", network: "MTN", momo: "", bankCode: "", account: "", salary: "", allowances: "" });
+  const [form, setForm] = useState({ name: "", phone: "", ssnit: "", tin: "", payBy: "momo" as "momo" | "bank", network: "", momo: "", bankCode: "", account: "", salary: "", allowances: "" });
   const now = new Date();
   const [period, setPeriod] = useState({ month: now.getMonth() + 1, year: now.getFullYear() });
   const [open, setOpen] = useState<PayrollRun | null>(null);
@@ -1585,11 +1823,10 @@ export function PayrollAndEmployees({ merchantId }: { merchantId: string }) {
             <label>Pay by<select value={form.payBy} onChange={(e) => setForm({ ...form, payBy: e.target.value as "momo" | "bank" })}>
               <option value="momo">Mobile money</option><option value="bank">Bank account</option></select></label>
             {form.payBy === "momo" ? <>
-              <label>Network<select value={form.network} onChange={(e) => setForm({ ...form, network: e.target.value })}>
-                <option value="MTN">MTN</option><option value="TELECEL">Telecel</option><option value="AIRTELTIGO">AirtelTigo</option></select></label>
-              <label>MoMo number<input value={form.momo} onChange={(e) => setForm({ ...form, momo: e.target.value })} required /></label>
+              <label>Network<input required value={form.network} onChange={e => setForm({ ...form, network: e.target.value.trim().toUpperCase() })} /></label>
+              <label>Mobile money number<input value={form.momo} onChange={(e) => setForm({ ...form, momo: e.target.value })} required /></label>
             </> : <>
-              <label>Bank code<input value={form.bankCode} onChange={(e) => setForm({ ...form, bankCode: e.target.value.toUpperCase() })} required placeholder="e.g. GCB" /></label>
+              <label>Bank code<input value={form.bankCode} onChange={(e) => setForm({ ...form, bankCode: e.target.value.toUpperCase() })} required placeholder="Bank code" /></label>
               <label>Account number<input value={form.account} onChange={(e) => setForm({ ...form, account: e.target.value })} required /></label>
             </>}
           </div>

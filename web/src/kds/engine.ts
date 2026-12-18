@@ -10,6 +10,7 @@
  */
 
 import { config } from "../config";
+import { ApiError } from "../api";
 
 export type Status = "NEW" | "PREPARING" | "READY" | "SERVED" | "CANCELLED";
 export const FLOW: Status[] = ["NEW", "PREPARING", "READY", "SERVED"];
@@ -71,6 +72,8 @@ export interface QueuedAction {
 export interface KdsState {
   cursor: number;
   tickets: Record<string, TicketView>;
+  /** Last server view before replaying local actions, only for tickets with pending work. */
+  confirmed?: Record<string, TicketView>;
   queue: QueuedAction[];
   lastSyncAt: number | null;
   printerFailures: PrintFailure[];
@@ -78,7 +81,7 @@ export interface KdsState {
 }
 
 export const emptyState = (): KdsState => ({
-  cursor: 0, tickets: {}, queue: [], lastSyncAt: null, printerFailures: [],
+  cursor: 0, tickets: {}, confirmed: {}, queue: [], lastSyncAt: null, printerFailures: [],
   urgencyThresholds: { ...DEFAULT_URGENCY },
 });
 
@@ -86,10 +89,10 @@ const LIVE = (s: Status) => s !== "SERVED" && s !== "CANCELLED";
 
 /** Status of a ticket as one station sees it: its slowest live item; the whole ticket when no station is chosen. */
 export function stationStatus(view: TicketView, stationId: string | null): Status {
-  if (view.ticket.status === "CANCELLED") return "CANCELLED";
+  if (!LIVE(view.ticket.status)) return view.ticket.status;
   if (!stationId) return view.ticket.status;
   const mine = view.items.filter((i) => (i.stationId === stationId || i.stationId === null) && i.itemStatus !== "CANCELLED");
-  if (mine.length === 0) return view.ticket.status;
+  if (mine.length === 0) return "CANCELLED";
   return FLOW[Math.min(...mine.map((i) => FLOW.indexOf(i.itemStatus)))];
 }
 
@@ -131,6 +134,18 @@ export function applyLocally(view: TicketView, a: QueuedAction): TicketView {
   return { ticket: { ...view.ticket, status }, items };
 }
 
+function enqueue(state: KdsState, action: QueuedAction): KdsState {
+  const id = action.ticketId;
+  const view = state.tickets[id];
+  const confirmed = state.queue.some((a) => a.ticketId === id)
+    ? state.confirmed
+    : { ...state.confirmed, [id]: view };
+  return {
+    ...state, confirmed, queue: [...state.queue, action],
+    tickets: { ...state.tickets, [id]: applyLocally(view, action) },
+  };
+}
+
 /** A tap on the bump button: queue the action and show its effect at once. */
 export function bump(state: KdsState, ticketId: string, stationId: string | null, actionId: string, now = Date.now()): KdsState {
   const view = state.tickets[ticketId];
@@ -138,14 +153,14 @@ export function bump(state: KdsState, ticketId: string, stationId: string | null
   const from = stationStatus(view, stationId);
   if (!nextStatus(from) || from === "CANCELLED") return state;
   const action: QueuedAction = { actionId, kind: "advance", ticketId, stationId, from, reason: null, queuedAt: now };
-  return { ...state, queue: [...state.queue, action], tickets: { ...state.tickets, [ticketId]: applyLocally(view, action) } };
+  return enqueue(state, action);
 }
 
 export function cancel(state: KdsState, ticketId: string, reason: string | null, actionId: string, now = Date.now()): KdsState {
   const view = state.tickets[ticketId];
   if (!view || !LIVE(view.ticket.status)) return state;
   const action: QueuedAction = { actionId, kind: "cancel", ticketId, stationId: null, from: null, reason, queuedAt: now };
-  return { ...state, queue: [...state.queue, action], tickets: { ...state.tickets, [ticketId]: applyLocally(view, action) } };
+  return enqueue(state, action);
 }
 
 /** Server snapshot for a ticket, with this screen's still-unsent actions replayed on top. */
@@ -156,11 +171,13 @@ function withPending(server: TicketView, queue: QueuedAction[]): TicketView {
 /** Merge a sync page. Server snapshots win, except that unsent local bumps stay visible until they are sent. */
 export function applySync(state: KdsState, result: SyncResult, now = Date.now()): { state: KdsState; arrived: string[] } {
   const tickets = { ...state.tickets };
+  const confirmed = { ...state.confirmed };
   const arrived: string[] = [];
   for (const v of result.tickets) {
-    const known = tickets[v.ticket.id];
+    const known = confirmed[v.ticket.id] ?? tickets[v.ticket.id];
     if (known && known.ticket.changeSeq > v.ticket.changeSeq) continue;
     if (!known && v.ticket.status === "NEW") arrived.push(v.ticket.id);
+    if (state.queue.some((a) => a.ticketId === v.ticket.id)) confirmed[v.ticket.id] = v;
     tickets[v.ticket.id] = withPending(v, state.queue);
   }
   const thresholds =
@@ -172,7 +189,8 @@ export function applySync(state: KdsState, result: SyncResult, now = Date.now())
   return {
     state: {
       ...state,
-      tickets: prune(tickets, now),
+      tickets: prune(tickets, now, confirmed),
+      confirmed,
       cursor: Math.max(state.cursor, result.cursor),
       lastSyncAt: now,
       printerFailures: result.printerFailures,
@@ -182,24 +200,51 @@ export function applySync(state: KdsState, result: SyncResult, now = Date.now())
   };
 }
 
-/** The server answered a queued action: drop it from the queue and adopt the server's version of the ticket. */
+/** Whether a failed update is definitive rather than a retryable interruption. */
+export function isPermanentActionFailure(e: unknown): e is ApiError {
+  return e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 401 && e.status !== 408 && e.status !== 429;
+}
+
+/** Rebuild from the newest server view even on refusal: an unchanged ticket need not appear in another sync. */
 export function settle(state: KdsState, actionId: string, result: BumpResult | null): KdsState {
+  const action = state.queue.find((a) => a.actionId === actionId);
+  if (!action) return state;
+  const id = action.ticketId;
   const queue = state.queue.filter((a) => a.actionId !== actionId);
-  if (!result) return { ...state, queue };
-  const known = state.tickets[result.view.ticket.id];
-  const tickets = { ...state.tickets };
-  if (!known || known.ticket.changeSeq <= result.view.ticket.changeSeq) tickets[result.view.ticket.id] = withPending(result.view, queue);
-  return { ...state, queue, tickets };
+  const confirmed = { ...state.confirmed };
+  const previous = confirmed[id];
+  const server = result && (!previous || result.view.ticket.changeSeq >= previous.ticket.changeSeq)
+    ? result.view : previous;
+  // A legacy cache may have no last confirmed snapshot. The full sync returns open tickets only,
+  // so a refused optimistic view cannot be left visible if the ticket is no longer open.
+  if (!server) {
+    const tickets = { ...state.tickets };
+    delete tickets[id];
+    return { ...state, queue, tickets, cursor: 0 };
+  }
+  if (queue.some((a) => a.ticketId === id)) confirmed[id] = server;
+  else delete confirmed[id];
+  return { ...state, queue, confirmed, tickets: { ...state.tickets, [id]: withPending(server, queue) } };
+}
+
+/** Reconcile an action only when the response supplies its server outcome. */
+export function settleAcknowledgedAction(state: KdsState, actionId: string, result: BumpResult | null): KdsState {
+  // An empty or partial success response is not the same as an explicit rejection. Keep the
+  // original queued action and id so the caller can retry through the existing backoff.
+  if (!result?.view?.ticket || !Array.isArray(result.view.items) || typeof result.applied !== "boolean") {
+    throw new Error("Kitchen update acknowledgement unavailable.");
+  }
+  return settle(state, actionId, result);
 }
 
 /** Finished tickets stay briefly (so a mistaken bump can be seen) and are then dropped from the device. */
 const KEEP_FINISHED_MS = config.kdsKeepFinishedMs;
-function prune(tickets: Record<string, TicketView>, now: number): Record<string, TicketView> {
+function prune(tickets: Record<string, TicketView>, now: number, confirmed: Record<string, TicketView>): Record<string, TicketView> {
   const out: Record<string, TicketView> = {};
   for (const [id, v] of Object.entries(tickets)) {
     const t = v.ticket;
     const doneAt = t.servedAt ?? t.cancelledAt;
-    if (!LIVE(t.status) && doneAt && now - Date.parse(doneAt) > KEEP_FINISHED_MS) continue;
+    if (!confirmed[id] && !LIVE(t.status) && doneAt && now - Date.parse(doneAt) > KEEP_FINISHED_MS) continue;
     out[id] = v;
   }
   return out;

@@ -1,27 +1,33 @@
+import { sandboxTarget, sandboxWeb } from "./sandboxNavigation";
+import { SandboxWaiter } from "./SandboxWaiter";
+import { SandboxHome } from "./SandboxHome";
 import { lazy, StrictMode, Suspense, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Checkout, StartFromLink } from "./Checkout";
+import { TapPay } from "./TapPay";
 import { api } from "./api";
 import { completeSignIn, getToken, signOut } from "./auth";
 import { config } from "./config";
 import { LoginScreen } from "./LoginScreen";
-import {
-  BrandMark,
-  IconActivity,
-  IconChefHat,
-  IconKey,
-  IconMonitor,
-  IconQrCode,
-  IconWallet,
-} from "./ui/Icons";
+import { PublicPortal } from "./PublicPortal";
+import { captureWaiterInvite } from "./restaurantSetupLinks";
+import { BrandMark } from "./ui/Icons";
+
+captureWaiterInvite();
+const WaiterInvite = lazy(() => import("./WaiterInvite").then(m=>({default:m.WaiterInvite})));
+const WaiterWorkspace = lazy(() => import("./WaiterWorkspace").then(m=>({default:m.WaiterWorkspace})));
 
 // Dashboards load on demand so the checkout page stays small on slow connections.
 const MerchantDashboard = lazy(() => import("./Merchant").then((m) => ({ default: m.MerchantDashboard })));
+const GuestTable = lazy(() => import("./GuestTable").then((m) => ({ default: m.GuestTable })));
+const SharedReceipt = lazy(() => import("./SharedReceipt").then((m) => ({ default: m.SharedReceipt })));
+const HelpCentre = lazy(() => import("./HelpCentre").then((m) => ({ default: m.HelpCentre })));
 const OpsConsole = lazy(() => import("./Ops").then((m) => ({ default: m.OpsConsole })));
 const Wallet = lazy(() => import("./Wallet").then((m) => ({ default: m.Wallet })));
 const Kitchen = lazy(() => import("./Kitchen").then((m) => ({ default: m.Kitchen })));
 const DeveloperPortal = lazy(() => import("./Developer").then((m) => ({ default: m.DeveloperPortal })));
 import "./styles.css";
+import { PaymentCheckDialog } from "./paymentCheck";
 
 interface CallerProfile {
   subject: string;
@@ -38,6 +44,11 @@ const OPS_ROLES = new Set([
   "onboarding_officer",
   "finance_ops",
   "risk_compliance",
+  "support_supervisor",
+  "help_editor",
+  "disputes_officer",
+  "technical_ops",
+  "auditor",
 ]);
 
 function tokenHasAnyRole(token: string, required: string[], profile?: CallerProfile | null): boolean {
@@ -112,6 +123,12 @@ function SignedIn({
 
   if (token === undefined || !profileLoaded) return null;
   if (!token) {
+    if (sandboxWeb && roles.length === 0) {
+      const target = sandboxTarget(window.location.pathname + window.location.search) ?? sandboxTarget(window.location.pathname);
+      return <main className="narrow"><h1>Sign in to Core Sandbox</h1><p>No app, email or OTP needed.</p>
+        <a href={target ? `/?open=${encodeURIComponent(target.href)}` : "/"}>Open sandbox sign-in</a>
+      </main>;
+    }
     return <LoginScreen roles={roles} onAuthenticated={loadSession} />;
   }
   if (!tokenHasAnyRole(token, roles, profile)) {
@@ -144,9 +161,13 @@ function SignedIn({
 
 function App() {
   const path = window.location.pathname;
+  const sandboxLaunch = sandboxWeb;
+  const [primaryMenuOpen, setPrimaryMenuOpen] = useState(false);
   const [callbackDone, setCallbackDone] = useState(false);
   const [callbackError, setCallbackError] = useState<string | null>(null);
   const [sessionProfile, setSessionProfile] = useState<CallerProfile | null>(null);
+  const [marketplaceWorkspace, setMarketplaceWorkspace] = useState(false);
+  const marketHeader = marketplaceWorkspace && path.startsWith("/merchant");
 
   useEffect(() => {
     void getToken().then(async (t) => {
@@ -198,9 +219,14 @@ function App() {
   let m: RegExpMatchArray | null;
   if ((m = path.match(/^\/pay\/l\/([\w-]+)$/))) return <StartFromLink slug={m[1]} />;
   if ((m = path.match(/^\/pay\/m\/(\d{6})$/))) return <StartFromLink code={m[1]} />;
+  if ((m = path.match(/^\/pay\/t\/([\w-]+)$/))) return <TapPay token={m[1]} />;
   if ((m = path.match(/^\/pay\/([\w-]+)$/))) return <Checkout reference={m[1]} />;
 
+  if (sandboxLaunch && path === "/") return <SandboxHome />;
+
   // Kitchen screens run full-screen on tablets, without the site header.
+  if ((m = path.match(/^\/table\/([\w-]+)$/))) return <Suspense fallback={null}><GuestTable token={m[1]} /></Suspense>;
+  if ((m = path.match(/^\/receipt\/([\w-]+)$/))) return <Suspense fallback={null}><SharedReceipt token={m[1]} /></Suspense>;
   if (path.startsWith("/kitchen")) return <Suspense fallback={null}><Kitchen /></Suspense>;
 
   const navItemClass = (prefix: string) => (path.startsWith(prefix) ? "nav-active" : undefined);
@@ -210,17 +236,31 @@ function App() {
       <a href="/" className="brand">
         <BrandMark size={26} />
         <span>{config.brandName}</span>
-        <span className="brand-sub">{config.brandRegionTag}</span>
+        {config.brandRegionTag && <span className="brand-sub">{config.brandRegionTag}</span>}
       </a>
-      <nav aria-label="Primary">
-        <a href="/app" className={navItemClass("/app")}>Wallet</a>
-        <a href="/merchant" className={navItemClass("/merchant")}>Merchant</a>
-        <a href="/kitchen" className={navItemClass("/kitchen")}>Kitchen</a>
-        <a href="/developer" className={navItemClass("/developer")}>Developer</a>
-        <a href="/ops" className={navItemClass("/ops")}>Operations</a>
+      <button
+        type="button"
+        className="secondary app-menu-toggle"
+        aria-expanded={primaryMenuOpen}
+        aria-controls="primary-navigation"
+        onClick={() => setPrimaryMenuOpen((open) => !open)}
+      >
+        Menu
+      </button>
+      <nav id="primary-navigation" className={primaryMenuOpen ? "app-nav is-open" : "app-nav"} aria-label="Primary">
+        {marketHeader ? (
+          <a href="/merchant" className={navItemClass("/merchant")}>Marketplace Finance</a>
+        ) : <>
+          <a href="/app" className={navItemClass("/app")}>Wallet</a>
+          <a href="/merchant" className={navItemClass("/merchant")}>Merchant</a>
+          <a href="/kitchen" className={navItemClass("/kitchen")}>Kitchen</a>
+          <a href="/developer" className={navItemClass("/developer")}>Developer</a>
+          {(!sandboxLaunch || sessionProfile?.isOps || path.startsWith("/ops")) && <a href="/ops" className={navItemClass("/ops")}>Operations</a>}
+        </>}
+        <a href="/help" className={navItemClass("/help")}>Help</a>
         {sessionProfile && (
           <span className="small" style={{ opacity: 0.85, padding: "0 0.4rem" }}>
-            {sessionProfile.subject} ({sessionProfile.primaryRole})
+            {sessionProfile.subject} (account: {sessionProfile.primaryRole})
           </span>
         )}
         {sessionProfile && (
@@ -234,71 +274,17 @@ function App() {
       </nav>
     </header>
   );
-  if (path.startsWith("/merchant")) return <>{header}<SignedIn onAuthChange={setSessionProfile}><MerchantDashboard /></SignedIn></>;
+  if (sandboxLaunch && path === "/merchant/waiter") return <>{header}<SignedIn onAuthChange={setSessionProfile}><SandboxWaiter /></SignedIn></>;
+  if (path === "/merchant/waiter-invite") return <>{header}<SignedIn onAuthChange={setSessionProfile}><WaiterInvite subject={sessionProfile?.subject} /></SignedIn></>;
+  if (path === "/merchant/waiter") return <>{header}<SignedIn onAuthChange={setSessionProfile}>{sessionProfile?.subject && sessionProfile.subject !== "authenticated"
+    ? <WaiterWorkspace key={sessionProfile.subject} subject={sessionProfile.subject} />
+    : <main className="narrow"><p role="alert">Could not load your waiter account. Reload or sign in again.</p></main>}</SignedIn></>;
+  if (path.startsWith("/merchant")) return <>{header}<SignedIn onAuthChange={setSessionProfile}><MerchantDashboard onMarketplaceWorkspace={setMarketplaceWorkspace} /></SignedIn></>;
   if (path.startsWith("/developer")) return <>{header}<SignedIn onAuthChange={setSessionProfile}><DeveloperPortal /></SignedIn></>;
   if (path.startsWith("/ops")) return <>{header}<SignedIn roles={["ops"]} onAuthChange={setSessionProfile}><OpsConsole /></SignedIn></>;
   if (path.startsWith("/app")) return <>{header}<SignedIn onAuthChange={setSessionProfile}><Wallet /></SignedIn></>;
-  return (
-    <>
-      {header}
-      <div className="auth-shell">
-        <div className="auth-card">
-          <div className="auth-brand-row">
-            <BrandMark size={32} />
-            <div>
-              <h1 style={{ fontSize: "1.35rem", margin: 0 }}>Pay a Merchant</h1>
-              <p className="small muted" style={{ margin: 0 }}>Wallets, payments and payouts for Ghana</p>
-            </div>
-          </div>
-          <p className="small muted">
-            Enter a 6-digit ELEPAY merchant code to pay directly with MoMo, Card, GhQR, or your ELEPAY Wallet.
-          </p>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const code = new FormData(e.currentTarget).get("code");
-              window.location.assign(`/pay/m/${code}`);
-            }}
-          >
-            <label>
-              Merchant code
-              <input
-                name="code"
-                className="mono"
-                inputMode="numeric"
-                pattern="\d{6}"
-                maxLength={6}
-                placeholder="123456"
-                required
-              />
-            </label>
-            <button type="submit" className="large full-width" style={{ marginTop: "0.5rem" }}>
-              <IconQrCode size={17} />
-              Continue to Pay
-            </button>
-          </form>
-
-          <div className="portal-links-grid">
-            <a href="/merchant" className="portal-link-tile">
-              <IconMonitor size={16} /> Merchant &amp; POS
-            </a>
-            <a href="/kitchen" className="portal-link-tile">
-              <IconChefHat size={16} /> Kitchen Display
-            </a>
-            <a href="/app" className="portal-link-tile">
-              <IconWallet size={16} /> Customer Wallet
-            </a>
-            <a href="/ops" className="portal-link-tile">
-              <IconActivity size={16} /> Ops Console
-            </a>
-            <a href="/developer" className="portal-link-tile" style={{ gridColumn: "1 / -1" }}>
-              <IconKey size={16} /> Developer API &amp; Webhooks
-            </a>
-          </div>
-        </div>
-      </div>
-    </>
-  );
+  if (path === "/help") return <>{header}<HelpCentre /></>;
+  return <>{header}<PublicPortal /></>;
 }
 
-createRoot(document.getElementById("root")!).render(<StrictMode><App /></StrictMode>);
+createRoot(document.getElementById("root")!).render(<StrictMode><App /><PaymentCheckDialog /></StrictMode>);

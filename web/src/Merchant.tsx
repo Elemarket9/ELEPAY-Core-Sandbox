@@ -1,10 +1,15 @@
+import { sandboxView } from "./sandboxNavigation";
+import { RestaurantSetup } from "./RestaurantSetup";
+import { MarketplaceFinance } from "./MarketplaceFinance";
+import { kitchenPairingLink } from "./restaurantSetupLinks";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import QRCode from "qrcode";
 import { api, newKey } from "./api";
 import { safeRedirectUrl } from "./Checkout";
 import { config } from "./config";
+import { useApiQuery } from "./useApiQuery";
 import { formatMoney, parseMoney } from "./money";
-import { BusinessAccounting, CustomersAndLoyalty, FloorPlanView, InventoryAndStock, InvoicesAndQuotes, PayrollAndEmployees, PosRegister } from "./MerchantTools";
+import { BusinessAccounting, type CatalogRow, CustomersAndLoyalty, FloorPlanView, InventoryAndStock, InvoicesAndQuotes, PayrollAndEmployees, PosRegister } from "./MerchantTools";
 import {
   buildDailyReportCsvFilename,
   filterLiveOrdersLocally,
@@ -135,11 +140,12 @@ const CUSTODIAL_TABS: ReadonlySet<MerchantTab> = new Set<MerchantTab>([
 ]);
 
 /** Merchant BackOffice & Business Management Dashboard */
-export function MerchantDashboard() {
+export function MerchantDashboard({ onMarketplaceWorkspace }: { onMarketplaceWorkspace?: (active: boolean) => void } = {}) {
   const [merchants, setMerchants] = useState<MerchantView[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [current, setCurrent] = useState<string | null>(null);
-  const [tab, setTab] = useState<MerchantTab>("Overview");
+  const [marketplacePaymentTools, setMarketplacePaymentTools] = useState(false);
+  const [tab, setTab] = useState<MerchantTab>(() => sandboxView(TABS, "Overview"));
   const [copiedCode, setCopiedCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -151,21 +157,45 @@ export function MerchantDashboard() {
   }, []);
 
   const merchant = merchants.find((m) => m.id === current);
-  const custodyMode = useCustodyMode(merchant?.id ?? null);
+  const isMarketplace = merchant?.kind === "marketplace" && merchant.role !== "waiter";
+  useEffect(() => {
+    onMarketplaceWorkspace?.(isMarketplace);
+  }, [isMarketplace, onMarketplaceWorkspace]);
+  const custodyMode = useCustodyMode(isMarketplace && !marketplacePaymentTools ? null : (merchant?.id ?? null));
   const custodial = custodyMode === "CUSTODIAL";
   const navGroups = NAV_GROUPS
-    .map((g) => ({ ...g, items: g.items.filter((i) => custodial || !CUSTODIAL_TABS.has(i.tab)) }))
+    .map((g) => ({ ...g, items: g.items.filter((i) => isMarketplace ? custodial && CUSTODIAL_TABS.has(i.tab) : custodial || !CUSTODIAL_TABS.has(i.tab)) }))
     .filter((g) => g.items.length > 0);
 
   useEffect(() => {
-    if (!custodial && CUSTODIAL_TABS.has(tab)) setTab("Overview");
-  }, [custodial, tab]);
+    if (!isMarketplace && custodyMode === "NON_CUSTODIAL" && CUSTODIAL_TABS.has(tab)) setTab("Overview");
+  }, [custodyMode, tab, isMarketplace]);
+
+  function switchWorkspace(id: string) {
+    setCurrent(id);
+    setMarketplacePaymentTools(false);
+    setTab("Overview");
+  }
 
   function copyMerchantCode(code: string) {
     void navigator.clipboard?.writeText(code).then(() => {
       setCopiedCode(true);
       window.setTimeout(() => setCopiedCode(false), 1800);
     }).catch(() => {});
+  }
+
+  if (merchant?.role === "waiter") return <main className="narrow">
+    <h1>Restaurant team</h1>
+    {merchants.length>1&&<label>Workspace<select value={merchant.id} onChange={e=>switchWorkspace(e.target.value)}>
+      {merchants.map(m=><option key={m.id} value={m.id}>{m.tradingName} ({m.role})</option>)}
+    </select></label>}
+    <p>You’re assigned as a waiter at {merchant.tradingName}.</p>
+    <a href={`/merchant/waiter?shop=${encodeURIComponent(merchant.id)}`}>Open waiter workspace</a>
+  </main>;
+
+  if (merchant?.kind === "marketplace" && !marketplacePaymentTools) {
+    return <MarketplaceFinance key={merchant.id} marketplace={merchant} workspaces={merchants} onSwitch={switchWorkspace}
+      onOpenPaymentTools={() => { setTab("Collect"); setMarketplacePaymentTools(true); }} />;
   }
 
   return (
@@ -186,7 +216,7 @@ export function MerchantDashboard() {
       )}
       {merchant && (
         <div className="workspace-shell">
-          <aside className="workspace-sidebar" aria-label="Merchant navigation">
+          <aside className="workspace-sidebar" aria-label={isMarketplace ? "Marketplace payment tools navigation" : "Merchant navigation"}>
             <div className="sidebar-context">
               <div className="sidebar-context-title">{merchant.tradingName}</div>
               <div className="sidebar-context-meta">
@@ -205,7 +235,7 @@ export function MerchantDashboard() {
                 <select
                   aria-label="Switch merchant"
                   value={current ?? ""}
-                  onChange={(e) => setCurrent(e.target.value)}
+                  onChange={(e) => switchWorkspace(e.target.value)}
                   style={{ marginTop: "0.65rem", padding: "0.42rem 0.6rem", fontSize: "0.82rem" }}
                 >
                   {merchants.map((m) => <option key={m.id} value={m.id}>{m.tradingName} ({m.role})</option>)}
@@ -213,6 +243,9 @@ export function MerchantDashboard() {
               )}
             </div>
 
+            {isMarketplace && <button type="button" className="sidebar-btn" onClick={() => setMarketplacePaymentTools(false)}>
+              Back to Marketplace Finance
+            </button>}
             {navGroups.map((group) => (
               <div key={group.label} className="sidebar-group">
                 <div className="sidebar-group-label">{group.label}</div>
@@ -234,6 +267,11 @@ export function MerchantDashboard() {
           </aside>
 
           <section className="workspace-content">
+            {merchantStatusNotice(merchant.status) && (
+              <p className={`notice ${merchant.status === "suspended" || merchant.status === "rejected" ? "error" : ""}`} role="status">
+                {merchantStatusNotice(merchant.status)}
+              </p>
+            )}
             <div className="page-header">
               <div>
                 <h1 style={{ marginBottom: "0.15rem" }}>{tab}</h1>
@@ -242,7 +280,7 @@ export function MerchantDashboard() {
                 </p>
               </div>
               <div className="flex-row" style={{ gap: "0.45rem" }}>
-                {tab !== "POS Register" && (
+                {!isMarketplace && tab !== "POS Register" && (
                   <button type="button" className="secondary small" onClick={() => setTab("POS Register")}>
                     <IconMonitor size={14} /> Open POS
                   </button>
@@ -258,19 +296,24 @@ export function MerchantDashboard() {
             {tab === "Overview" && <Overview id={merchant.id} custodial={custodial} onNavigate={setTab} />}
             {tab === "POS Register" && <PosRegister key={merchant.id} merchant={merchant} />}
             {tab === "Orders & Receipts" && <OrdersAndReceipts merchantId={merchant.id} />}
-            {tab === "End of Day" && <EndOfDayReconciliation merchantId={merchant.id} />}
+            {tab === "End of Day" && <EndOfDayReconciliation key={merchant.id} merchantId={merchant.id} />}
             {tab === "Traction" && <TractionReportView merchantId={merchant.id} />}
             {tab === "Inventory & Stock" && <InventoryAndStock merchantId={merchant.id} />}
-            {tab === "Restaurant & KDS" && <RestaurantAndKds merchantId={merchant.id} />}
-            {tab === "Invoices & Quotes" && <InvoicesAndQuotes merchantId={merchant.id} />}
+            {tab === "Restaurant & KDS" && <RestaurantAndKds key={merchant.id} merchantId={merchant.id}
+              canManage={merchant.role === "owner" || merchant.role === "admin"} openRegister={() => setTab("POS Register")} />}
+            {tab === "Invoices & Quotes" && <InvoicesAndQuotes key={merchant.id} merchantId={merchant.id} />}
             {tab === "Payroll & Employees" && <PayrollAndEmployees merchantId={merchant.id} />}
             {tab === "Customers & Loyalty" && <CustomersAndLoyalty merchantId={merchant.id} />}
             {tab === "Business Accounting" && <BusinessAccounting merchantId={merchant.id} />}
+            {custodyMode === "UNAVAILABLE" && CUSTODIAL_TABS.has(tab) &&
+              <p role="alert">Merchant payment settings could not load. Refresh to try again.</p>}
+            {custodyMode === null && CUSTODIAL_TABS.has(tab) && <p role="status">Checking merchant payment settings…</p>}
+            {isMarketplace && custodyMode === "NON_CUSTODIAL" && <p className="notice">Payment tools are unavailable in this custody mode.</p>}
             {custodial && tab === "Transactions" && <Transactions id={merchant.id} />}
             {custodial && tab === "Settlements" && <Rows id={merchant.id} path="settlements" columns={["reference", "amount", "lines", "createdAt"]} />}
             {custodial && tab === "Refunds" && <MerchantRefunds id={merchant.id} />}
             {custodial && tab === "Disputes" && <Rows id={merchant.id} path="disputes" columns={["checkout", "line", "amount", "reason", "status"]} />}
-            {custodial && tab === "Payouts" && <Payouts id={merchant.id} />}
+            {custodial && tab === "Payouts" && <Payouts key={merchant.id} id={merchant.id} canManage={merchant.role === "owner" || merchant.role === "admin"} />}
             {custodial && tab === "Collect" && <Collect merchant={merchant} />}
           </section>
         </div>
@@ -709,13 +752,14 @@ function OrdersAndReceipts({ merchantId }: { merchantId: string }) {
 // 4. Restaurant Floor & KDS View
 // -------------------------------------------------------------------------------------------------
 
-function RestaurantAndKds({ merchantId }: { merchantId: string }) {
-  const [subTab, setSubTab] = useState<"floor" | "kds">("floor");
+function RestaurantAndKds({ merchantId, canManage, openRegister }: { merchantId: string; canManage: boolean; openRegister: () => void }) {
+  const [subTab, setSubTab] = useState<"setup" | "floor" | "kds">(canManage ? "setup" : "floor");
 
   return (
     <div>
       <div className="flex-between" style={{ marginBottom: "1rem" }}>
-        <div className="segmented" role="tablist">
+        <div className="segmented" aria-label="Restaurant tools">
+          {canManage && <button type="button" aria-pressed={subTab === "setup"} className={subTab === "setup" ? "active" : ""} onClick={() => setSubTab("setup")}>Restaurant setup</button>}
           <button type="button" className={subTab === "floor" ? "active" : ""} onClick={() => setSubTab("floor")}>
             <IconUtensils size={14} /> Table Floor Plan
           </button>
@@ -728,9 +772,10 @@ function RestaurantAndKds({ merchantId }: { merchantId: string }) {
         </a>
       </div>
 
-      {subTab === "floor" && <FloorPlanView merchantId={merchantId} />}
+      {subTab === "setup" && canManage && <RestaurantSetup merchantId={merchantId} openFloor={() => setSubTab("floor")} openKitchen={() => setSubTab("kds")} openRegister={openRegister} />}
+      {subTab === "floor" && <FloorPlanView merchantId={merchantId} canManageBranches={canManage} />}
 
-      {subTab === "kds" && <KitchenSetup merchantId={merchantId} />}
+      {subTab === "kds" && <KitchenSetup merchantId={merchantId} canManage={canManage} />}
     </div>
   );
 }
@@ -743,30 +788,43 @@ interface KitchenStation {
 interface KitchenDevice { id: string; label: string; prefix: string; createdAt: string; revokedAt: string | null }
 
 /** Kitchen stations and printers. The live kitchen screen itself runs full-screen at /kitchen on a tablet. */
-function KitchenSetup({ merchantId }: { merchantId: string }) {
-  const [stations, setStations] = useState<KitchenStation[]>([]);
+function KitchenSetup({ merchantId, canManage }: { merchantId: string; canManage: boolean }) {
+  const stationQuery = useApiQuery<KitchenStation[]>(`/v1/restaurant/kds/stations/merchant/${merchantId}`);
+  const stations = stationQuery.data ?? [];
   const [error, setError] = useState<string | null>(null);
   const [form, setForm] = useState({ name: "", output: "SCREEN" as KitchenStation["output"], printerAddress: "", paperWidth: 42, isDefault: false });
   const [devices, setDevices] = useState<KitchenDevice[]>([]);
   const [pairing, setPairing] = useState<{ code: string; merchantCode: string; expiresAt: string } | null>(null);
   const [pairStation, setPairStation] = useState("");
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const pairingInFlight = useRef(false);
+  const [pairingQr, setPairingQr] = useState("");
+  useEffect(() => {
+    if (!pairing) return;
+    let live = true;
+    QRCode.toDataURL(kitchenPairingLink(window.location.origin,pairing.merchantCode,pairing.code), {width:220,margin:3})
+      .then(qr=>{ if(live)setPairingQr(qr); }).catch(()=>{});
+    const timer=window.setTimeout(()=>{ setPairing(null);setPairingQr(""); },
+      Math.max(0,Date.parse(pairing.expiresAt)-Date.now()));
+    return()=>{live=false;window.clearTimeout(timer);};
+  },[pairing]);
   const loadDevices = () => api<KitchenDevice[]>(`/v1/restaurant/kds/devices/merchant/${merchantId}`).then(setDevices).catch(() => setDevices([]));
   useEffect(() => { void loadDevices(); }, [merchantId]);
 
   async function newPairingCode() {
-    setError(null);
+    if(pairingInFlight.current)return;
+    pairingInFlight.current=true;setPairingBusy(true);setError(null);setPairing(null);setPairingQr("");
     try {
       setPairing(await api("/v1/restaurant/kds/devices/pairing-codes", { body: { merchantId, stationId: pairStation || null } }));
     } catch (err) { setError(String((err as Error).message ?? err)); }
+    finally{pairingInFlight.current=false;setPairingBusy(false);}
   }
 
   async function revokeDevice(id: string) {
     try { await api(`/v1/restaurant/kds/devices/${id}/revoke?merchantId=${merchantId}`, { method: "POST" }); await loadDevices(); }
     catch (err) { setError(String((err as Error).message ?? err)); }
   }
-  const load = () => api<KitchenStation[]>(`/v1/restaurant/kds/stations/merchant/${merchantId}`).then(setStations)
-    .catch((e) => setError(String(e.message ?? e)));
-  useEffect(() => { void load(); }, [merchantId]);
+  const load = stationQuery.reload;
 
   async function add(e: React.FormEvent) {
     e.preventDefault();
@@ -818,11 +876,12 @@ function KitchenSetup({ merchantId }: { merchantId: string }) {
             <option value="">Station: choose on the device</option>
             {stations.map((s) => <option key={s.id} value={s.id}>Station: {s.name}</option>)}
           </select>
-          <button type="button" style={{ margin: 0 }} onClick={() => void newPairingCode()}>Pair a kitchen device</button>
+          <button type="button" style={{ margin: 0 }} onClick={() => void newPairingCode()} disabled={pairingBusy}>{pairingBusy?"Creating code…":"Pair a kitchen device"}</button>
         </div>
         {pairing && (
           <div className="kitchen-pair-codes">
-            <p style={{ marginBottom: "0.5rem" }}>On the device, open <strong>{window.location.origin}/kitchen</strong> and enter:</p>
+            {pairingQr && <><p>Scan this QR code with the kitchen tablet, then confirm pairing on the tablet.</p><img src={pairingQr} width={220} height={220} alt="One-time kitchen device pairing QR code" /></>}
+            <p style={{ marginBottom: "0.5rem" }}>Can’t scan? On the tablet, open <strong>{window.location.origin}/kitchen</strong> and enter:</p>
             <dl className="confirm" style={{ maxWidth: "360px" }}>
               <dt>Merchant code</dt><dd className="big-code" style={{ textAlign: "left" }}>{pairing.merchantCode}</dd>
               <dt>Pairing code</dt><dd className="big-code" style={{ textAlign: "left" }}>{pairing.code.slice(0, 3)} {pairing.code.slice(3)}</dd>
@@ -868,11 +927,15 @@ function KitchenSetup({ merchantId }: { merchantId: string }) {
                   </tr>
                 );
               })}
-              {stations.length === 0 && <tr><td colSpan={5} className="muted">No stations yet. Without stations every order shows on every kitchen screen.</td></tr>}
+              {stationQuery.loading && <tr><td colSpan={5} className="muted" role="status">Loading stations…</td></tr>}
+              {stationQuery.error && <tr><td colSpan={5} className="muted">Could not load stations. <button type="button" onClick={load}>Retry</button></td></tr>}
+              {!stationQuery.loading && !stationQuery.error && stations.length === 0 && <tr><td colSpan={5} className="muted">No stations yet. Without stations every order shows on every kitchen screen.</td></tr>}
             </tbody>
           </table>
         </div>
       </div>
+
+      {canManage && stations.length > 0 && <StationRoutes merchantId={merchantId} stations={stations} />}
 
       <form onSubmit={add} className="panel" style={{ marginTop: "1rem" }}>
         <h3>Add a station</h3>
@@ -1508,6 +1571,49 @@ function Transactions({ id }: { id: string }) {
   );
 }
 
+function StationRoutes({ merchantId, stations }: { merchantId: string; stations: KitchenStation[] }) {
+  const catalog = useApiQuery<CatalogRow[]>(`/v1/inventory/catalog/merchant/${merchantId}`);
+  const [station, setStation] = useState("");
+  const [variant, setVariant] = useState("");
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const valid = stations.some(it => it.id === station) && (catalog.data ?? []).some(it => it.variantId === variant);
+
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    if (!valid || saving) return;
+    setSaving(true);
+    setResult(null);
+    try {
+      await api(`/v1/restaurant/kds/stations/${station}/routes`, { body: { variantId: variant } });
+      setResult({ ok: true, text: "Route saved for new kitchen tickets." });
+    } catch (err) {
+      setResult({ ok: false, text: err instanceof Error ? err.message : "Could not save the station route." });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <form className="panel" onSubmit={save} style={{ marginTop: "1rem" }}>
+    <h3>Route items to a station</h3>
+    <p>Saving replaces the item’s current route for this station’s branch. Existing tickets won’t move.</p>
+    {catalog.loading && <p role="status">Loading items…</p>}
+    {catalog.error && <p role="alert">Could not load items. <button type="button" onClick={catalog.reload}>Retry</button></p>}
+    <div className="grid-2">
+      <label>Item<select required value={variant} disabled={saving || !catalog.data?.length} onChange={e => setVariant(e.target.value)}>
+        <option value="">Select an item</option>
+        {(catalog.data ?? []).map(it => <option key={it.variantId} value={it.variantId}>{it.productName}{it.variantName ? ` · ${it.variantName}` : ""} ({it.sku})</option>)}
+      </select></label>
+      <label>Station<select required value={station} disabled={saving} onChange={e => setStation(e.target.value)}>
+        <option value="">Select a station</option>
+        {stations.map(it => <option key={it.id} value={it.id}>{it.name}</option>)}
+      </select></label>
+    </div>
+    <button type="submit" disabled={!valid || saving}>{saving ? "Saving…" : "Save station route"}</button>
+    {result && <p role={result.ok ? "status" : "alert"}>{result.text}</p>}
+  </form>;
+}
+
 function Rows({ id, path, columns }: { id: string; path: string; columns: string[] }) {
   const [rows, setRows] = useState<Record<string, unknown>[]>([]);
   const [loading, setLoading] = useState(true);
@@ -1526,7 +1632,7 @@ function Rows({ id, path, columns }: { id: string; path: string; columns: string
   return (
     <div className="table-wrap">
       <table className="grid">
-        <thead><tr>{columns.map((c) => <th key={c} className={c === "amount" ? "num" : ""}>{c}</th>)}</tr></thead>
+        <thead><tr>{columns.map((c) => <th key={c} className={c === "amount" ? "num" : ""}>{c === "createdAt" ? "Created at" : c}</th>)}</tr></thead>
         <tbody>
           {loading && (
             <tr><td colSpan={columns.length} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>Loading {path}…</td></tr>
@@ -1625,7 +1731,7 @@ function MerchantRefunds({ id }: { id: string }) {
                 <tr key={r.id ?? r.reference}>
                   <td className="mono small">{r.reference}</td>
                   <td className="mono small">{r.checkout}</td>
-                  <td>{r.line}</td>
+                  <td>{r.line + 1}</td>
                   <td className="num mono">{formatMoney(Number(r.amount))}</td>
                   <td><span className={`tag ${String(r.status).toLowerCase()}`}>{r.status}</span></td>
                   <td>{r.reason ?? "—"}</td>
@@ -1651,9 +1757,64 @@ function MerchantRefunds({ id }: { id: string }) {
   );
 }
 
-function Payouts({ id }: { id: string }) {
-  const [payouts, setPayouts] = useState<Payout[]>([]);
-  const [destinations, setDestinations] = useState<Destination[]>([]);
+export function payoutStatusClass(status: string): string {
+  if (status === "succeeded" || status === "paid" || status === "completed") return "active";
+  if (status === "failed" || status === "returned") return "failed";
+  return "pending";
+}
+
+function AddPayoutDestination({ merchantId, onAdded }: { merchantId: string; onAdded: () => void }) {
+  const [type, setType] = useState<"momo" | "bank">("momo");
+  const [network, setNetwork] = useState("");
+  const [accountNumber, setAccountNumber] = useState("");
+  const [accountName, setAccountName] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (saving || !network.trim() || !accountNumber.trim() || !accountName.trim()) return;
+    setSaving(true);
+    setResult(null);
+    try {
+      await api(`/v1/merchants/${merchantId}/settlement-destinations`, {
+        body: { type, network: network.trim(), accountNumber: accountNumber.trim(), accountName: accountName.trim() },
+      });
+      setAccountNumber("");
+      setAccountName("");
+      setResult({ ok: true, text: "Destination added. It can only be used once the required verification and waiting period are complete." });
+      onAdded();
+    } catch (err) {
+      setResult({ ok: false, text: err instanceof Error ? err.message : "Could not add the destination." });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <details className="panel" style={{ marginBottom: "1rem" }}>
+    <summary>Add a payout destination</summary>
+    <form onSubmit={submit}>
+      <fieldset disabled={saving}>
+        <div className="grid-2">
+          <label>Destination type<select value={type} onChange={e => {
+            setType(e.target.value === "bank" ? "bank" : "momo"); setNetwork(""); setAccountNumber("");
+          }}><option value="momo">Mobile money</option><option value="bank">Bank account</option></select></label>
+          <label>{type === "bank" ? "Bank code" : "Mobile money network code"}<input value={network} maxLength={20} required onChange={e => setNetwork(e.target.value)} /></label>
+          <label>{type === "bank" ? "Account number" : "Mobile money number"}<input value={accountNumber} inputMode={type === "bank" ? "numeric" : "tel"} autoComplete="off" maxLength={34} required onChange={e => setAccountNumber(e.target.value)} /></label>
+          <label>Registered account name<input value={accountName} maxLength={150} required onChange={e => setAccountName(e.target.value)} /></label>
+        </div>
+        <button type="submit">{saving ? "Adding…" : "Add destination"}</button>
+      </fieldset>
+      {result && <p role={result.ok ? "status" : "alert"}>{result.text}</p>}
+    </form>
+  </details>;
+}
+
+export function Payouts({ id, canManage = false }: { id: string; canManage?: boolean }) {
+  const payoutQuery = useApiQuery<Payout[]>(`/v1/merchants/${id}/payouts`);
+  const destinationQuery = useApiQuery<Destination[]>(`/v1/merchants/${id}/settlement-destinations`);
+  const payouts = payoutQuery.data ?? [];
+  const destinations = destinationQuery.data ?? [];
   const [amount, setAmount] = useState("");
   const [destination, setDestination] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
@@ -1663,15 +1824,17 @@ function Payouts({ id }: { id: string }) {
   const [oobBusyId, setOobBusyId] = useState<string | null>(null);
   const withdrawKeyRef = useRef<{ sig: string; key: string } | null>(null);
 
-  const load = async () => {
-    setPayouts(await api<Payout[]>(`/v1/merchants/${id}/payouts`));
-    const d = await api<Destination[]>(`/v1/merchants/${id}/settlement-destinations`);
-    setDestinations(d);
+  const reload = () => {
+    payoutQuery.reload();
+    destinationQuery.reload();
+  };
+  useEffect(() => {
+    const d = destinationQuery.data;
+    if (!d) return;
     setDestination((prev) => prev && d.some((x) => x.id === prev && isDestinationReady(x))
       ? prev
       : (d.find((x) => isDestinationReady(x))?.id ?? ""));
-  };
-  useEffect(() => { load().catch((e) => setError(e instanceof Error ? e.message : String(e))); }, [id]);
+  }, [destinationQuery.data]);
 
   async function confirmDestinationOob(destId: string) {
     const code = (oobCodes[destId] ?? "").trim();
@@ -1688,7 +1851,7 @@ function Payouts({ id }: { id: string }) {
       });
       setOobCodes((prev) => ({ ...prev, [destId]: "" }));
       setMsg("Settlement destination confirmed via Email/SMS code.");
-      await load();
+      reload();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1716,7 +1879,7 @@ function Payouts({ id }: { id: string }) {
     if (busy) return;
     setError(null);
     setMsg(null);
-    if (!destination) {
+    if (!destinations.some((d) => d.id === destination && isDestinationReady(d))) {
       setError("Select a verified settlement destination before withdrawing.");
       return;
     }
@@ -1735,7 +1898,7 @@ function Payouts({ id }: { id: string }) {
       withdrawKeyRef.current = null;
       setMsg("Withdrawal requested");
       setAmount("");
-      await load();
+      reload();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1802,10 +1965,13 @@ function Payouts({ id }: { id: string }) {
           ))}
         </section>
       )}
+      {canManage && <AddPayoutDestination merchantId={id} onAdded={destinationQuery.reload} />}
       <section className="panel" style={{ marginBottom: "1rem" }}>
         <h3>Request Withdrawal</h3>
+        {destinationQuery.loading && <p className="muted" role="status">Loading settlement destinations…</p>}
+        {destinationQuery.error && <p className="notice error" role="alert">Settlement destinations unavailable. {destinationQuery.error}</p>}
         <div className="grid-2">
-          <label>Destination<select value={destination} onChange={(e) => setDestination(e.target.value)}>
+          <label>Destination<select disabled={destinationQuery.loading || !!destinationQuery.error} value={destination} onChange={(e) => setDestination(e.target.value)}>
             <option value="">-- Select verified destination --</option>
             {destinations.map((d) => {
               const ready = isDestinationReady(d);
@@ -1826,13 +1992,19 @@ function Payouts({ id }: { id: string }) {
           </select></label>
           <label>Amount ({config.defaultCurrencySymbol})<input className="mono" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="50.00" /></label>
         </div>
-        <button disabled={busy} onClick={() => void withdraw()}>
+        <button disabled={busy || !destinations.some((d) => d.id === destination && isDestinationReady(d))} onClick={() => void withdraw()}>
           <IconSend size={15} />
           {busy ? "Submitting…" : "Withdraw Funds"}
         </button>
         {error && <p className="notice error" role="alert">{error}</p>}
         {msg && <p className="notice ok">{msg}</p>}
       </section>
+      <div className="flex-between">
+        <h3>Payout history</h3>
+        <button type="button" className="small secondary" disabled={busy || payoutQuery.loading || destinationQuery.loading} onClick={reload}>Refresh payouts</button>
+      </div>
+      {payoutQuery.loading && <p className="muted" role="status">Loading payout history…</p>}
+      {payoutQuery.error && <p className="notice error" role="alert">Payout history unavailable. {payoutQuery.error}</p>}
       <div className="table-wrap">
         <table className="grid">
           <thead><tr><th>Reference</th><th>Item</th><th className="num">Amount</th><th>Status</th><th>Reason</th></tr></thead>
@@ -1842,11 +2014,11 @@ function Payouts({ id }: { id: string }) {
                 <td className="mono small">{p.reference}</td>
                 <td>{p.clientReference}</td>
                 <td className="num mono" style={{ fontWeight: 600 }}>{formatMoney(p.amount)}</td>
-                <td><span className={`tag ${p.status === "paid" || p.status === "completed" ? "active" : p.status === "failed" ? "failed" : "pending"}`}>{p.status}</span></td>
+                <td><span className={`tag ${payoutStatusClass(p.status)}`}>{p.status}</span></td>
                 <td className="small muted">{p.failureReason ?? "—"}</td>
               </tr>
             ))}
-            {payouts.length === 0 && (
+            {payoutQuery.data !== null && payouts.length === 0 && (
               <tr><td colSpan={5} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>No payouts recorded yet.</td></tr>
             )}
           </tbody>
@@ -1897,7 +2069,7 @@ function Collect({ merchant }: { merchant: MerchantView }) {
     <div className="grid-2">
       <section className="panel">
         <h3>Request a Payment</h3>
-        <p className="small muted">Generate a hosted ELEPAY checkout link for MoMo, Card, GhQR, or Wallet payment.</p>
+        <p className="small muted">Generate a hosted ELEPAY checkout link for mobile money, Card, GhQR, or Wallet payment.</p>
         <label>Amount ({config.defaultCurrencySymbol})<input className="mono" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="25.00" /></label>
         <button disabled={busy} onClick={() => void create()}>{busy ? "Creating…" : "Create Payment Link"}</button>
         {link && (
@@ -1935,4 +2107,19 @@ function Collect({ merchant }: { merchant: MerchantView }) {
       </section>
     </div>
   );
+}
+
+/** Plain-language account status for the merchant, or null when the account is active. */
+export function merchantStatusNotice(status: string): string | null {
+  switch (status) {
+    case "pending_review":
+      return "Your application is being reviewed. You can already set up branches, menu, tables, staff and devices; "
+        + "taking payments and orders starts once ELEPAY approves the account.";
+    case "suspended":
+      return "This account is suspended. Payments, orders, payouts and refunds are paused. Contact ELEPAY support to resolve it.";
+    case "rejected":
+      return "This application was not approved. Contact ELEPAY support if you think this is a mistake.";
+    default:
+      return null;
+  }
 }

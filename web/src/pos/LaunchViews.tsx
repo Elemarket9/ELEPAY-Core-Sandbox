@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, ApiError } from "../api";
 import { config } from "../config";
+import { useApiQuery } from "../useApiQuery";
 import { formatMoney, parseMoney } from "../money";
 import { IconAlertTriangle, IconCheckCircle, IconDownload, IconRefresh, IconShieldCheck } from "../ui/Icons";
-import { formatTenderLabel, todayInAccra, type BranchView, type DailyReport } from "./reportingHelpers";
+import { formatPesewasDecimal, formatTenderLabel, todayInAccra, type BranchView, type DailyReport } from "./reportingHelpers";
 
 // -------------------------------------------------------------------------------------------------
 // Custody mode: whether ELEPAY may collect and hold this merchant's funds (licensed) or only records
-// sales paid in cash or through the restaurant's own MoMo, card machine or bank account.
+// sales paid in cash or through the restaurant's own mobile money, card machine or bank account.
 // -------------------------------------------------------------------------------------------------
 
 export type CustodyMode = "NON_CUSTODIAL" | "CUSTODIAL";
@@ -21,20 +22,19 @@ interface PaymentOptions {
  * The merchant's custody mode, or null while loading. Deployments without the POS module answer 404:
  * those are payments-core deployments, so they are treated as custodial and keep every finance screen.
  */
-export function useCustodyMode(merchantId: string | null): CustodyMode | null {
-  const [mode, setMode] = useState<CustodyMode | null>(null);
+export function useCustodyMode(merchantId: string | null): CustodyMode | "UNAVAILABLE" | null {
+  const [result, setResult] = useState<{ merchantId: string; mode: CustodyMode | "UNAVAILABLE" } | null>(null);
   useEffect(() => {
     let cancelled = false;
-    setMode(null);
     if (!merchantId) return;
     api<PaymentOptions>(`/v1/pos/payment-options?merchantId=${encodeURIComponent(merchantId)}`)
-      .then((o) => { if (!cancelled) setMode(o.custodyMode === "CUSTODIAL" ? "CUSTODIAL" : "NON_CUSTODIAL"); })
+      .then((o) => { if (!cancelled) setResult({ merchantId, mode: o.custodyMode === "CUSTODIAL" ? "CUSTODIAL" : "NON_CUSTODIAL" }); })
       .catch((error) => {
-        if (!cancelled) setMode(error instanceof ApiError && error.status === 404 ? "CUSTODIAL" : "NON_CUSTODIAL");
+        if (!cancelled) setResult({ merchantId, mode: error instanceof ApiError && error.status === 404 ? "CUSTODIAL" : "UNAVAILABLE" });
       });
     return () => { cancelled = true; };
   }, [merchantId]);
-  return mode;
+  return result && result.merchantId === merchantId ? result.mode : null;
 }
 
 export function NonCustodialNotice() {
@@ -44,7 +44,7 @@ export function NonCustodialNotice() {
       <div>
         <h3 style={{ margin: "0 0 0.25rem" }}>Payments go straight to your business</h3>
         <p className="small muted" style={{ margin: 0 }}>
-          Take cash, or use your own MoMo number, card machine or bank account. ELEPAY records every sale and its
+          Take cash, or use your own mobile money number, card machine or bank account. ELEPAY records every sale and its
           reference, but never collects or holds your money, so there are no ELEPAY balances, settlements or
           withdrawals. Check your takings each night under <strong>End of Day</strong>.
         </p>
@@ -62,7 +62,7 @@ type DeclarableTender = (typeof DECLARABLE_TENDERS)[number];
 
 const DECLARE_HINT: Record<DeclarableTender, string> = {
   CASH: "Counted cash in the drawer",
-  EXTERNAL_MOMO: "Your MoMo merchant statement",
+  EXTERNAL_MOMO: "Your mobile money merchant statement",
   EXTERNAL_CARD: "Card machine batch / settlement report",
   EXTERNAL_POS: "Other terminal's end-of-day report",
   BANK_TRANSFER: "Bank statement credits",
@@ -112,61 +112,64 @@ function StatusTag({ status }: { status: "MATCHED" | "VARIANCE" }) {
 }
 
 export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
-  const [branches, setBranches] = useState<BranchView[]>([]);
   const [branchId, setBranchId] = useState("");
   const [date, setDate] = useState(() => todayInAccra());
-  const [recorded, setRecorded] = useState<Record<string, { amount: number; count: number }>>({});
-  const [declared, setDeclared] = useState<Record<DeclarableTender, string>>(
-    () => Object.fromEntries(DECLARABLE_TENDERS.map((t) => [t, ""])) as Record<DeclarableTender, string>,
-  );
-  const [tolerance, setTolerance] = useState("");
-  const [notes, setNotes] = useState("");
-  const [result, setResult] = useState<Reconciliation | null>(null);
-  const [history, setHistory] = useState<Reconciliation[]>([]);
+  const branchesQuery = useApiQuery<BranchView[]>(`/v1/merchants/${merchantId}/branches`);
+  const reportParams = new URLSearchParams({ merchantId, date });
+  const historyParams = new URLSearchParams({ merchantId });
+  if (branchId) {
+    reportParams.set("branchId", branchId);
+    historyParams.set("branchId", branchId);
+  }
+  const reportQuery = useApiQuery<DailyReport>(date ? `/v1/pos/reports/daily?${reportParams.toString()}` : null);
+  const historyQuery = useApiQuery<Reconciliation[]>(`/v1/pos/reconciliations?${historyParams.toString()}`);
+  const selectedParams = new URLSearchParams(historyParams);
+  selectedParams.set("from", date);
+  selectedParams.set("to", date);
+  const selectedQuery = useApiQuery<Reconciliation[]>(date ? `/v1/pos/reconciliations?${selectedParams.toString()}` : null);
+  const branches = (branchesQuery.data ?? []).filter((br) => br.active);
+  const history = historyQuery.data ?? [];
+  const recorded: Record<string, { amount: number; count: number }> = {};
+  for (const t of reportQuery.data?.tenderMix ?? []) recorded[t.tenderType] = { amount: t.amountPesewas, count: t.count };
+
+  type DeclarationDraft = { declared: Record<DeclarableTender, string>; tolerance: string; notes: string };
+  const [draft, setDraft] = useState<DeclarationDraft | null>(null);
+  const [submitted, setSubmitted] = useState<Reconciliation | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The daily report carries the server-resolved branch, including for branch-scoped staff.
+  const effectiveBranchId = reportQuery.data ? reportQuery.data.branchId ?? "" : branchId;
+  const matchesScope = (h: Reconciliation) =>
+    h.merchantId === merchantId && h.businessDate === date && (h.branchId ?? "") === effectiveBranchId;
+  const saved = selectedQuery.data?.find(matchesScope);
+  const currentSubmission = submitted && matchesScope(submitted) ? submitted : null;
+  const result = currentSubmission && (!saved || currentSubmission.revision > saved.revision) ? currentSubmission : saved ?? null;
 
-  useEffect(() => {
-    api<BranchView[]>(`/v1/merchants/${merchantId}/branches`)
-      .then((list) => setBranches(list.filter((br) => br.active)))
-      .catch(() => setBranches([]));
-  }, [merchantId]);
+  const initialDeclared = Object.fromEntries(DECLARABLE_TENDERS.map((t) => {
+    const line = result?.lines.find((l) => l.tenderType === t);
+    return [t, line ? formatPesewasDecimal(line.declaredPesewas) : ""];
+  })) as Record<DeclarableTender, string>;
+  const form = draft ?? { declared: initialDeclared, tolerance: result ? formatPesewasDecimal(result.tolerancePesewas) : "", notes: result?.notes ?? "" };
+  const { declared, tolerance, notes } = form;
+  const setDeclared = (next: Record<DeclarableTender, string>) => setDraft({ ...form, declared: next });
+  const setTolerance = (next: string) => setDraft({ ...form, tolerance: next });
+  const setNotes = (next: string) => setDraft({ ...form, notes: next });
+  const canSave = !!date && branchesQuery.data !== null && reportQuery.data !== null && selectedQuery.data !== null;
 
-  const loadRecorded = useCallback(async () => {
-    const params = new URLSearchParams({ merchantId, date });
-    if (branchId) params.set("branchId", branchId);
-    try {
-      const report = await api<DailyReport>(`/v1/pos/reports/daily?${params.toString()}`);
-      const next: Record<string, { amount: number; count: number }> = {};
-      for (const t of report.tenderMix) next[t.tenderType] = { amount: t.amountPesewas, count: t.count };
-      setRecorded(next);
-    } catch {
-      setRecorded({});
-    }
-  }, [merchantId, branchId, date]);
+  function selectScope(nextBranch: string, nextDate: string) {
+    setBranchId(nextBranch);
+    setDate(nextDate);
+    setDraft(null);
+    setSubmitted(null);
+    setError(null);
+  }
 
-  const loadHistory = useCallback(async () => {
-    const params = new URLSearchParams({ merchantId });
-    if (branchId) params.set("branchId", branchId);
-    try {
-      setHistory(await api<Reconciliation[]>(`/v1/pos/reconciliations?${params.toString()}`));
-    } catch {
-      setHistory([]);
-    }
-  }, [merchantId, branchId]);
-
-  useEffect(() => {
-    setResult(null);
-    void loadRecorded();
-  }, [loadRecorded]);
-
-  useEffect(() => { void loadHistory(); }, [loadHistory]);
-
-  // Show the saved reconciliation for the selected day, if there is one.
-  useEffect(() => {
-    const saved = history.find((h) => h.businessDate === date && (h.branchId ?? "") === branchId);
-    if (saved) setResult(saved);
-  }, [history, date, branchId]);
+  function refresh() {
+    branchesQuery.reload();
+    reportQuery.reload();
+    historyQuery.reload();
+    selectedQuery.reload();
+  }
 
   const visibleTenders = DECLARABLE_TENDERS.filter(
     (t) => t === "CASH" || t === "EXTERNAL_MOMO" || (recorded[t]?.amount ?? 0) > 0 || declared[t] !== "",
@@ -174,6 +177,7 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
   const hiddenTenders = DECLARABLE_TENDERS.filter((t) => !visibleTenders.includes(t));
 
   async function submit() {
+    if (busy || !canSave) return;
     setError(null);
     const body: Record<string, number> = {};
     for (const t of DECLARABLE_TENDERS) {
@@ -214,8 +218,10 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
           notes: notes.trim() || null,
         },
       });
-      setResult(saved);
-      void loadHistory();
+      setSubmitted(saved);
+      setDraft(null);
+      selectedQuery.reload();
+      historyQuery.reload();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -235,14 +241,14 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
           </div>
           <div className="flex-row" style={{ flexWrap: "wrap", gap: "0.5rem", alignItems: "center" }}>
             {branches.length > 0 && (
-              <select aria-label="Branch" value={branchId} onChange={(e) => setBranchId(e.target.value)} style={{ width: "auto", margin: 0 }}>
+              <select aria-label="Branch" value={branchId} disabled={busy} onChange={(e) => selectScope(e.target.value, date)} style={{ width: "auto", margin: 0 }}>
                 <option value="">Whole business</option>
                 {branches.map((br) => <option key={br.id} value={br.id}>{br.name}</option>)}
               </select>
             )}
             <input type="date" aria-label="Business date" value={date} max={todayInAccra()}
-              onChange={(e) => setDate(e.target.value)} style={{ width: "auto", margin: 0 }} />
-            <button type="button" className="small secondary" onClick={() => { void loadRecorded(); void loadHistory(); }}>
+              disabled={busy} onChange={(e) => selectScope(branchId, e.target.value)} style={{ width: "auto", margin: 0 }} />
+            <button type="button" className="small secondary" disabled={busy} onClick={refresh}>
               <IconRefresh size={13} /> Refresh
             </button>
           </div>
@@ -250,6 +256,13 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
       </div>
 
       {error && <p className="notice error" role="alert">{error}</p>}
+      {branchesQuery.error && <p className="notice error" role="alert">Branches unavailable. {branchesQuery.error}</p>}
+      {reportQuery.loading && <p className="muted" role="status">Loading recorded takings…</p>}
+      {reportQuery.error && <p className="notice error" role="alert">Recorded takings unavailable. {reportQuery.error}</p>}
+      {selectedQuery.loading && <p className="muted" role="status">Loading saved reconciliation for the selected day…</p>}
+      {selectedQuery.error && <p className="notice error" role="alert">Selected reconciliation unavailable. {selectedQuery.error}</p>}
+      {historyQuery.loading && <p className="muted" role="status">Loading reconciliation history…</p>}
+      {historyQuery.error && <p className="notice error" role="alert">Reconciliation history unavailable. {historyQuery.error}</p>}
 
       <div className="grid-2" style={{ alignItems: "start" }}>
         <div className="panel" style={{ margin: 0 }}>
@@ -258,12 +271,12 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
             <label key={t}>
               {formatTenderLabel(t)}{" "}
               <span className="small muted">
-                · recorded {formatMoney(recorded[t]?.amount ?? 0)} ({recorded[t]?.count ?? 0})
+                {reportQuery.data ? <>· recorded {formatMoney(recorded[t]?.amount ?? 0)} ({recorded[t]?.count ?? 0})</> : "· recorded amount unavailable"}
               </span>
               <input
                 inputMode="decimal"
                 placeholder={DECLARE_HINT[t]}
-                value={declared[t]}
+                value={declared[t]} disabled={busy || !canSave}
                 onChange={(e) => setDeclared({ ...declared, [t]: e.target.value })}
               />
             </label>
@@ -271,7 +284,7 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
           {hiddenTenders.length > 0 && (
             <div className="flex-row" style={{ flexWrap: "wrap", gap: "0.4rem", marginBottom: "0.6rem" }}>
               {hiddenTenders.map((t) => (
-                <button key={t} type="button" className="small secondary" onClick={() => setDeclared({ ...declared, [t]: "0" })}>
+                <button key={t} type="button" className="small secondary" disabled={busy || !canSave} onClick={() => setDeclared({ ...declared, [t]: "0" })}>
                   + {formatTenderLabel(t)}
                 </button>
               ))}
@@ -279,13 +292,13 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
           )}
           <label>
             Allowed difference ({config.defaultCurrencySymbol}, optional)
-            <input inputMode="decimal" placeholder="0.00" value={tolerance} onChange={(e) => setTolerance(e.target.value)} />
+            <input inputMode="decimal" placeholder="0.00" value={tolerance} disabled={busy || !canSave} onChange={(e) => setTolerance(e.target.value)} />
           </label>
           <label>
             Notes (optional)
-            <input maxLength={1000} placeholder={`e.g. ${config.defaultCurrencySymbol}2 short, given as change`} value={notes} onChange={(e) => setNotes(e.target.value)} />
+            <input maxLength={1000} placeholder={`e.g. ${config.defaultCurrencySymbol}2 short, given as change`} value={notes} disabled={busy || !canSave} onChange={(e) => setNotes(e.target.value)} />
           </label>
-          <button type="button" disabled={busy} onClick={() => void submit()}>
+          <button type="button" disabled={busy || !canSave} onClick={() => void submit()}>
             {busy ? "Saving…" : result && result.businessDate === date ? "Update end of day" : "Save end of day"}
           </button>
         </div>
@@ -344,7 +357,7 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
             </thead>
             <tbody>
               {history.map((h) => (
-                <tr key={h.id} style={{ cursor: "pointer" }} onClick={() => { setDate(h.businessDate); setBranchId(h.branchId ?? ""); setResult(h); }}>
+                <tr key={h.id} style={{ cursor: "pointer" }} onClick={() => { if (!busy) selectScope(h.branchId ?? "", h.businessDate); }}>
                   <td className="mono">{h.businessDate}</td>
                   <td>{h.branchId ? (branches.find((b) => b.id === h.branchId)?.name ?? "Branch") : "Whole business"}</td>
                   <td><StatusTag status={h.status} /></td>
@@ -352,7 +365,7 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
                   <td className={`num mono ${varianceClass(h.varianceTotalPesewas)}`}>{signedMoney(h.varianceTotalPesewas)}</td>
                 </tr>
               ))}
-              {history.length === 0 && (
+              {historyQuery.data !== null && history.length === 0 && (
                 <tr><td colSpan={5} className="muted" style={{ textAlign: "center" }}>No end-of-day checks yet.</td></tr>
               )}
             </tbody>
@@ -432,26 +445,13 @@ function tractionCsv(r: TractionReport): string {
 export function TractionReportView({ merchantId, platform = false }: { merchantId?: string; platform?: boolean }) {
   const [from, setFrom] = useState(() => daysAgoInAccra(29));
   const [to, setTo] = useState(() => todayInAccra());
-  const [report, setReport] = useState<TractionReport | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    const params = new URLSearchParams({ from, to });
-    if (!platform && merchantId) params.set("merchantId", merchantId);
-    try {
-      setReport(await api<TractionReport>(`${platform ? "/v1/ops/traction" : "/v1/pos/reports/traction"}?${params.toString()}`));
-    } catch (e) {
-      setReport(null);
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  }, [from, to, merchantId, platform]);
-
-  useEffect(() => { void load(); }, [load]);
+  const params = new URLSearchParams({ from, to });
+  if (!platform && merchantId) params.set("merchantId", merchantId);
+  const validDates = !!from && !!to && from <= to;
+  const path = validDates && (platform || merchantId)
+    ? `${platform ? "/v1/ops/traction" : "/v1/pos/reports/traction"}?${params}`
+    : null;
+  const { data: report, error, loading, reload } = useApiQuery<TractionReport>(path);
 
   function exportCsv() {
     if (!report) return;
@@ -478,7 +478,7 @@ export function TractionReportView({ merchantId, platform = false }: { merchantI
           <div className="flex-row" style={{ flexWrap: "wrap", gap: "0.5rem", alignItems: "center" }}>
             <input type="date" aria-label="From" value={from} max={to} onChange={(e) => setFrom(e.target.value)} style={{ width: "auto", margin: 0 }} />
             <input type="date" aria-label="To" value={to} min={from} max={todayInAccra()} onChange={(e) => setTo(e.target.value)} style={{ width: "auto", margin: 0 }} />
-            <button type="button" className="small secondary" disabled={loading} onClick={() => void load()}>
+            <button type="button" className="small secondary" disabled={loading || !path} onClick={reload}>
               <IconRefresh size={13} /> {loading ? "Loading…" : "Refresh"}
             </button>
             <button type="button" className="small" disabled={!report} onClick={exportCsv}>
@@ -488,6 +488,7 @@ export function TractionReportView({ merchantId, platform = false }: { merchantI
         </div>
       </div>
 
+      {!validDates && <p className="notice error" role="alert">Choose a valid start and end date.</p>}
       {error && <p className="notice error" role="alert">Could not load the report: {error}</p>}
 
       {report && s && (
@@ -506,7 +507,7 @@ export function TractionReportView({ merchantId, platform = false }: { merchantI
             <div className="kpi-card">
               <div className="kpi-label">With reference</div>
               <div className="kpi-value">{s.referencedSharePercent}%</div>
-              <div className="kpi-meta">of MoMo, card and bank value</div>
+              <div className="kpi-meta">of mobile money, card and bank value</div>
             </div>
             <div className="kpi-card">
               <div className="kpi-label">Reconciled</div>
@@ -581,8 +582,6 @@ export function TractionReportView({ merchantId, platform = false }: { merchantI
 // Operations: deployment custody banner and per-merchant custody pin
 // -------------------------------------------------------------------------------------------------
 
-interface DeploymentCustody { deploymentMode: CustodyMode; custodial: boolean }
-
 interface MerchantCustody {
   merchantId: string;
   deploymentMode: CustodyMode;
@@ -593,27 +592,87 @@ interface MerchantCustody {
   updatedAt: string | null;
 }
 
-/** Shows operators that this deployment cannot touch funds; renders nothing for a licensed deployment. */
-export function DeploymentCustodyBanner() {
-  const [d, setD] = useState<DeploymentCustody | null>(null);
-  useEffect(() => {
-    api<DeploymentCustody>("/v1/ops/custody-mode").then(setD).catch(() => setD(null));
+interface PlatformCustody {
+  allowedByDeployment: boolean;
+  enabled: boolean;
+  effectiveMode: CustodyMode;
+  reason: string | null;
+  updatedBy: string | null;
+  updatedAt: string | null;
+}
+
+/**
+ * Platform-wide payment custody switch. Custody is on from launch; any ops admin can switch it off at once,
+ * and only the main admin can switch it back on. Everyone else sees the state.
+ */
+export function DeploymentCustodyBanner({ isOpsAdmin = false, isMainAdmin = false, askReason }: {
+  isOpsAdmin?: boolean;
+  isMainAdmin?: boolean;
+  askReason?: (title: string) => Promise<string | null>;
+}) {
+  const [d, setD] = useState<PlatformCustody | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(() => {
+    api<PlatformCustody>("/v1/ops/custody-mode/platform").then(setD).catch(() => setD(null));
   }, []);
-  if (!d || d.custodial) return null;
+  useEffect(() => { load(); }, [load]);
+  if (!d) return null;
+
+  async function toggle(enabled: boolean) {
+    if (!askReason) return;
+    const raw = await askReason(enabled
+      ? "Reason for switching payment custody ON for the whole platform:"
+      : "Reason for switching payment custody OFF for the whole platform:");
+    if (raw === null) return;
+    if (!raw.trim()) { setError("A reason is required."); return; }
+    setBusy(true);
+    setError(null);
+    try {
+      setD(await api<PlatformCustody>("/v1/ops/custody-mode/platform", { method: "PUT", body: { enabled, reason: raw.trim() } }));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const on = d.effectiveMode === "CUSTODIAL";
   return (
-    <p className="notice ok" role="status" style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+    <div className={`notice ${on ? "" : "ok"}`} role="status" style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
       <IconShieldCheck size={16} />
-      <span>
-        <strong>Non-custodial deployment.</strong> ELEPAY records restaurant sales only: checkout, MoMo and card rails,
-        wallets and payouts are locked off until the deployment runs with a PSP licence.
+      <span style={{ flex: 1 }}>
+        <strong>Payment custody {on ? "ON" : "OFF"}.</strong>{" "}
+        {on
+          ? "ELEPAY checkout, mobile money and card rails, wallets and payouts are available."
+          : d.allowedByDeployment
+            ? "ELEPAY records sales only: checkout, rails, wallets and payouts are locked off."
+            : "This deployment is fixed as non-custodial and cannot be switched on here."}
+        {d.updatedBy && d.reason ? ` Last changed by ${d.updatedBy}: ${d.reason}` : ""}
       </span>
-    </p>
+      {on && isOpsAdmin && (
+        <button type="button" className="small btn-danger" disabled={busy} onClick={() => void toggle(false)}>
+          Switch custody off
+        </button>
+      )}
+      {!on && d.allowedByDeployment && isMainAdmin && (
+        <button type="button" className="small" disabled={busy} onClick={() => void toggle(true)}>
+          Switch custody on
+        </button>
+      )}
+      {!on && d.allowedByDeployment && isOpsAdmin && !isMainAdmin && (
+        <span className="small muted">Only the main admin can switch custody back on.</span>
+      )}
+      {error && <span className="small" role="alert" style={{ width: "100%", color: "var(--danger, #b42318)" }}>{error}</span>}
+    </div>
   );
 }
 
-export function MerchantCustodyPanel({ merchantId, canEdit, askReason }: {
+export function MerchantCustodyPanel({ merchantId, canEdit, canEnable = false, askReason }: {
   merchantId: string;
   canEdit: boolean;
+  /** Only the main admin may move a merchant onto ELEPAY rails. */
+  canEnable?: boolean;
   askReason: (title: string) => Promise<string | null>;
 }) {
   const [c, setC] = useState<MerchantCustody | null>(null);
@@ -663,7 +722,7 @@ export function MerchantCustodyPanel({ merchantId, canEdit, askReason }: {
             <p className="small muted" style={{ margin: "0.2rem 0 0" }}>
               {c.effectiveMode === "CUSTODIAL"
                 ? "ELEPAY may collect and settle this merchant's payments."
-                : "Paid directly (cash and own MoMo, card machine or bank); ELEPAY records sales only."}
+                : "Paid directly (cash and own mobile money, card machine or bank); ELEPAY records sales only."}
               {c.storedMode ? ` Pinned ${c.storedMode.replace("_", "-").toLowerCase()} by ${c.updatedBy}: ${c.reason}` : " Follows the deployment setting."}
             </p>
           )}
@@ -678,7 +737,7 @@ export function MerchantCustodyPanel({ merchantId, canEdit, askReason }: {
                 Keep non-custodial
               </button>
             )}
-            {canEdit && c.deploymentMode === "CUSTODIAL" && c.effectiveMode !== "CUSTODIAL" && (
+            {canEnable && c.deploymentMode === "CUSTODIAL" && c.effectiveMode !== "CUSTODIAL" && (
               <button type="button" className="small" disabled={busy} onClick={() => void pin("CUSTODIAL")}>
                 Move onto ELEPAY rails
               </button>

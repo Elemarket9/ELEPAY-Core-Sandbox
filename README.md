@@ -28,27 +28,9 @@ ELEPAY focuses on domestic payments and payouts. International card acceptance a
 
 ## Payment integrations
 
-### MTN Mobile Money
+### Payment connections
 
-**Integration status: sandbox validated — 24 November 2026.**
-
-| Validation suite | Result |
-| --- | --- |
-| Payment scenarios | 47/47 passed |
-| Database-backed lifecycle tests | 12/12 passed |
-
-The integration test report for [PR #39](https://github.com/Elemarket9/ELEPAY-Core/pull/39) at commit `1b709f9` covers:
-
-- Payment collections, declines and expired payment prompts
-- Payouts, refunds and release of funds following failed payouts
-- Duplicate transaction prevention and recovery after lost responses
-- Uncertain transaction outcome handling and operational alerting
-
-The initial payment suite recorded 46/47 passing scenarios. An upstream response delay left one transaction outcome unresolved; the affected scenario passed on two subsequent runs.
-
-### Banking and card acquiring
-
-Ecobank and card acquiring are part of the integration scope. Ecobank sandbox validation results are not documented in the MTN test report. Production connectivity is pending confirmation.
+ELEPAY has no commercial partners or collaborations. Core ships without a live payment provider. Deployment operators must install an adapter and configure the permitted networks before accepting external payments. A sandbox transaction does not establish a commercial relationship.
 
 ## Deployment and integration environments
 
@@ -72,7 +54,7 @@ cd web && npm ci && npm run typecheck && npm test && npm run build
 For local sandbox development, configure a test PostgreSQL 18 database and Redis, then run:
 
 ```bash
-mvn -B -Dspring-boot.run.profiles=sandbox,dev -Dspring-boot.run.main-class=com.elepay.SandboxApplication spring-boot:test-run
+mvn -B -Dspring-boot.run.profiles=sandbox,dev -Dspring-boot.run.main-class=com.elepay.ElepayApplication spring-boot:test-run
 ```
 
 From a separate terminal, run the smoke and acceptance suites:
@@ -88,6 +70,7 @@ For production deployments, use the `prod` profile, approved provider credential
 
 | Resource | Description |
 | --- | --- |
+| [Public sandbox web developer guide](docs/sandbox-web-developers.md) | Browser workflows, test cards, MoMo fixtures, and API examples |
 | [Product specification](docs/product-specification.md) | Product scope and requirements |
 | [OpenAPI contract](docs/openapi.json) | API specification |
 | [Wallet API](docs/wallet-api.md) | Wallet operations and transfers |

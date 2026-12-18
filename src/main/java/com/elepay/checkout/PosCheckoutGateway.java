@@ -26,16 +26,11 @@ public class PosCheckoutGateway {
     private final JdbcClient db;
     private final ApplicationEventPublisher events;
     private final String publicBaseUrl;
-    private int posExpiryMinutes = 30;
-    private int posGhqrExpiryMinutes = 15;
+    private CheckoutConfigService config = new CheckoutConfigService();
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
-    void setPosExpiry(
-            @Value("${elepay.checkout.pos-expiry-minutes:30}") int posExpiryMinutes,
-            @Value("${elepay.checkout.pos-ghqr-expiry-minutes:15}") int posGhqrExpiryMinutes
-    ) {
-        if (posExpiryMinutes > 0) this.posExpiryMinutes = posExpiryMinutes;
-        if (posGhqrExpiryMinutes > 0) this.posGhqrExpiryMinutes = posGhqrExpiryMinutes;
+    void setCheckoutConfig(CheckoutConfigService config) {
+        this.config = config;
     }
 
     PosCheckoutGateway(CheckoutService checkouts,
@@ -70,7 +65,7 @@ public class PosCheckoutGateway {
         String orderRef = (splitKey == null || splitKey.isBlank()) ? "pos:" + linkId : "pos:" + linkId + ":" + splitKey;
         return checkouts.create(merchant, branch, null,
                 List.of(new CheckoutService.AllocationRequest(merchant, "sale", amount, "POS payment")),
-                "POS payment", posExpiryMinutes, actor, orderRef).reference();
+                "POS payment", config.posExpiryMinutes(), actor, orderRef).reference();
     }
 
     public RailStartResult startAndSubmitRail(String reference, String method, String msisdn, String network, String email) {
@@ -87,14 +82,14 @@ public class PosCheckoutGateway {
     }
 
     /**
-     * Records the GhQR the rail generated for a POS checkout. The customer scans that code, so the GhIPSS
+     * Records the GhQR the rail generated for a POS checkout. The customer scans that code, so the scheme
      * payment carries the checkout's rail reference and completes the checkout (gap Q-4).
      */
     @Transactional
     public GhQrResult recordGhQrIntent(UUID merchantId, String terminalId, long amountPesewas, String checkoutReference,
                                        String railPayload) {
         var intent = ghQrDynamicService.recordRailIntent(merchantId, terminalId != null ? terminalId : "POS",
-                amountPesewas, checkoutReference, railPayload, Duration.ofMinutes(posGhqrExpiryMinutes));
+                amountPesewas, checkoutReference, railPayload, Duration.ofMinutes(config.posGhqrExpiryMinutes()));
         return new GhQrResult(intent.qrReference(), intent.payloadText());
     }
 
@@ -123,6 +118,38 @@ public class PosCheckoutGateway {
         }
     }
 
+    /** A till checkout paid from the customer's ELEPAY wallet, which involves no rail and so no rail event. */
+    public record WalletCheckoutPaid(String reference, String method, UUID journalTx) {}
+
+    /**
+     * Wallet payments complete without a rail, so {@link #onRailSucceeded} never sees them. Without this, an order
+     * paid by wallet stayed unpaid until a till asked for confirmation.
+     */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    public void onWalletPaid(com.elepay.checkout.CheckoutPaidEvent event) {
+        CheckoutService.Checkout c = checkouts.load(event.reference(), false);
+        if ("wallet".equals(c.paymentMethod()) && c.journalTx() != null) {
+            events.publishEvent(new WalletCheckoutPaid(c.reference(), c.paymentMethod(), c.journalTx()));
+        }
+    }
+
+    /** True while a customer can still open this checkout and pay it, or has a payment in progress on it. */
+    public boolean isPayable(String reference) {
+        var c = checkouts.load(reference, false);
+        return "processing".equals(c.status()) || ("open".equals(c.status()) && !hasExpired(c));
+    }
+
+    /** True when the checkout ended without payment, so a till may replace it with a new one. */
+    public boolean hasLapsed(String reference) {
+        var c = checkouts.load(reference, false);
+        return "expired".equals(c.status()) || "cancelled".equals(c.status())
+                || ("open".equals(c.status()) && hasExpired(c));
+    }
+
+    private static boolean hasExpired(CheckoutService.Checkout c) {
+        return c.expiresAt() != null && c.expiresAt().isBefore(java.time.OffsetDateTime.now());
+    }
+
     @Transactional(propagation = Propagation.MANDATORY)
     public PaidEvidence requirePaid(String reference, UUID merchant, UUID branch, long amount) {
         var c = checkouts.load(reference, true);
@@ -145,8 +172,17 @@ public class PosCheckoutGateway {
     @Transactional(propagation = Propagation.MANDATORY)
     public void refund(com.elepay.merchant.MerchantAccess.Access access, String checkoutRef, long amountPesewas,
                        String reason, String idempotencyKey) {
-        checkouts.refund(access, checkoutRef, 1, amountPesewas, reason, idempotencyKey);
+        checkouts.refund(access, checkoutRef, 0, amountPesewas, reason, idempotencyKey);
     }
 
     public String payUrl(String reference) { return publicBaseUrl + "/pay/" + reference; }
+
+    /** The address in a table's QR code. */
+    public String tableUrl(String token) { return publicBaseUrl + "/table/" + token; }
+
+    /** The address of a receipt shared with a customer. */
+    public String receiptUrl(String token) { return publicBaseUrl + "/receipt/" + token; }
+
+    /** The address written on a till's NFC tag. */
+    public String tapUrl(String token) { return publicBaseUrl + "/pay/t/" + token; }
 }

@@ -1,10 +1,12 @@
 # syntax=docker/dockerfile:1
 # Multi-stage build: web assets, then the Spring Boot service with the assets embedded, then a JRE-only runtime.
 
-# TODO(supply-chain): pin base images by digest (e.g. node:22-alpine@sha256:...) once the intended
-# digests are verified. Do NOT guess a digest — a wrong digest breaks the build. Keep the current tags
-# until the digests are confirmed from the registry.
-FROM node:22-alpine AS web
+# Where the Docker official images are pulled from. CI passes public.ecr.aws/docker/library, Docker's own copy on
+# AWS, because anonymous Docker Hub pulls are rate limited there. Digests are the same in both registries.
+ARG BASE_REGISTRY=docker.io/library
+
+# Base images are pinned by digest so a rebuilt tag cannot change what ships. Update tag and digest together.
+FROM ${BASE_REGISTRY}/node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS web
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -14,19 +16,31 @@ ARG VITE_OIDC_CLIENT_ID=""
 ENV VITE_OIDC_ISSUER=$VITE_OIDC_ISSUER VITE_OIDC_CLIENT_ID=$VITE_OIDC_CLIENT_ID
 RUN npm run build
 
-FROM maven:3.9-eclipse-temurin-25 AS build
+FROM ${BASE_REGISTRY}/maven:3.9-eclipse-temurin-25 AS maven-base
+RUN mkdir -p /empty-maven-repo
+
+# CI can supply its existing dependency cache as a named context. Ordinary builds start empty.
+FROM scratch AS maven-repo-seed
+COPY --from=maven-base /empty-maven-repo/ /
+
+FROM maven-base AS build
 WORKDIR /src
 COPY pom.xml ./
-RUN mvn -B -q dependency:go-offline
 COPY src ./src
 COPY --from=web /web/dist ./src/main/resources/static
-RUN mvn -B -q -DskipTests package && cp target/elepay-core-*.jar /app.jar
+RUN --mount=type=bind,from=maven-repo-seed,target=/maven-repo-seed,ro \
+    mkdir -p /root/.m2/repository && cp -a /maven-repo-seed/. /root/.m2/repository/ && \
+    (mvn -B -q -o -DskipTests package && exit 0; \
+     for delay in 10 20 40; do \
+       mvn -B -q -U -DskipTests clean package && exit 0; sleep "$delay"; \
+     done; exit 1) && cp target/elepay-core-*.jar /app.jar
 
-# TODO(supply-chain): pin this base image by digest (eclipse-temurin:25-jre@sha256:...) once verified.
-# Do NOT guess a digest; a wrong digest breaks the build. Keep the current tag until confirmed.
-FROM eclipse-temurin:25-jre
+FROM ${BASE_REGISTRY}/eclipse-temurin:25-jre@sha256:daac5882d913911e9e6a8636545b89fa774963a97a2f18f57825d288246ff15a
 # curl is used only by the container HEALTHCHECK below.
-RUN apt-get update && apt-get install -y --no-install-recommends curl \
+RUN for i in 1 2 3 4 5; do \
+      apt-get update && apt-get install -y --no-install-recommends curl && break; \
+      [ "$i" = 5 ] && exit 1; rm -rf /var/lib/apt/lists/*; sleep 15; \
+    done \
     && rm -rf /var/lib/apt/lists/*
 RUN groupadd --system elepay && useradd --system --gid elepay --uid 10001 --no-create-home elepay
 WORKDIR /app

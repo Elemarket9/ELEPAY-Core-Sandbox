@@ -20,7 +20,7 @@ import org.springframework.stereotype.Service;
 public class MerchantAccess {
 
     /** WITHDRAW sends to the merchant's own registered destination; PAYOUT pays other parties. */
-    public enum Permission { VIEW, FINANCE_VIEW, COLLECT, REFUND, WITHDRAW, PAYOUT, MANAGE, RESTAURANT_ORDER }
+    public enum Permission { VIEW, FINANCE_VIEW, COLLECT, REFUND, WITHDRAW, PAYOUT, MANAGE, SELLER_SYNC, RESTAURANT_ORDER }
 
     private static final Map<String, Set<Permission>> ROLES = Map.of(
             "owner", EnumSet.allOf(Permission.class),
@@ -31,13 +31,13 @@ public class MerchantAccess {
             "waiter", EnumSet.of(Permission.RESTAURANT_ORDER));
     private static final Map<Permission, String> SCOPE = Map.of(
             Permission.VIEW, "view", Permission.FINANCE_VIEW, "view", Permission.COLLECT, "collect",
-            Permission.REFUND, "refund", Permission.WITHDRAW, "withdraw", Permission.PAYOUT, "payouts");
+            Permission.REFUND, "refund", Permission.WITHDRAW, "withdraw", Permission.PAYOUT, "payouts", Permission.SELLER_SYNC, "seller_sync");
     private static final Set<Permission> OPS_READ = EnumSet.of(Permission.VIEW, Permission.FINANCE_VIEW);
     // Any money movement — inbound (COLLECT), to the merchant's own destination (WITHDRAW), to third
     // parties (PAYOUT), or back to a payer (REFUND) — requires status == "active". A suspended or closed
     // merchant must not be able to push funds out via batch payouts or refunds.
     private static final Set<Permission> REQUIRE_ACTIVE =
-            EnumSet.of(Permission.COLLECT, Permission.WITHDRAW, Permission.PAYOUT, Permission.REFUND, Permission.RESTAURANT_ORDER);
+            EnumSet.of(Permission.SELLER_SYNC, Permission.COLLECT, Permission.WITHDRAW, Permission.PAYOUT, Permission.REFUND, Permission.RESTAURANT_ORDER);
 
     private final JdbcClient db;
 
@@ -82,7 +82,8 @@ public class MerchantAccess {
                 if (!ROLES.get(access.role()).contains(permission)) {
                     throw ApiException.forbidden("Your " + access.role() + " role cannot perform this action");
                 }
-            } else if (actor.isOps() && OPS_READ.contains(permission)) {
+            } else if (actor.can(permission == Permission.FINANCE_VIEW ? com.elepay.identity.Duty.VIEW_MERCHANT_MONEY
+                    : com.elepay.identity.Duty.VIEW_MERCHANTS) && OPS_READ.contains(permission)) {
                 access = new Access(merchantId, "ops", null, actor);
             } else {
                 throw ApiException.notFound("Merchant not found");
@@ -96,7 +97,7 @@ public class MerchantAccess {
 
     /**
      * Verifies the caller belongs to the merchant in any role (owner, admin, finance, cashier, waiter)
-     * or holds an API key for that merchant. Non-members receive 404 to prevent merchant ID enumeration.
+     * or holds an API key for that merchant. Operations roles without a membership are refused. Non-members receive 404 to prevent merchant ID enumeration.
      */
     public Access requireMember(UUID merchantId) {
         Actor actor = Actor.current();
@@ -114,9 +115,8 @@ public class MerchantAccess {
         if (membership.isPresent()) {
             return membership.get();
         }
-        if (actor.isOps()) {
-            return new Access(merchantId, "ops", null, actor);
-        }
+        // Operations staff are not members: they must not, for example, subscribe a phone to a merchant's
+        // payment notifications. Ops read access goes through require(..., VIEW) instead.
         throw ApiException.notFound("Merchant not found");
     }
 
@@ -145,7 +145,7 @@ public class MerchantAccess {
                 .param("m", marketplace).param("s", seller).query(String.class).optional();
     }
 
-    /** A merchant's own bank or MoMo account for settlement and withdrawals. */
+    /** A merchant's own bank or mobile money account for settlement and withdrawals. */
     public record SettlementDestination(UUID id, String type, String network, String accountNumber, String accountName,
                                         String verification, String verifiedName,
                                         java.time.OffsetDateTime coolingOffUntil, String oobVerificationStatus) {
@@ -216,6 +216,12 @@ public class MerchantAccess {
     }
 
     /** True if {@code seller} is an active seller of {@code marketplace}. */
+    public UUID externalSeller(UUID marketplace, String externalSellerId) {
+        return db.sql("SELECT seller_id FROM marketplace_seller_directory WHERE marketplace_id=:m AND external_id=:e")
+                    .param("m", marketplace).param("e", externalSellerId).query(UUID.class).optional()
+                    .orElseThrow(() -> ApiException.badRequest("unknown_external_seller", "Sync seller before checkout: " + externalSellerId));
+    }
+
     public boolean isActiveSeller(UUID marketplace, UUID seller) {
         return db.sql("SELECT count(*) FROM marketplace_seller WHERE marketplace_id = :m AND seller_id = :s AND status = 'active'")
                 .param("m", marketplace).param("s", seller).query(Long.class).single() > 0;
@@ -224,6 +230,12 @@ public class MerchantAccess {
     public boolean branchBelongs(UUID merchantId, UUID branchId) {
         return db.sql("SELECT count(*) FROM merchant_branch WHERE id = :b AND merchant_id = :m AND active")
                 .param("b", branchId).param("m", merchantId).query(Long.class).single() > 0;
+    }
+
+    /** Subjects currently holding any role at this merchant. */
+    public List<String> memberSubjects(UUID merchantId) {
+        return db.sql("SELECT subject FROM merchant_member WHERE merchant_id = :m ORDER BY subject")
+                .param("m", merchantId).query(String.class).list();
     }
 
     public List<UUID> membershipsOf(String subject) {

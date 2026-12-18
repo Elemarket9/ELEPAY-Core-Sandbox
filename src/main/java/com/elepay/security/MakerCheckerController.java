@@ -1,6 +1,7 @@
 package com.elepay.security;
 
 import com.elepay.identity.Actor;
+import com.elepay.identity.Duty;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import java.util.List;
@@ -14,10 +15,18 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 @RequestMapping("/v1/ops/maker-checker")
 public class MakerCheckerController {
-    private final MakerCheckerService service;
+    /** Approving these changes the platform's controls themselves: the checker needs a fresh security-key sign-in. */
+    static final java.util.Set<String> STEP_UP_ACTIONS = java.util.Set.of(
+            PlatformSettingChangeHandler.ACTION,
+            com.elepay.identity.DualControlGate.STAFF_ROLE_GRANT,
+            com.elepay.identity.DualControlGate.SECURITY_KEY_RESET);
 
-    public MakerCheckerController(MakerCheckerService service) {
+    private final MakerCheckerService service;
+    private final com.elepay.identity.FreshStrongAuth freshAuth;
+
+    public MakerCheckerController(MakerCheckerService service, com.elepay.identity.FreshStrongAuth freshAuth) {
         this.service = service;
+        this.freshAuth = freshAuth;
     }
 
     public record ProposeRequest(
@@ -48,27 +57,52 @@ public class MakerCheckerController {
 
     private static void requireMakerRole(Actor actor, String rawActionType) {
         String actionType = rawActionType == null ? "" : rawActionType.trim().toUpperCase(java.util.Locale.ROOT);
+        if (MakerCheckerService.ACCOUNT_ACTIONS.contains(actionType)) {
+            // Asked for only through the account endpoints, which check the role rules and build the payload.
+            throw com.elepay.common.ApiException.badRequest("invalid_action_type",
+                    actionType + " is requested from the staff account screens, not here");
+        }
         switch (actionType) {
             case "REVENUE_SWEEP", "LARGE_PAYOUT", "CUSTODIAN_CONFIG", "OPERATING_ACCOUNT_REGISTER",
-                    "VELOCITY_CEILING_CHANGE", "FORCE_SETTLEMENT",
-                    "DISPUTE_RESOLUTION", "ESCROW_RELEASE",
+                    "VELOCITY_CEILING_CHANGE", "FORCE_SETTLEMENT", "ESCROW_RELEASE",
                     "SETTLEMENT_RULE_CHANGE", "FEE_SCHEDULE_CHANGE" -> actor.requireFinance();
             case "KILL_SWITCH_CHANGE", "MODULE_ENABLE", "MERCHANT_UNFREEZE" -> actor.requireOpsAdmin();
-            case "DESTINATION_OPS_VERIFY", "PHONE_CHANGE" -> actor.requireOnboarding();
+            case "DISPUTE_RESOLUTION" -> actor.require(Duty.RESOLVE_DISPUTES);
+            case "DESTINATION_OPS_VERIFY" -> actor.requireOnboarding();
+            case "PHONE_CHANGE" -> actor.requireSupport();
+            case "PAYMENT_ROUTE_CHANGE" -> actor.require(Duty.CHANGE_ROUTES);
+            case "KYC_TIER_CHANGE", "FRAUD_MODEL_CHANGE" -> actor.requireFreezeRisk();
             default -> actor.requireOpsAdmin();
         }
     }
 
+    /** A support supervisor approves support requests; everything else needs an operations administrator. */
+    private static boolean mayCheck(Actor actor, MakerCheckerService.Proposal p) {
+        return actor.isOpsAdmin() || ("PHONE_CHANGE".equals(p.actionType()) && actor.can(Duty.APPROVE_SUPPORT));
+    }
+
+    private static void requireChecker(Actor actor, MakerCheckerService.Proposal p) {
+        if (!mayCheck(actor, p)) actor.requireOpsAdmin();
+    }
+
+    private static boolean maySee(Actor actor, MakerCheckerService.Proposal p) {
+        return actor.can(Duty.VIEW_BUSINESS) || mayCheck(actor, p) || actor.subject().equals(p.proposedBy());
+    }
+
     @GetMapping("/proposals")
     public List<MakerCheckerService.Proposal> list(@RequestParam(required = false) String status) {
-        Actor.current().requireOps();
-        return service.listProposals(status);
+        Actor actor = Actor.current();
+        actor.requireOps();
+        return service.listProposals(status).stream().filter(p -> maySee(actor, p)).toList();
     }
 
     @GetMapping("/proposals/{id}")
     public MakerCheckerService.Proposal get(@PathVariable UUID id) {
-        Actor.current().requireOps();
-        return service.getProposal(id);
+        Actor actor = Actor.current();
+        actor.requireOps();
+        var proposal = service.getProposal(id);
+        if (!maySee(actor, proposal)) throw com.elepay.common.ApiException.forbidden("This request belongs to another department");
+        return proposal;
     }
 
     @PostMapping("/proposals/{id}/approve")
@@ -77,7 +111,11 @@ public class MakerCheckerController {
             @RequestBody(required = false) ReviewRequest request
     ) {
         Actor actor = Actor.current();
-        actor.requireOpsAdmin();
+        var proposal = service.getProposal(id);
+        requireChecker(actor, proposal);
+        if (STEP_UP_ACTIONS.contains(proposal.actionType())) {
+            freshAuth.require("approve " + proposal.actionType().toLowerCase(java.util.Locale.ROOT).replace('_', ' '));
+        }
         return service.approve(id, actor.subject(), request != null ? request.note() : null);
     }
 
@@ -87,7 +125,7 @@ public class MakerCheckerController {
             @RequestBody(required = false) ReviewRequest request
     ) {
         Actor actor = Actor.current();
-        actor.requireOpsAdmin();
+        requireChecker(actor, service.getProposal(id));
         return service.reject(id, actor.subject(), request != null ? request.note() : null);
     }
 }

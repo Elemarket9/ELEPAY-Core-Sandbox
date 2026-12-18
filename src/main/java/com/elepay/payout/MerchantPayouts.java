@@ -35,8 +35,22 @@ public class MerchantPayouts {
     @org.springframework.beans.factory.annotation.Value("${elepay.payouts.enforce-batch-destination-allowlist:true}")
     private volatile boolean enforceBatchDestinationAllowlist = true;
 
-    @org.springframework.beans.factory.annotation.Value("${elepay.security.large-payout-pesewas:5000000}")
-    private long largePayoutPesewas = 5_000_000L;
+    private com.elepay.common.SettingValues liveSettings;
+
+    /** Business values are console settings (maker-checker), not environment variables. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setPlatformSettings(com.elepay.common.PlatformSettings platformSettings) {
+        this.liveSettings = platformSettings;
+    }
+
+    private com.elepay.common.SettingValues settingValues() {
+        return liveSettings != null ? liveSettings : com.elepay.common.SettingValues.DEFAULTS;
+    }
+
+    /** Payouts at or above this need a second administrator (Settings → Payouts). */
+    private long largePayoutPesewas() {
+        return settingValues().getLong(PayoutSettings.LARGE_PAYOUT);
+    }
 
     MerchantPayouts(Payouts payouts, MerchantAccess access, Idempotency idempotency, JdbcClient db,
                     PlatformTransactionManager tm, DualControl dualControl) {
@@ -59,7 +73,7 @@ public class MerchantPayouts {
                      @NotBlank @Size(max = 34) String accountNumber, @NotBlank @Size(max = 150) String accountName,
                      @Pattern(regexp = "bolt|yango|x|tiktok") String platform) {}
 
-    record BatchInput(@NotEmpty @Size(max = Payouts.MAX_BATCH) List<@Valid ItemInput> items,
+    record BatchInput(@NotEmpty List<@Valid ItemInput> items,
                       @Size(max = 200) String description) {}
 
     private void submitAfterCommit(UUID batchId) {
@@ -84,7 +98,7 @@ public class MerchantPayouts {
                     "payout_key_required",
                     "Secret keys (sk_live) cannot initiate payouts or withdrawals alone; use a dedicated payout_live key");
         }
-        if (request.amount() >= largePayoutPesewas) {
+        if (request.amount() >= largePayoutPesewas()) {
             dualControl.hold("LARGE_PAYOUT", "withdrawal", merchantId.toString(), merchantId,
                     Map.of("merchantId", merchantId.toString(), "amount", request.amount(),
                             "destinationId", request.destinationId().toString(), "idempotencyKey", key),
@@ -150,7 +164,8 @@ public class MerchantPayouts {
                 maxItem = item.amount();
             }
         }
-        if (maxItem >= largePayoutPesewas || batchTotal >= largePayoutPesewas) {
+        long largePayout = largePayoutPesewas();
+        if (maxItem >= largePayout || batchTotal >= largePayout) {
             dualControl.hold("LARGE_PAYOUT", "payout-batch", merchantId.toString(), merchantId,
                     Map.of("merchantId", merchantId.toString(),
                             "totalAmount", batchTotal,
@@ -171,9 +186,9 @@ public class MerchantPayouts {
     public Payouts.Batch batchFromPain001(@PathVariable UUID merchantId, @RequestHeader("Idempotency-Key") String key,
                                           @RequestBody String pain001) {
         var file = com.elepay.rails.iso20022.Pain001Reader.read(pain001);
-        if (file.instructions().size() > Payouts.MAX_BATCH) {
+        if (file.instructions().size() > payouts.maxBatch()) {
             throw ApiException.badRequest("batch_too_large",
-                    "A batch holds at most " + Payouts.MAX_BATCH + " payouts; split the pain.001 file");
+                    "A batch holds at most " + payouts.maxBatch() + " payouts; split the pain.001 file");
         }
         java.util.Set<String> seen = new java.util.HashSet<>();
         List<ItemInput> items = new java.util.ArrayList<>();
@@ -311,7 +326,7 @@ public class MerchantPayouts {
             validateDestinationAllowlist(merchantId, row.type(), row.network(), row.accountNumber(),
                     row.accountName(), java.time.OffsetDateTime.now());
         }
-        if (row.amount() >= largePayoutPesewas) {
+        if (row.amount() >= largePayoutPesewas()) {
             dualControl.hold("LARGE_PAYOUT", "payout-retry", merchantId.toString(), merchantId,
                     Map.of("merchantId", merchantId.toString(),
                             "reference", reference,
@@ -323,6 +338,11 @@ public class MerchantPayouts {
     }
 
     public Payouts.Batch executeRetry(UUID merchantId, String reference, String key, String actor) {
+        return executeRetry(merchantId, reference, key, actor, false);
+    }
+
+    Payouts.Batch executeRetry(UUID merchantId, String reference, String key, String actor,
+                              boolean makerCheckerApproved) {
         record RetryRow(String clientRef, String type, String network, String accountNumber, String accountName) {}
         var row = db.sql("""
                 SELECT client_reference, destination->>'type', destination->>'network',
@@ -339,7 +359,7 @@ public class MerchantPayouts {
         }
         Payouts.Batch batch = tx.execute(s -> idempotency.execute("payout-retry:" + merchantId, key,
                 java.util.Map.of("reference", reference), Payouts.Batch.class,
-                () -> payouts.retry("merchant", merchantId, reference, actor)));
+                () -> payouts.retry("merchant", merchantId, reference, actor, makerCheckerApproved)));
         submitAfterCommit(batch.id());
         return payouts.batch(batch.id());
     }

@@ -42,13 +42,17 @@ public class KillSwitchService {
     public static final String REDIS_MODULE_PREFIX = "elepay:killswitch:module:";
 
     public static final String CARD_PAYMENTS = "card-payments";
-    public static final String MTN_COLLECTIONS = "mtn-collections";
-    public static final String MTN_PAYOUTS = "mtn-payouts";
+    /**
+     * Every mobile money network, whatever it is called. The stored IDs predate network neutrality and are kept so
+     * that a switch someone turned off stays off across an upgrade.
+     */
+    public static final String MOBILE_MONEY_COLLECTIONS = "mtn-collections";
+    public static final String MOBILE_MONEY_PAYOUTS = "mtn-payouts";
     public static final String CHECKOUT = "checkout";
     public static final String RESTAURANT = "restaurant";
-    /** ELEPAY-processed payments at the till: MoMo push, GhQR, card and tap-to-pay. Needs a payments licence. */
+    /** ELEPAY-processed payments at the till: mobile money prompts, GhQR, card and tap-to-pay. Needs a payments licence. */
     public static final String POS_ELEPAY_TENDERS = "pos-elepay-tenders";
-    /** Non-cash payments the restaurant receives directly (own MoMo, own card machine, bank) recorded at the till. */
+    /** Non-cash payments the restaurant receives directly (own mobile money, own card machine, bank) recorded at the till. */
     public static final String POS_RECORDED_TENDERS = "pos-recorded-tenders";
 
     /**
@@ -57,7 +61,7 @@ public class KillSwitchService {
      * them on, whatever Redis or the database says.
      */
     public static final Set<String> CUSTODIAL_ONLY_SWITCHES = Set.of(
-            CARD_PAYMENTS, MTN_COLLECTIONS, MTN_PAYOUTS, CHECKOUT,
+            CARD_PAYMENTS, MOBILE_MONEY_COLLECTIONS, MOBILE_MONEY_PAYOUTS, CHECKOUT,
             "consumer-wallet", "consumer-w2w", "ussd", "mandates", "fx", "fx-trading",
             "lending", "virtual-cards", "bill-payments", "agent-banking");
 
@@ -69,8 +73,10 @@ public class KillSwitchService {
         if (rail == null || direction == null || "refund".equals(direction)) return null;
         return switch (rail.toLowerCase(Locale.ROOT)) {
             case "card" -> CARD_PAYMENTS;
-            case "mtn" -> "charge".equals(direction) ? MTN_COLLECTIONS : "payout".equals(direction) ? MTN_PAYOUTS : null;
-            default -> null;
+            case "bank", "custodian", "ghqr", "sandbox", "none" -> null;
+            // Any other connection is a mobile money network, so one added later is covered from its first payment.
+            default -> "charge".equals(direction) ? MOBILE_MONEY_COLLECTIONS
+                    : "payout".equals(direction) ? MOBILE_MONEY_PAYOUTS : null;
         };
     }
 
@@ -262,8 +268,8 @@ public class KillSwitchService {
         // Launch payment switches (on by default; the admin dashboard turns them off and on at runtime).
         // Rail switches stop NEW payments only: status checks, recovery of in-flight payments and refunds go on.
         defaults.put(CARD_PAYMENTS, true);
-        defaults.put(MTN_COLLECTIONS, true);
-        defaults.put(MTN_PAYOUTS, true);
+        defaults.put(MOBILE_MONEY_COLLECTIONS, true);
+        defaults.put(MOBILE_MONEY_PAYOUTS, true);
         defaults.put(CHECKOUT, true);
         defaults.put(RESTAURANT, restaurantEnabled);
         // Till payment-method switches (cash is always allowed). Admin turns these on once licences are in place.
@@ -490,7 +496,7 @@ public class KillSwitchService {
             return isModuleEnabled("fx") ? null : "fx-trading";
         }
         // 6. Physical POS Terminals
-        if (path.startsWith("/v1/pos")) {
+        if (path.startsWith("/v1/pos") || path.startsWith("/v1/public/tap/")) {
             return (isOptionalModuleLoaded("merchanttools") && isModuleEnabled("pos")) ? null : "pos";
         }
         // 6a. Card payments: new card tokenisation (charges are also stopped at the rail by isRailAllowed)
@@ -513,10 +519,11 @@ public class KillSwitchService {
             }
         }
         // 6c. Restaurant ordering and kitchen screens (waiter orders also respect the POS kill switch)
-        if (path.startsWith("/v1/restaurant/waiter/") && (!isOptionalModuleLoaded("merchanttools") || !isModuleEnabled("pos"))) {
+        if ((path.startsWith("/v1/restaurant/waiter/") || path.startsWith("/v1/public/tables/")) && (!isOptionalModuleLoaded("merchanttools") || !isModuleEnabled("pos"))) {
             return "pos";
         }
-        if (path.startsWith("/v1/restaurant") || path.startsWith("/v1/public/kitchen")) {
+        if (path.startsWith("/v1/restaurant") || path.startsWith("/v1/public/kitchen")
+                || path.startsWith("/v1/public/tables/")) {
             return (isOptionalModuleLoaded("merchanttools") && isModuleEnabled(RESTAURANT)) ? null : RESTAURANT;
         }
         // 6d. MerchantTools sub-modules: Inventory, Invoicing, Accounting, Payroll, CRM Customers (excluding /v1/customers/mandates)
@@ -696,6 +703,7 @@ public class KillSwitchService {
     /** Reset helper for test isolation so global/merchant kill switches don't leak across tests. */
     @Transactional
     public void resetForTesting() {
+        com.elepay.common.RuntimeMode.requireTestClasspath("resetForTesting");
         globalFrozen.set(false);
         globalFreezeReason = null;
         globalFrozenBy = null;
@@ -718,8 +726,8 @@ public class KillSwitchService {
         moduleStates.put("ussd", true);
         moduleStates.put("mandates", true);
         moduleStates.put(CARD_PAYMENTS, true);
-        moduleStates.put(MTN_COLLECTIONS, true);
-        moduleStates.put(MTN_PAYOUTS, true);
+        moduleStates.put(MOBILE_MONEY_COLLECTIONS, true);
+        moduleStates.put(MOBILE_MONEY_PAYOUTS, true);
         moduleStates.put(CHECKOUT, true);
         moduleStates.put(RESTAURANT, true);
         moduleStates.put(POS_ELEPAY_TENDERS, true);

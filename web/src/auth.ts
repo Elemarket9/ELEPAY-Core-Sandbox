@@ -111,6 +111,16 @@ async function authPost<T>(path: string, body: unknown): Promise<T> {
   return (parsed ?? {}) as T;
 }
 
+export async function sandboxPasswordAccess(action: "register" | "login", username: string, password: string) {
+  const result = await authPost<{ username: string; accessToken: string; merchantCode?: string }>("/v1/auth/sandbox/access", { action, username, password });
+  if (!result.accessToken) throw new Error("Sandbox sign-in did not return a session");
+  sessionStorage.removeItem(DEV_KEY);
+  sessionStorage.removeItem(USER_KEY);
+  sessionStorage.removeItem(KEY_SETUP_KEY);
+  sessionStorage.setItem(NATIVE_KEY, result.accessToken);
+  return { username: result.username, merchantCode: result.merchantCode };
+}
+
 export async function registerAccount(input: {
   fullName: string;
   email: string;

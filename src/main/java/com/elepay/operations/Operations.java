@@ -2,6 +2,7 @@ package com.elepay.operations;
 
 import com.elepay.common.OpsQueue;
 import com.elepay.identity.Actor;
+import com.elepay.identity.Duty;
 import com.elepay.ledger.Ledger;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -32,8 +33,19 @@ class Operations {
     @GetMapping("/queue")
     @Transactional(readOnly = true)
     public List<OpsQueue.Item> list(@RequestParam(defaultValue = "open") String status) {
-        Actor.current().requireOps();
-        return queue.list(status);
+        Actor actor = Actor.current();
+        actor.requireOps();
+        // Money, fraud and security exceptions go to the departments that handle them.
+        boolean backOffice = actor.can(Duty.VIEW_TECHNICAL);
+        return queue.list(status).stream().filter(item -> backOffice || !sensitive(item)).toList();
+    }
+
+    private static boolean sensitive(OpsQueue.Item item) {
+        String kind = item.kind() == null ? "" : item.kind().toLowerCase(java.util.Locale.ROOT);
+        return "high".equalsIgnoreCase(item.severity())
+                || kind.contains("recon") || kind.contains("rail") || kind.contains("payout")
+                || kind.contains("custodian") || kind.contains("security") || kind.contains("fraud")
+                || kind.contains("ledger") || kind.contains("audit");
     }
 
     @PostMapping("/queue/{id}/resolve")
@@ -41,12 +53,7 @@ class Operations {
         Actor actor = Actor.current();
         actor.requireOps();
         var item = queue.find(id).orElseThrow(() -> com.elepay.common.ApiException.notFound("Ops item not found"));
-        String kind = item.kind() == null ? "" : item.kind().toLowerCase(java.util.Locale.ROOT);
-        boolean sensitive = "high".equalsIgnoreCase(item.severity())
-                || kind.contains("recon") || kind.contains("rail") || kind.contains("payout")
-                || kind.contains("custodian") || kind.contains("security") || kind.contains("fraud")
-                || kind.contains("ledger") || kind.contains("audit");
-        if (sensitive && !actor.canManageFinance() && !actor.canFreezeRisk()) {
+        if (sensitive(item) && !actor.canManageFinance() && !actor.canFreezeRisk()) {
             throw com.elepay.common.ApiException.forbidden("Finance or Risk/Compliance role required to resolve this exception");
         }
         queue.resolve(id, actor.subject(), request.resolution());
@@ -57,15 +64,16 @@ class Operations {
     @GetMapping("/ledger/integrity")
     @Transactional(readOnly = true)
     public Ledger.Integrity integrity() {
-        Actor.current().requireOps();
+        Actor.current().require(Duty.VIEW_TECHNICAL);
         return ledger.integrity();
     }
 
     @GetMapping("/overview")
     @Transactional(readOnly = true)
     public Map<String, Object> overview() {
-        Actor.current().requireOps();
-        return db.sql("""
+        Actor actor = Actor.current();
+        actor.requireOps();
+        Map<String, Object> totals = new java.util.LinkedHashMap<>(db.sql("""
                 SELECT (SELECT count(*) FROM ops_item WHERE status = 'open') AS open_items,
                        (SELECT count(*) FROM merchant WHERE status = 'pending_review') AS merchants_pending_review,
                        (SELECT count(*) FROM rail_transaction WHERE status IN ('created', 'pending', 'unknown')) AS rail_open,
@@ -74,13 +82,15 @@ class Operations {
                        (SELECT count(*) FROM webhook_delivery WHERE status = 'dead') AS webhooks_dead,
                        (SELECT coalesce(sum(total_paid), 0) FROM checkout WHERE paid_at > now() - interval '1 day') AS paid_24h,
                        (SELECT count(*) FROM checkout WHERE paid_at > now() - interval '1 day') AS checkouts_24h""")
-                .query().singleRow();
+                .query().singleRow());
+        if (!actor.can(Duty.VIEW_BUSINESS)) totals.keySet().removeAll(List.of("paid_24h", "checkouts_24h"));
+        return totals;
     }
 
     @GetMapping("/disputes")
     @Transactional(readOnly = true)
     public List<Map<String, Object>> disputes(@RequestParam(defaultValue = "open") String status) {
-        Actor.current().requireOps();
+        Actor.current().require(Duty.VIEW_MERCHANTS);
         return db.sql("""
                 SELECT d.id, c.reference AS checkout, d.line, d.amount, d.reason, d.status, d.created_at, m.trading_name AS merchant
                 FROM dispute d JOIN checkout c ON c.id = d.checkout_id
@@ -93,7 +103,7 @@ class Operations {
     @Transactional(readOnly = true)
     public List<Map<String, Object>> audit(@RequestParam String subject) {
         Actor actor = Actor.current();
-        if (!actor.canFreezeRisk()) {
+        if (!actor.can(Duty.VIEW_RISK)) {
             throw com.elepay.common.ApiException.forbidden("Risk/Compliance or Operations Administrator role required for audit log");
         }
         if (subject == null || subject.isBlank()) {
@@ -112,7 +122,7 @@ class Operations {
     @GetMapping("/reconciliation/runs")
     @Transactional(readOnly = true)
     public List<Map<String, Object>> runs() {
-        Actor.current().requireOps();
+        Actor.current().require(Duty.VIEW_FINANCE);
         return db.sql("SELECT id, rail, period, imported_by, summary::text AS summary, created_at FROM reconciliation_run ORDER BY created_at DESC LIMIT 100")
                 .query().listOfRows();
     }
@@ -131,14 +141,15 @@ class Operations {
                         "canManageFinance", actor.canManageFinance(),
                         "canOnboardMerchants", actor.canOnboardMerchants(),
                         "canManageSupport", actor.canManageSupport()
-                )
+                ),
+                "duties", java.util.Arrays.stream(Duty.values()).filter(actor::can).map(Enum::name).toList()
         );
     }
 
     @GetMapping("/merchants/search")
     @Transactional(readOnly = true)
     public List<Map<String, Object>> searchMerchants(@RequestParam(defaultValue = "") String q) {
-        Actor.current().requireOps();
+        Actor.current().require(Duty.VIEW_MERCHANTS);
         String trimmed = q == null ? "" : q.trim();
         String escaped = trimmed.toLowerCase(java.util.Locale.ROOT)
                 .replace("\\", "\\\\")
@@ -168,11 +179,17 @@ class Operations {
     @GetMapping("/merchants/{id}/controls")
     @Transactional(readOnly = true)
     public Map<String, Object> merchantControls(@PathVariable UUID id) {
-        Actor.current().requireOps();
+        Actor actor = Actor.current();
+        actor.require(Duty.VIEW_MERCHANTS);
         var merchant = db.sql("""
-                SELECT m.id, m.merchant_code, m.legal_name, m.trading_name, m.status, m.contact_phone,
+                SELECT m.id, m.merchant_code, m.legal_name, m.trading_name, m.kind, m.status, m.contact_phone,
                        m.fee_bps, m.settlement_delay_hours, m.created_at,
-                       COALESCE(k.payouts_frozen, false) AS frozen, k.reason AS freeze_reason
+                       m.reviewed_by, m.reviewed_at, m.review_note,
+                       COALESCE(k.payouts_frozen, false) AS frozen, k.reason AS freeze_reason,
+                       (SELECT p.trading_name FROM marketplace_seller_directory d
+                            JOIN merchant p ON p.id = d.marketplace_id
+                            WHERE d.seller_id = m.id AND d.managed
+                            ORDER BY d.marketplace_id LIMIT 1) AS managed_by_marketplace
                 FROM merchant m
                 LEFT JOIN merchant_kill_switch k ON k.merchant_id = m.id
                 WHERE m.id = :id""")
@@ -183,8 +200,11 @@ class Operations {
         }
         var apiKeys = db.sql("""
                 SELECT id, prefix AS key_prefix, COALESCE(key_type, 'legacy') AS key_type,
-                       CASE WHEN revoked_at IS NULL THEN 'active' ELSE 'revoked' END AS status,
-                       label, created_at, revoked_at
+                       CASE WHEN revoked_at IS NOT NULL THEN 'revoked'
+                            WHEN expires_at IS NOT NULL AND expires_at <= now() THEN 'expired'
+                            WHEN expires_at IS NOT NULL THEN 'expiring'
+                            ELSE 'active' END AS status,
+                       label, created_at, revoked_at, expires_at
                 FROM api_credential
                 WHERE merchant_id = :id
                 ORDER BY created_at DESC
@@ -206,33 +226,51 @@ class Operations {
                 ORDER BY currency, bucket""")
                 .param("id", id)
                 .query().listOfRows();
-        return Map.of(
-                "merchant", merchant.get(0),
-                "balances", balances,
-                "apiKeys", apiKeys,
-                "terminals", terminals
-        );
+        // Onboarding screening: open PEP cases and open screening alerts for this merchant (read-only reporting).
+        // Who is politically exposed is personal data: only the staff who decide on it see the flags and the note.
+        boolean seesScreening = actor.can(Duty.ONBOARD) || actor.can(Duty.VIEW_RISK);
+        var screening = !seesScreening ? null : db.sql("""
+                SELECT 'pep_case' AS kind, c.status AS status, c.match_confidence::text AS detail, c.created_at
+                FROM pep_screening_case c
+                WHERE c.customer_id = :id AND c.status IN ('SENIOR_REVIEW_REQUIRED', 'REJECTED')
+                UNION ALL
+                SELECT o.kind, o.status, o.severity AS detail, o.created_at
+                FROM ops_item o
+                WHERE o.subject = :subject AND o.status = 'open' AND o.kind IN ('pep_match', 'pep_screening_failed')
+                ORDER BY created_at DESC""")
+                .param("id", id).param("subject", "merchant:" + id)
+                .query().listOfRows();
+        var body = new java.util.LinkedHashMap<String, Object>();
+        var details = new java.util.LinkedHashMap<>(merchant.get(0));
+        if (!seesScreening) details.remove("review_note");
+        body.put("merchant", details);
+        body.put("balances", actor.can(Duty.VIEW_MERCHANT_MONEY) ? balances : List.of());
+        body.put("apiKeys", apiKeys);
+        body.put("terminals", terminals);
+        if (seesScreening) body.put("screening", screening);
+        return body;
     }
 
     /**
-     * MML AML Compliance Questionnaire §6B/§6C: exports all MTN MoMo transactions (successful and failed)
+     * Export transactions for an explicitly selected rail.
      * with Transaction ID, Transaction Date/Time, Transaction Amount, Transaction Status,
      * Credit Customer Name, and Debit Customer Name.
      */
-    @GetMapping("/compliance/mml-transactions")
+    @GetMapping("/compliance/rail-transactions")
     @Transactional(readOnly = true)
-    public List<Map<String, Object>> mmlTransactions(
+    public List<Map<String, Object>> railTransactions(
+            @RequestParam String rail,
             @RequestParam(defaultValue = "30") int days,
             @RequestParam(defaultValue = "500") int limit) {
         Actor actor = Actor.current();
-        if (!actor.canFreezeRisk() && !actor.canManageFinance() && !actor.isOpsAdmin()) {
+        if (!actor.can(Duty.VIEW_RISK) && !actor.can(Duty.VIEW_FINANCE)) {
             throw com.elepay.common.ApiException.forbidden("Risk/Compliance, Finance, or Ops Admin role required");
         }
         int safeDays = Math.max(1, Math.min(days, 365));
         int safeLimit = Math.max(1, Math.min(limit, 5000));
         return db.sql("""
                 SELECT rt.reference AS transaction_id,
-                       rt.rail_reference AS mtn_financial_id,
+                       rt.rail_reference AS rail_financial_id,
                        rt.created_at AS transaction_date_time,
                        rt.direction,
                        rt.amount AS amount_pesewas,
@@ -240,10 +278,10 @@ class Operations {
                        rt.status AS transaction_status,
                        CASE
                            WHEN rt.direction = 'charge' THEN COALESCE(NULLIF(m.trading_name, ''), 'ELEPAY Collection')
-                           ELSE COALESCE(NULLIF(rt.request->>'accountName', ''), rt.msisdn, 'MTN Recipient')
+                           ELSE COALESCE(NULLIF(rt.request->>'accountName', ''), rt.msisdn, 'Recipient')
                        END AS credit_customer_name,
                        CASE
-                           WHEN rt.direction = 'charge' THEN COALESCE(NULLIF(rt.request->>'customerName', ''), rt.msisdn, 'MTN Payer')
+                           WHEN rt.direction = 'charge' THEN COALESCE(NULLIF(rt.request->>'customerName', ''), rt.msisdn, 'Payer')
                            ELSE COALESCE(NULLIF(rt.request->>'customerName', ''), 'ELEPAY Disbursement')
                        END AS debit_customer_name,
                        rt.failure_reason
@@ -251,10 +289,11 @@ class Operations {
                 LEFT JOIN payment_attempt pa ON rt.purpose = 'checkout' AND pa.id = rt.purpose_id
                 LEFT JOIN checkout c ON c.id = pa.checkout_id
                 LEFT JOIN merchant m ON m.id = c.collector_id
-                WHERE rt.rail = 'mtn'
+                WHERE rt.rail = :rail
                   AND rt.created_at >= now() - make_interval(days => :days)
                 ORDER BY rt.created_at DESC
                 LIMIT :lim""")
+                .param("rail", rail)
                 .param("days", safeDays)
                 .param("lim", safeLimit)
                 .query().listOfRows();

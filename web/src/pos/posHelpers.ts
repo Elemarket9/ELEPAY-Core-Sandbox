@@ -2,8 +2,8 @@ import { ApiError } from "../api";
 import { config } from "../config";
 
 export type OrderType = "STANDARD" | "DINE_IN" | "TAKEAWAY" | "DELIVERY";
-export type MomoNetwork = "mtn" | "telecel" | "airteltigo";
-export type TenderMode = "CASH" | "MOMO" | "GHQR" | "NFC_CARD";
+export type MomoNetwork = string;
+export type TenderMode = "CASH" | "TAP" | "MOMO" | "GHQR" | "NFC_CARD";
 
 export const ORDER_TYPES: { value: OrderType; label: string }[] = [
   { value: "STANDARD", label: "Counter" },
@@ -12,11 +12,7 @@ export const ORDER_TYPES: { value: OrderType; label: string }[] = [
   { value: "DELIVERY", label: "Delivery" },
 ];
 
-export const MOMO_NETWORKS: { value: MomoNetwork; label: string }[] = [
-  { value: "mtn", label: "MTN MoMo" },
-  { value: "telecel", label: "Telecel Cash" },
-  { value: "airteltigo", label: "AirtelTigo Money" },
-];
+
 
 export interface PosTerminal {
   id: string;
@@ -72,7 +68,8 @@ export interface DiningTable {
   sectionId: string;
   tableNumber: string;
   capacity: number;
-  status: "AVAILABLE" | "OCCUPIED" | "RESERVED" | "DIRTY";
+  status: "AVAILABLE" | "OCCUPIED" | "RESERVED" | "DIRTY" | "BILL_PRINTED";
+  currentOrderId?: string | null;
 }
 
 export interface PosOrder {
@@ -130,7 +127,7 @@ export interface SeatSplitResult {
   seatGroups: SeatSplitGroup[];
 }
 
-export type BackendTenderType = TenderMode | "CARD" | "WALLET";
+export type BackendTenderType = Exclude<TenderMode, "TAP"> | "CARD" | "WALLET";
 
 export interface TenderInitiation {
   orderId?: string;
@@ -254,7 +251,7 @@ export interface PaymentOptionsResponse {
 }
 
 /**
- * ELEPAY-collected tenders (ELEPAY MoMo, GhQR, card) are shown only when the server confirms the merchant is
+ * ELEPAY-collected tenders (ELEPAY mobile money, GhQR, card) are shown only when the server confirms the merchant is
  * custodial. Fails closed: no answer yet, an error, or a non-custodial merchant all hide them.
  */
 export function allowsElepayTenders(options: PaymentOptionsResponse | null | undefined): boolean {
@@ -270,12 +267,28 @@ export function isFeatureNotEnabled(err: unknown): boolean {
   return err instanceof ApiError && err.code === "FEATURE_NOT_ENABLED";
 }
 
+/** Matches the server's BigDecimal multiplication and HALF_UP rounding per order line. */
+export function computeLineTotal(line: Pick<PosCartLine, "unitPricePesewas" | "qty">): number {
+  const { unitPricePesewas, qty } = line;
+  if (!Number.isSafeInteger(unitPricePesewas) || unitPricePesewas < 0 || !Number.isFinite(qty) || qty <= 0) {
+    return NaN;
+  }
+  // Interpret the decimal representation actually sent in the JSON quantity, including scientific notation.
+  const [coefficient, exponent = "0"] = qty.toString().split("e");
+  const [whole, fraction = ""] = coefficient.split(".");
+  const scale = fraction.length - Number(exponent);
+  const product = BigInt(whole + fraction) * BigInt(unitPricePesewas);
+  if (scale <= 0) return Number(product * 10n ** BigInt(-scale));
+  const divisor = 10n ** BigInt(scale);
+  return Number((product + divisor / 2n) / divisor);
+}
+
 export function computeCartTotals(
   lines: Pick<PosCartLine, "unitPricePesewas" | "qty">[],
   discountPesewas: number | null,
   taxRatePercent: number,
 ): { subtotal: number; effectiveDiscount: number; tax: number; total: number } {
-  const subtotal = lines.reduce((sum, l) => sum + l.unitPricePesewas * l.qty, 0);
+  const subtotal = lines.reduce((sum, l) => sum + computeLineTotal(l), 0);
   const clampedDiscount = discountPesewas !== null && discountPesewas > 0
     ? Math.min(discountPesewas, subtotal)
     : 0;
@@ -295,6 +308,7 @@ export function buildPosOrderPayload(params: {
   terminalId: string | null;
   cashierId: string | null;
   orderType: OrderType;
+  tableId?: string | null;
   lines: PosCartLine[];
   discountPesewas: number;
   taxPesewas: number;
@@ -308,6 +322,7 @@ export function buildPosOrderPayload(params: {
     terminalId: params.terminalId,
     cashierId: params.cashierId,
     customerId: null,
+    ...(params.orderType === "DINE_IN" && params.tableId ? { tableId: params.tableId } : {}),
     items: params.lines.map((l) => ({
       variantId: l.variantId,
       itemName: l.label,
@@ -390,6 +405,7 @@ export function parseHeldCartPayload(json: string): HeldCartPayload | null {
 
 /** Payment methods the till may offer (GET /v1/pos/tenders/available), driven by admin switches. */
 export interface AvailableTenders {
+  momoNetworks?: string[];
   tenders: string[];
   elepayPayments: boolean;
   recordedPayments: boolean;
@@ -401,6 +417,7 @@ export const CASH_ONLY_TENDERS: AvailableTenders = { tenders: ["CASH"], elepayPa
 /** Whether a panel button may be shown. The panel's NFC_CARD button is the server's CARD tender; cash is always shown. */
 export function isTenderModeAllowed(mode: string, available: AvailableTenders | null): boolean {
   if (mode === "CASH") return true;
+  if (mode === "TAP") return (available ?? CASH_ONLY_TENDERS).elepayPayments;
   const serverType = mode === "NFC_CARD" ? "CARD" : mode;
   return (available ?? CASH_ONLY_TENDERS).tenders.includes(serverType);
 }

@@ -134,10 +134,12 @@ class RestaurantTablePhase4Test extends PostgresTestBase {
         assertThat(reverted).isEqualTo(1);
         assertThat(tableService.getTable(table.id()).orElseThrow().status()).isEqualTo("OCCUPIED");
 
-        // Waiter requesting bill sets BILL_PRINTED via locked hook
-        int marked = tableService.markBillPrintedForOrder(merchantId, order.id());
-        assertThat(marked).isEqualTo(1);
-        assertThat(tableService.getTable(table.id()).orElseThrow().status()).isEqualTo("BILL_PRINTED");
+        // The general status action cannot bypass explicit print confirmation.
+        var genericStatus = api.call("POST", "/v1/restaurant/tables/" + table.id() + "/status?status=BILL_PRINTED",
+                branchACashierToken, null, null);
+        assertThat(genericStatus.status()).isEqualTo(409);
+        assertThat(genericStatus.body().get("code").asString()).isEqualTo("bill_print_confirmation_required");
+        assertThat(tableService.getTable(table.id()).orElseThrow().status()).isEqualTo("OCCUPIED");
 
         // DB CHECK constraint rejects arbitrary invalid status
         assertThatThrownBy(() -> db.sql("UPDATE restaurant_table SET status = 'BOGUS_STATUS' WHERE id = :id")
@@ -506,7 +508,7 @@ class RestaurantTablePhase4Test extends PostgresTestBase {
             String firstLine = m.group(2).strip().split("\\n")[0];
             if (!firstLine.contains("access.")) unguarded.add(firstLine);
         }
-        assertThat(endpoints).isEqualTo(3);
+        assertThat(endpoints).isEqualTo(5);
         assertThat(unguarded).as("Endpoints whose first statement is not an access check").isEmpty();
     }
 
