@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError } from "../api";
 import { config } from "../config";
 import { formatMoney, parseMoney } from "../money";
+import { TapTagPanel } from "./TapTagPanel";
 import { isFeatureNotEnabled, PosCashier, PosShift, PosTerminal } from "./posHelpers";
 
 interface PosTerminalBarProps {
@@ -11,6 +12,7 @@ interface PosTerminalBarProps {
   onSelectTerminal: (terminal: PosTerminal | null) => void;
   onSelectCashier: (cashier: { id: string; badgeNumber: string; name?: string } | null) => void;
   onModuleDisabled: () => void;
+  onActiveShiftChange?: (shift: PosShift | null) => void;
 }
 
 export function upsertKnownCashier(list: PosCashier[], cashier: PosCashier): PosCashier[] {
@@ -24,6 +26,7 @@ export function PosTerminalBar({
   onSelectTerminal,
   onSelectCashier,
   onModuleDisabled,
+  onActiveShiftChange,
 }: PosTerminalBarProps) {
   const [branches, setBranches] = useState<{ id: string; name: string; active: boolean }[]>([]);
   const [terminalBranch, setTerminalBranch] = useState("");
@@ -38,11 +41,15 @@ export function PosTerminalBar({
 
   const [terminals, setTerminals] = useState<PosTerminal[]>([]);
   const [shift, setShift] = useState<PosShift | null>(null);
+  const shiftRead = useRef(0);
+  useEffect(() => {
+    onActiveShiftChange?.(shift?.terminalId === terminalId ? shift : null);
+  }, [shift, terminalId, onActiveShiftChange]);
   const [cashierBadge, setCashierBadge] = useState("");
   const [cashierPin, setCashierPin] = useState("");
   const [cashierName, setCashierName] = useState("");
   const [authBadgeLabel, setAuthBadgeLabel] = useState<string | null>(null);
-  const [panel, setPanel] = useState<"none" | "register-terminal" | "pair-terminal" | "cashier" | "shift">("none");
+  const [panel, setPanel] = useState<"none" | "register-terminal" | "pair-terminal" | "cashier" | "shift" | "tap-tag">("none");
 
   const [serialNumber, setSerialNumber] = useState("");
   const [model, setModel] = useState("ELEPAY-T1");
@@ -81,14 +88,14 @@ export function PosTerminalBar({
   }, [merchantId, terminalId, onSelectTerminal, onModuleDisabled]);
 
   const loadShift = useCallback(async (tid: string | null) => {
-    if (!tid) {
-      setShift(null);
-      return;
-    }
+    const read = ++shiftRead.current;
+    setShift(null);
+    if (!tid) return;
     try {
       const active = await api<PosShift>(`/v1/pos/shifts/active/${tid}`);
-      setShift(active);
+      if (read === shiftRead.current) setShift(active);
     } catch (e) {
+      if (read !== shiftRead.current) return;
       if (isFeatureNotEnabled(e)) {
         onModuleDisabled();
         return;
@@ -106,6 +113,7 @@ export function PosTerminalBar({
 
   useEffect(() => {
     void loadShift(terminalId);
+    return () => { shiftRead.current++; };
   }, [terminalId, loadShift]);
 
   async function registerTerminal(e: React.FormEvent) {
@@ -271,6 +279,7 @@ export function PosTerminalBar({
           notes: shiftNotes.trim() || null,
         },
       });
+      shiftRead.current++;
       setShift(opened);
       setShiftNotes("");
       setPanel("none");
@@ -300,6 +309,7 @@ export function PosTerminalBar({
           notes: shiftNotes.trim() || null,
         },
       });
+      shiftRead.current++;
       setShift(null);
       setShiftNotes("");
       setPanel("none");
@@ -350,6 +360,11 @@ export function PosTerminalBar({
           <button type="button" className={panel === "pair-terminal" ? "small" : "secondary small"} onClick={() => setPanel(panel === "pair-terminal" ? "none" : "pair-terminal")}>
             Pair
           </button>
+          {terminalId && (
+            <button type="button" className={panel === "tap-tag" ? "small" : "secondary small"} onClick={() => setPanel(panel === "tap-tag" ? "none" : "tap-tag")}>
+              Tap tag
+            </button>
+          )}
           <button type="button" className={panel === "cashier" ? "small" : "secondary small"} onClick={() => setPanel(panel === "cashier" ? "none" : "cashier")}>
             Cashier PIN
           </button>
@@ -394,6 +409,8 @@ export function PosTerminalBar({
           </div>
         </div>
       )}
+
+      {panel === "tap-tag" && terminalId && <TapTagPanel terminalId={terminalId} />}
 
       {panel === "register-terminal" && (
         <form onSubmit={registerTerminal} className="pos-drawer">

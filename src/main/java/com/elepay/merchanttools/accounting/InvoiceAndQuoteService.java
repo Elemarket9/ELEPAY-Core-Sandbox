@@ -70,6 +70,23 @@ public class InvoiceAndQuoteService {
             String graSdcReceiptNumber
     ) {}
 
+    public record InvoiceDocument(
+            String merchantName,
+            InvoiceDocumentHead invoice,
+            List<InvoiceDocumentLine> lines
+    ) {}
+
+    public record InvoiceDocumentHead(
+            UUID id, String invoiceNumber, String customerName, LocalDate issueDate, LocalDate dueDate,
+            String currency, String subtotalPesewas, String taxPesewas, String discountPesewas,
+            String totalPesewas, String paidAmountPesewas, String status, String notes
+    ) {}
+
+    public record InvoiceDocumentLine(
+            String description, BigDecimal quantity, String unitPricePesewas, int taxRateBps,
+            String discountPesewas, String totalPesewas
+    ) {}
+
     public record QuoteSummary(
             UUID id,
             UUID merchantId,
@@ -121,6 +138,11 @@ public class InvoiceAndQuoteService {
             String notes
     ) {}
 
+    // Both document item tables use numeric(12,4) (V23). These are storage representation
+    // limits, not business policy. Reject non-representable values before computing totals.
+    private static final int QUANTITY_PRECISION = 12;
+    private static final int QUANTITY_SCALE = 4;
+
     private static List<ComputedLine> validateAndComputeLines(List<InvoiceItemCommand> items) {
         if (items == null || items.isEmpty()) {
             throw ApiException.badRequest("invalid_argument", "At least one line item is required");
@@ -136,6 +158,11 @@ public class InvoiceAndQuoteService {
             BigDecimal qty = item.quantity() != null ? item.quantity() : BigDecimal.ONE;
             if (qty.signum() <= 0) {
                 throw ApiException.badRequest("invalid_argument", "Item quantity must be positive");
+            }
+            BigDecimal normalizedQty = qty.stripTrailingZeros();
+            long integerDigits = (long) normalizedQty.precision() - normalizedQty.scale();
+            if (normalizedQty.scale() > QUANTITY_SCALE || integerDigits > QUANTITY_PRECISION - QUANTITY_SCALE) {
+                throw ApiException.badRequest("invalid_argument", "Item quantity exceeds supported storage precision");
             }
             if (item.unitPricePesewas() <= 0) {
                 throw ApiException.badRequest("invalid_argument", "Item unit price must be positive");
@@ -481,7 +508,8 @@ public class InvoiceAndQuoteService {
         if (newPaid > inv.totalPesewas()) {
             long remaining = Math.max(0L, inv.totalPesewas() - inv.paidAmountPesewas());
             throw ApiException.conflict("invoice_overpayment",
-                    "Payment amount (" + paymentAmountPesewas + ") exceeds remaining balance (" + remaining + ")");
+                    "Payment of " + inv.currency() + " " + BigDecimal.valueOf(paymentAmountPesewas, 2).toPlainString()
+                    + " exceeds the remaining balance of " + inv.currency() + " " + BigDecimal.valueOf(remaining, 2).toPlainString());
         }
 
         String newStatus = newPaid == inv.totalPesewas() ? "PAID" : "PARTIALLY_PAID";
@@ -490,7 +518,7 @@ public class InvoiceAndQuoteService {
                 .params(newPaid, newStatus, invoiceId).update();
 
         // GL Posting for payment collection:
-        // Debit: Cash (1010) or Bank (1020) or MoMo Float (1030)
+        // Debit: Cash (1010) or Bank (1020) or mobile money Float (1030)
         // Credit: Accounts Receivable (1040)
         String cashCode = paymentMethodAccountCode != null ? paymentMethodAccountCode : "1020"; // default operating bank
         var cashAcc = glService.getAccountByCode(merchantId, cashCode);
@@ -567,6 +595,31 @@ public class InvoiceAndQuoteService {
 
         return new CreditNoteSummary(creditNoteId, merchantId, creditNoteNumber, invoiceId,
                 creditAmountPesewas, reason, "ISSUED");
+    }
+
+    /**
+     * Customer-facing invoice fields only. Omit contact data, internal tokens and fiscal credentials.
+     * Money is serialized as integer strings for exact browser printing even beyond the JS safe range.
+     */
+    @Transactional(readOnly = true)
+    public InvoiceDocument document(UUID merchantId, UUID invoiceId, String merchantName) {
+        var head = db.sql("""
+                SELECT id, invoice_number, customer_name, issue_date, due_date, currency,
+                       subtotal_pesewas::text AS subtotal_pesewas, tax_pesewas::text AS tax_pesewas,
+                       discount_pesewas::text AS discount_pesewas, total_pesewas::text AS total_pesewas,
+                       paid_amount_pesewas::text AS paid_amount_pesewas, status, notes
+                FROM merchant_invoice WHERE id = :invoice AND merchant_id = :merchant
+                """).param("invoice", invoiceId).param("merchant", merchantId).query(InvoiceDocumentHead.class)
+                .optional().orElseThrow(() -> ApiException.notFound("Invoice not found"));
+        var lines = db.sql("""
+                SELECT i.item_description AS description, i.quantity, i.unit_price_pesewas::text AS unit_price_pesewas,
+                       i.tax_rate_bps, i.discount_pesewas::text AS discount_pesewas,
+                       i.total_pesewas::text AS total_pesewas
+                FROM merchant_invoice_item i JOIN merchant_invoice d ON d.id = i.invoice_id
+                WHERE i.invoice_id = :invoice AND d.merchant_id = :merchant
+                ORDER BY i.item_description, i.id
+                """).param("invoice", invoiceId).param("merchant", merchantId).query(InvoiceDocumentLine.class).list();
+        return new InvoiceDocument(merchantName, head, lines);
     }
 
     public List<InvoiceSummary> listInvoices(UUID merchantId) {

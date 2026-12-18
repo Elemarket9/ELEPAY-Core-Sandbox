@@ -22,7 +22,13 @@ public class RailEndpoints {
     private final CustodianBankBackstopService custodianBackstop;
     private final DualControl dualControl;
     private final RailRegistry railRegistry;
-    private final long maxRouteAmount;
+    private com.elepay.common.SettingValues settings = com.elepay.common.SettingValues.DEFAULTS;
+
+    /** Business values (fees, limits) come from the console, never the environment. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setPlatformSettings(com.elepay.common.PlatformSettings platformSettings) {
+        this.settings = com.elepay.common.SettingValues.orDefaults(platformSettings);
+    }
     private final int maxCardholderNameLength;
 
     @org.springframework.beans.factory.annotation.Autowired
@@ -34,7 +40,6 @@ public class RailEndpoints {
             DualControl dualControl,
             @org.springframework.beans.factory.annotation.Autowired(required = false) CustodianBankBackstopService custodianBackstop,
             @org.springframework.beans.factory.annotation.Autowired(required = false) RailRegistry railRegistry,
-            @org.springframework.beans.factory.annotation.Value("${elepay.rails.routing.max-amount-pesewas:10000000000000}") long maxRouteAmount,
             @org.springframework.beans.factory.annotation.Value("${elepay.rails.card.max-cardholder-name-length:200}") int maxCardholderNameLength
     ) {
         this.binService = binService;
@@ -44,7 +49,6 @@ public class RailEndpoints {
         this.dualControl = dualControl;
         this.custodianBackstop = custodianBackstop;
         this.railRegistry = railRegistry;
-        this.maxRouteAmount = Math.max(1L, maxRouteAmount);
         this.maxCardholderNameLength = Math.max(1, maxCardholderNameLength);
     }
 
@@ -125,20 +129,28 @@ public class RailEndpoints {
     @GetMapping("/v1/rails/routes/select")
     public SmartPaymentRouter.SelectedRoute selectRoute(
             @RequestParam(defaultValue = "momo") String channel,
-            @RequestParam(defaultValue = "mtn") String network,
+            @RequestParam(defaultValue = "") String network,
             @RequestParam(defaultValue = "1000") long amount,
             @RequestParam(defaultValue = "GHS") String currency
     ) {
         if (amount <= 0) {
             throw com.elepay.common.ApiException.badRequest("invalid_amount", "Amount must be positive");
         }
-        if (amount > maxRouteAmount) {
+        if (amount > settings.getLong(RailSettings.ROUTE_MAX_AMOUNT)) {
             throw com.elepay.common.ApiException.badRequest("amount_too_large", "Amount exceeds maximum routable limit");
         }
         return router.selectRoute(channel, network, amount, currency);
     }
 
     // --- Network Health & Circuit Breaker (016) ---
+    @GetMapping("/v1/ops/rails/health")
+    public java.util.List<NetworkHealthDetector.RailHealth> monitoredRailHealth() {
+        Actor.current().requireOps();
+        var names = new java.util.TreeSet<>(health.recordedRails());
+        if (railRegistry != null) names.addAll(railRegistry.names());
+        return names.stream().map(health::getHealth).toList();
+    }
+
     @GetMapping("/v1/ops/rails/health/{rail}")
     public NetworkHealthDetector.RailHealth getHealth(@PathVariable String rail) {
         Actor.current().requireOps();
@@ -166,13 +178,13 @@ public class RailEndpoints {
     public CustodianBankBackstopService.CustodianSafeguardReport safeguardReport(
             @RequestParam(defaultValue = "GHS") String currency
     ) {
-        Actor.current().requireOps();
+        Actor.current().require(com.elepay.identity.Duty.VIEW_FINANCE);
         return custodianBackstop.verifyTrustSafeguarding(currency);
     }
 
     @GetMapping("/v1/ops/custodian/config")
     public CustodianBankBackstopService.TrustAccountConfig getCustodianConfig() {
-        Actor.current().requireOps();
+        Actor.current().require(com.elepay.identity.Duty.VIEW_FINANCE);
         return custodianBackstop.getPrimaryConfig();
     }
 

@@ -1,7 +1,17 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { api, newKey } from "./api";
+import { useApiQuery } from "./useApiQuery";
 import { config as appConfig } from "./config";
+import { AuditIntegrityPanel } from "./AuditIntegrityPanel";
 import { SecurityKeysPanel } from "./SecurityKeysPanel";
+import { PlatformSettings } from "./PlatformSettings";
+import { PaymentRoutes, describeRoute } from "./PaymentRoutes";
+import { CustomerSupport } from "./CustomerSupport";
+import { StaffRoles } from "./StaffRoles";
+import { Complaints } from "./Complaints";
+import { HelpEditor } from "./HelpCentre";
+import { Fraud } from "./Fraud";
+import { PaymentStops } from "./PaymentStops";
 import { formatMoney, parseMoney } from "./money";
 import { DeploymentCustodyBanner, MerchantCustodyPanel, TractionReportView } from "./pos/LaunchViews";
 import {
@@ -18,11 +28,13 @@ import {
   IconShieldCheck,
   IconSliders,
   IconUserCheck,
+  IconUsers,
+  IconCheckCircle,
   IconX,
 } from "./ui/Icons";
 
 interface Item { id: string; kind: string; severity: string; subject: string; details: string; createdAt: string }
-interface MerchantView { id: string; legalName: string; tradingName: string; kind: string; status: string }
+interface MerchantView { feeBps?: number; id: string; legalName: string; tradingName: string; kind: string; status: string }
 interface Integrity { accountsWithDrift: number; netByCurrency: Record<string, number>; unbalancedTransactions: number }
 
 export interface OpsPermissions {
@@ -37,7 +49,15 @@ interface OpsMe {
   roles: string[];
   primaryRole: string;
   permissions: OpsPermissions;
+  /** What the server lets this person do (identity/Duty.java). Screens and buttons follow it. */
+  duties: Duty[];
 }
+
+export type Duty =
+  | "COMPLAINTS" | "EDIT_HELP" | "VIEW_MERCHANT_MONEY"
+  | "SUPPORT" | "APPROVE_SUPPORT" | "OPEN_DISPUTES" | "RESOLVE_DISPUTES" | "ONBOARD" | "FINANCE" | "RISK"
+  | "CHANGE_ROUTES" | "RUN_PLATFORM" | "CHANGE_FINANCE_SETTINGS" | "CHANGE_RISK_SETTINGS" | "VIEW_MERCHANTS"
+  | "VIEW_FINANCE" | "VIEW_RISK" | "VIEW_BUSINESS" | "VIEW_TECHNICAL" | "ADMINISTER";
 
 interface PromptRequest {
   title: string;
@@ -52,37 +72,59 @@ function useOpsPrompt() {
 }
 
 const ALL_TABS = [
-  "Overview", "Merchant Controls", "Maker-Checker", "Kill Switches", "Custodian Trust",
-  "Onboarding", "Disputes", "Reconciliation", "Exceptions", "System Health", "Security"
+  "Overview", "Customer Support", "Complaints", "Merchant Controls", "Maker-Checker", "Kill Switches", "Fraud", "Customer KYC", "Custodian Trust",
+  "Onboarding", "Disputes", "Reconciliation", "Exceptions", "System Health", "Payment Routes", "Settings", "Help Centre", "Staff", "Security", "Audit Integrity"
 ] as const;
 export type OpsTab = (typeof ALL_TABS)[number];
 
 const TAB_ICONS: Record<OpsTab, ReactNode> = {
   Overview: <IconLayoutGrid size={15} />,
+  "Customer Support": <IconUsers size={15} />,
   "Merchant Controls": <IconSliders size={15} />,
   "Maker-Checker": <IconShieldCheck size={15} />,
   "Kill Switches": <IconPower size={15} />,
+  Fraud: <IconShieldAlert size={15} />,
+  "Customer KYC": <IconUsers size={15} />,
   "Custodian Trust": <IconLandmark size={15} />,
   Onboarding: <IconUserCheck size={15} />,
   Disputes: <IconShieldAlert size={15} />,
   Reconciliation: <IconArrowLeftRight size={15} />,
   Exceptions: <IconAlertTriangle size={15} />,
   "System Health": <IconActivity size={15} />,
+  "Payment Routes": <IconArrowLeftRight size={15} />,
+  Settings: <IconSliders size={15} />,
+  Complaints: <IconShieldAlert size={15} />,
+  "Help Centre": <IconSearch size={15} />,
+  Staff: <IconUserCheck size={15} />,
   Security: <IconKey size={15} />,
+  "Audit Integrity": <IconShieldCheck size={15} />,
 };
 
-export function visibleTabsFor(perms: OpsPermissions | null): OpsTab[] {
-  if (!perms) return [];
-  return ALL_TABS.filter((t) => {
-    if (t === "Overview" || t === "Merchant Controls" || t === "Exceptions" || t === "Disputes" || t === "System Health") return true;
-    if (t === "Maker-Checker") return perms.canApproveMakerChecker || perms.canFreezeRisk || perms.canManageFinance;
-    if (t === "Kill Switches") return perms.canFreezeRisk;
-    if (t === "Custodian Trust" || t === "Reconciliation") return perms.canManageFinance || perms.canApproveMakerChecker;
-    if (t === "Onboarding") return perms.canOnboardMerchants;
-    // Security keys are offered to ops_admin and finance_ops (the roles that move money or grant roles).
-    if (t === "Security") return perms.canManageFinance || perms.canApproveMakerChecker;
-    return true;
-  });
+/** The duties that open each screen; any one is enough. A screen not listed here is open to all staff. */
+const TAB_DUTIES: Partial<Record<OpsTab, Duty[]>> = {
+  "Customer Support": ["SUPPORT", "RISK"],
+  Complaints: ["COMPLAINTS", "SUPPORT", "VIEW_RISK"],
+  "Merchant Controls": ["VIEW_MERCHANTS"],
+  "Maker-Checker": ["VIEW_BUSINESS", "APPROVE_SUPPORT", "SUPPORT", "RESOLVE_DISPUTES", "CHANGE_ROUTES", "ONBOARD"],
+  "Kill Switches": ["RISK"],
+  Fraud: ["VIEW_RISK"],
+  "Customer KYC": ["RISK"],
+  "Custodian Trust": ["VIEW_FINANCE"],
+  Onboarding: ["ONBOARD"],
+  Disputes: ["VIEW_MERCHANTS"],
+  Reconciliation: ["VIEW_FINANCE"],
+  "Payment Routes": ["VIEW_TECHNICAL"],
+  Settings: ["VIEW_BUSINESS"],
+  "Help Centre": ["EDIT_HELP"],
+  Staff: ["ADMINISTER"],
+  // Offered to the roles that move money or grant access.
+  Security: ["CHANGE_FINANCE_SETTINGS", "ADMINISTER"],
+  "Audit Integrity": ["VIEW_RISK"],
+};
+
+export function visibleTabsFor(duties: Duty[] | null): OpsTab[] {
+  if (!duties) return [];
+  return ALL_TABS.filter((t) => TAB_DUTIES[t]?.some((d) => duties.includes(d)) ?? true);
 }
 
 /** Operations console: role-scoped controls, merchant overrides, maker-checker, kill switches, custodian trust, and reconciliation. */
@@ -91,8 +133,8 @@ export function OpsConsole() {
   const [me, setMe] = useState<OpsMe | null>(null);
   const [meLoading, setMeLoading] = useState<boolean>(true);
   const [meError, setMeError] = useState<string | null>(null);
-  const [globalFrozen, setGlobalFrozen] = useState<boolean>(false);
-  const [killSwitchError, setKillSwitchError] = useState<string | null>(null);
+  const switches = useApiQuery<KillSwitchStatus>("/v1/ops/kill-switch/status");
+  const globalFrozen = switches.data?.globalFrozen;
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
   const [promptReq, setPromptReq] = useState<PromptRequest | null>(null);
   const [promptInput, setPromptInput] = useState("");
@@ -111,13 +153,15 @@ export function OpsConsole() {
       .then((res) => { setMe(res); setMeError(null); })
       .catch((e) => { setMe(null); setMeError(e instanceof Error ? e.message : String(e)); })
       .finally(() => setMeLoading(false));
-
-    api<KillSwitchStatus>("/v1/ops/kill-switch/status")
-      .then((s) => { setGlobalFrozen(s.globalFrozen); setKillSwitchError(null); })
-      .catch((e) => setKillSwitchError(e instanceof Error ? e.message : String(e)));
   }, []);
 
-  const tabs = visibleTabsFor(me?.permissions ?? null);
+  function refreshSwitches() {
+    setBannerMsg(null);
+    switches.reload();
+  }
+
+  const tabs = visibleTabsFor(me?.duties ?? null);
+  const can = (duty: Duty) => me?.duties?.includes(duty) ?? false;
 
   async function quickEmergencyFreeze() {
     const rawReason = await askPrompt("Reason for emergency global payout freeze:");
@@ -134,7 +178,7 @@ export function OpsConsole() {
       const res = await api<Record<string, unknown>>("/v1/ops/kill-switch/global", {
         body: { frozen: true, reason },
       });
-      setGlobalFrozen(true);
+      switches.reload();
       setBannerMsg(formatDualControlOutcome(res, "Global payout freeze activated."));
     } catch (e) {
       setBannerError(e instanceof Error ? e.message : String(e));
@@ -172,7 +216,10 @@ export function OpsConsole() {
                       key={t}
                       type="button"
                       className={`sidebar-btn ${t === tab ? "active" : ""}`}
-                      onClick={() => setTab(t)}
+                      onClick={() => {
+                        if (t === "Kill Switches") refreshSwitches();
+                        setTab(t);
+                      }}
                     >
                       {TAB_ICONS[t]}
                       <span>{t}</span>
@@ -203,7 +250,12 @@ export function OpsConsole() {
                 )}
               </div>
 
-              {killSwitchError && <p className="notice error">Kill switch status error: {killSwitchError}</p>}
+              {switches.error && (
+                <p className="notice error" role="alert">
+                  Payout status unavailable. {switches.error}{" "}
+                  <button type="button" className="secondary small" onClick={refreshSwitches}>Retry</button>
+                </p>
+              )}
               {globalFrozen && (
                 <div className="ops-freeze-banner" role="alert">
                   <IconAlertTriangle size={20} />
@@ -212,7 +264,7 @@ export function OpsConsole() {
                   </div>
                 </div>
               )}
-              <DeploymentCustodyBanner />
+              <DeploymentCustodyBanner isOpsAdmin={me.roles.includes("ops_admin")} isMainAdmin={me.roles.includes("main_admin") && me.roles.includes("ops_admin")} askReason={askPrompt} />
               {bannerError && <p className="notice error" role="alert">{bannerError}</p>}
               {bannerMsg && <p className="notice ok">{bannerMsg}</p>}
 
@@ -220,27 +272,49 @@ export function OpsConsole() {
                 <>
                   {tab === "Overview" && (
                     <>
-                      <Overview canManageFinance={me.permissions.canManageFinance ?? false} />
-                      <div style={{ marginTop: "1.25rem" }}>
-                        <TractionReportView platform />
-                      </div>
+                      <Overview canManageFinance={can("FINANCE")} canViewTechnical={can("VIEW_TECHNICAL")} />
+                      {can("VIEW_BUSINESS") && (
+                        <div style={{ marginTop: "1.25rem" }}>
+                          <TractionReportView platform />
+                        </div>
+                      )}
                     </>
                   )}
-                  {tab === "Merchant Controls" && <MerchantControls perms={me.permissions} isOpsAdmin={me.roles.includes("ops_admin")} />}
-                  {tab === "Maker-Checker" && <MakerChecker canApprove={me.permissions.canApproveMakerChecker ?? false} />}
-                  {tab === "Kill Switches" && <KillSwitches />}
+                  {tab === "Customer Support" && <CustomerSupport canSupport={can("SUPPORT")} canFreeze={can("RISK")} describeOutcome={formatDualControlOutcome} />}
+                  {tab === "Complaints" && <Complaints canDecide={can("COMPLAINTS")} ask={askPrompt} />}
+                  {tab === "Help Centre" && <HelpEditor canEdit={can("EDIT_HELP")} />}
+                  {tab === "Staff" && <StaffRoles isMainAdmin={me.roles.includes("main_admin") && me.roles.includes("ops_admin")} />}
+                  {tab === "Merchant Controls" && <MerchantControls perms={me.permissions} canSeeMoney={can("VIEW_MERCHANT_MONEY")} isOpsAdmin={me.roles.includes("ops_admin")} isMainAdmin={me.roles.includes("main_admin") && me.roles.includes("ops_admin")} />}
+                  {tab === "Maker-Checker" && <MakerChecker canApprove={me.permissions.canApproveMakerChecker ?? false} canApproveSupport={can("APPROVE_SUPPORT")} onReviewed={refreshSwitches} />}
+                  {tab === "Kill Switches" && <KillSwitches status={switches.data} loading={switches.loading} refresh={refreshSwitches} />}
+                  {tab === "Fraud" && <Fraud canJudge={can("RISK")} />}
+                  {tab === "Customer KYC" && <CustomerKyc />}
                   {tab === "Custodian Trust" && <CustodianTrust canManageFinance={me.permissions.canManageFinance ?? false} />}
                   {tab === "System Health" && <SystemHealth />}
                   {tab === "Exceptions" && <Exceptions />}
                   {tab === "Onboarding" && <Onboarding />}
                   {tab === "Disputes" && (
                     <Disputes
-                      canOpen={me.permissions.canManageSupport ?? false}
-                      canResolve={me.permissions.canManageFinance ?? false}
+                      canOpen={can("OPEN_DISPUTES")}
+                      canResolve={can("RESOLVE_DISPUTES")}
                     />
                   )}
                   {tab === "Reconciliation" && <Reconciliation />}
+                  {tab === "Payment Routes" && (
+                    <PaymentRoutes
+                      canPropose={can("CHANGE_ROUTES")}
+                      canApprove={me.permissions.canApproveMakerChecker ?? false}
+                      me={me.subject}
+                    />
+                  )}
+                  {tab === "Settings" && (
+                    <PlatformSettings
+                      canApprove={me.permissions.canApproveMakerChecker ?? false}
+                      me={me.subject}
+                    />
+                  )}
                   {tab === "Security" && <SecurityKeysPanel adminTools={me.roles.includes("ops_admin")} />}
+                  {tab === "Audit Integrity" && can("VIEW_RISK") && <AuditIntegrityPanel canCreate={can("RISK")} />}
                 </>
               )}
             </section>
@@ -297,8 +371,6 @@ interface RailHealth {
   averageLatencyMs: number;
 }
 
-const MONITORED_RAILS = ["mtn", "telecel", "airteltigo", "ghqr", "card"] as const;
-
 function SystemHealth() {
   const [rails, setRails] = useState<RailHealth[]>([]);
   const [loading, setLoading] = useState(true);
@@ -308,22 +380,10 @@ function SystemHealth() {
     setLoading(true);
     setError(null);
     try {
-      const settled = await Promise.allSettled(
-        MONITORED_RAILS.map((r) => api<RailHealth>(`/v1/ops/rails/health/${r}`)),
-      );
-      const okRails: RailHealth[] = [];
-      const failedRails: string[] = [];
-      settled.forEach((res, idx) => {
-        if (res.status === "fulfilled") {
-          okRails.push(res.value);
-        } else {
-          failedRails.push(`${MONITORED_RAILS[idx].toUpperCase()}: ${res.reason instanceof Error ? res.reason.message : String(res.reason)}`);
-        }
-      });
-      setRails(okRails);
-      if (failedRails.length > 0) {
-        setError(`Rail telemetry errors — ${failedRails.join(" · ")}`);
-      }
+      setRails(await api<RailHealth[]>("/v1/ops/rails/health"));
+    } catch (err) {
+      setRails([]);
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
@@ -345,6 +405,7 @@ function SystemHealth() {
         </button>
       </div>
       {error && <p className="notice error" role="alert">{error}</p>}
+      {!loading && !error && rails.length === 0 && <p>No payment rails registered or recorded.</p>}
       <div className="table-wrap" style={{ margin: 0 }}>
         <table className="grid">
           <thead>
@@ -396,35 +457,23 @@ interface OpenRailTx {
   createdAt: string;
 }
 
-function Overview({ canManageFinance }: { canManageFinance: boolean }) {
-  const [o, setO] = useState<Record<string, number> | null>(null);
-  const [integrity, setIntegrity] = useState<Integrity | null>(null);
-  const [openRails, setOpenRails] = useState<OpenRailTx[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+export function Overview({ canManageFinance, canViewTechnical }: { canManageFinance: boolean; canViewTechnical: boolean }) {
+  const overview = useApiQuery<Record<string, number>>("/v1/ops/overview");
+  const ledger = useApiQuery<Integrity>(canViewTechnical ? "/v1/ops/ledger/integrity" : null);
+  const rails = useApiQuery<OpenRailTx[]>(canViewTechnical ? "/v1/ops/rails/open" : null);
+  const o = overview.data;
+  const integrity = ledger.data;
+  const openRails = rails.data;
+  const loading = overview.loading || ledger.loading || rails.loading;
   const [error, setError] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
-  const [busy, setBusy] = useState<boolean>(false);
+  const [busy, setBusy] = useState(false);
 
-  const load = async () => {
-    setLoading(true);
-    try {
-      const [overviewData, integrityData, openRailData] = await Promise.all([
-        api<Record<string, number>>("/v1/ops/overview"),
-        api<Integrity>("/v1/ops/ledger/integrity"),
-        api<OpenRailTx[]>("/v1/ops/rails/open").catch(() => [] as OpenRailTx[]),
-      ]);
-      setO(overviewData);
-      setIntegrity(integrityData);
-      setOpenRails(openRailData);
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => { void load(); }, []);
+  function refresh() {
+    overview.reload();
+    ledger.reload();
+    rails.reload();
+  }
 
   const runAction = async (path: string, body: unknown, okMessage: string) => {
     setBusy(true);
@@ -434,7 +483,7 @@ function Overview({ canManageFinance }: { canManageFinance: boolean }) {
       const res = await api<Record<string, unknown>>(path, body === undefined ? { method: "POST" } : { body });
       const resolved = typeof res?.resolved === "number" ? ` (${res.resolved} resolved)` : "";
       setMsg(`${okMessage}${resolved}`);
-      await load();
+      refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -452,14 +501,15 @@ function Overview({ canManageFinance }: { canManageFinance: boolean }) {
     <>
       {error && <p className="notice error" role="alert">{error}</p>}
       {msg && <p className="notice ok">{msg}</p>}
-      {loading && !o && <p className="muted">Loading overview…</p>}
+      {overview.error && <p className="notice error" role="alert">Could not load the overview. {overview.error}</p>}
+      {overview.loading && <p className="muted">Loading overview…</p>}
       {o && (
         <div className="kpi-grid">
-          <div className="kpi-card primary">
+          {o.paid_24h !== undefined && <div className="kpi-card primary">
             <div className="kpi-label">Paid Last 24h</div>
             <div className="kpi-value">{formatMoney(Number(o.paid_24h))}</div>
             <div className="kpi-meta">{o.checkouts_24h} completed checkouts</div>
-          </div>
+          </div>}
           <div className="kpi-card">
             <div className="kpi-label">Open Exceptions</div>
             <div className="kpi-value">{o.open_items}</div>
@@ -482,6 +532,8 @@ function Overview({ canManageFinance }: { canManageFinance: boolean }) {
           </div>
         </div>
       )}
+      {ledger.error && <p className="notice error" role="alert">Ledger integrity unavailable. {ledger.error}</p>}
+      {ledger.loading && <p className="muted">Checking ledger integrity…</p>}
       {integrity && (
         <div className={ledgerHealthy ? "notice ok" : "notice warn"}>
           <strong>{ledgerHealthy ? "Ledger Integrity Verified" : "Ledger Integrity Alert"}</strong>
@@ -507,13 +559,15 @@ function Overview({ canManageFinance }: { canManageFinance: boolean }) {
         </div>
       )}
 
-      <div className="panel" style={{ marginTop: "1rem" }}>
+      {canViewTechnical && <div className="panel" style={{ marginTop: "1rem" }}>
         <div className="flex-between" style={{ marginBottom: "0.65rem" }}>
-          <h3 style={{ margin: 0 }}>Open / Stuck Rail Transactions ({openRails.length})</h3>
-          <button type="button" className="secondary small" disabled={loading} onClick={() => void load()}>
+          <h3 style={{ margin: 0 }}>Open / Stuck Rail Transactions{openRails && ` (${openRails.length})`}</h3>
+          <button type="button" className="secondary small" disabled={loading || busy} onClick={refresh}>
             Refresh
           </button>
         </div>
+        {rails.loading && <p className="muted">Loading rail transactions…</p>}
+        {rails.error && <p className="notice error" role="alert">Open rail transactions unavailable. {rails.error}</p>}
         <div className="table-wrap" style={{ margin: 0 }}>
           <table className="grid">
             <thead>
@@ -528,24 +582,35 @@ function Overview({ canManageFinance }: { canManageFinance: boolean }) {
               </tr>
             </thead>
             <tbody>
-              {openRails.map((tx) => (
+              {openRails?.map((tx) => (
                 <tr key={tx.id}>
                   <td><strong>{tx.rail.toUpperCase()}</strong></td>
                   <td className="small">{tx.direction}</td>
                   <td className="mono small">{tx.reference}</td>
                   <td className="mono small">{tx.msisdn ?? "—"}</td>
                   <td className="num mono">{formatMoney(tx.amount, tx.currency)}</td>
-                  <td><span className={`tag ${tx.status === "unknown" ? "failed" : "pending"}`}>{tx.status}</span></td>
-                  <td className="small muted">{tx.failureReason ?? "Awaiting customer approval / rail confirmation"}</td>
+                  <td><span className={`tag ${tx.status === "unknown" || tx.status === "mismatch" ? "failed" : "pending"}`}>{tx.status}</span></td>
+                  <td className="small muted">
+                    {tx.failureReason ?? "Awaiting customer approval / rail confirmation"}
+                    {tx.status === "mismatch" && canManageFinance && (
+                      <>
+                        {" "}
+                        <button type="button" className="secondary small" disabled={busy}
+                          onClick={() => void runAction(`/v1/ops/rails/${encodeURIComponent(tx.reference)}/recheck`, undefined, `Rechecked ${tx.reference} with the rail`)}>
+                          Recheck with rail
+                        </button>
+                      </>
+                    )}
+                  </td>
                 </tr>
               ))}
-              {openRails.length === 0 && (
+              {openRails?.length === 0 && (
                 <tr><td colSpan={7} className="muted" style={{ textAlign: "center", padding: "1.25rem" }}>No open or stuck rail transactions.</td></tr>
               )}
             </tbody>
           </table>
         </div>
-      </div>
+      </div>}
     </>
   );
 }
@@ -621,7 +686,7 @@ function Exceptions() {
                 </td>
               </tr>
             ))}
-            {!loading && items.length === 0 && (
+            {!loading && !error && items.length === 0 && (
               <tr><td colSpan={6} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>No open exceptions.</td></tr>
             )}
           </tbody>
@@ -660,7 +725,7 @@ function Onboarding() {
   async function review(m: MerchantView, decision: "approve" | "reject") {
     let feeBps: number | undefined;
     if (decision === "approve") {
-      const rawFee = await askPrompt("Agreed fee in basis points (100 = 1%)", "100");
+      const rawFee = await askPrompt("Agreed fee in basis points (100 = 1%)", m.feeBps == null ? "" : String(m.feeBps));
       if (rawFee === null) return;
       const trimmed = rawFee.trim();
       if (!trimmed) {
@@ -668,8 +733,8 @@ function Onboarding() {
         return;
       }
       feeBps = Number(trimmed);
-      if (!Number.isFinite(feeBps) || feeBps < 0 || !Number.isInteger(feeBps)) {
-        setError("Fee must be a non-negative integer in basis points.");
+      if (!/^\d+$/.test(trimmed) || feeBps > 10000) {
+        setError("Enter a whole number from 0 to 10,000 basis points.");
         return;
       }
     }
@@ -714,13 +779,97 @@ function Onboarding() {
                 </tr>
               );
             })}
-            {!loading && merchants.length === 0 && (
+            {!loading && !error && merchants.length === 0 && (
               <tr><td colSpan={5} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>No merchants found for onboarding review.</td></tr>
             )}
           </tbody>
         </table>
       </div>
     </>
+  );
+}
+
+// -------------------------------------------------------------------------------------------------
+// Customer KYC
+// -------------------------------------------------------------------------------------------------
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Proposes a wallet KYC tier change; a different operations administrator approves it in Maker-Checker. */
+function CustomerKyc() {
+  const [customerId, setCustomerId] = useState("");
+  const [tier, setTier] = useState("");
+  const [tiers, setTiers] = useState<Array<{tier: number; maxBalance: number; dailyLimit: number; monthlyLimit: number}>>([]);
+  const [evidence, setEvidence] = useState("");
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    void api<typeof tiers>("/v1/ops/customers/kyc-limits").then(setTiers)
+      .catch(() => setError("Unable to load KYC limits. Refresh before proposing a change."));
+  }, []);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setMsg(null);
+    const id = customerId.trim();
+    if (!UUID_PATTERN.test(id)) {
+      setError("Enter the customer's wallet ID.");
+      return;
+    }
+    if (!evidence.trim() || !reason.trim()) {
+      setError("Evidence and reason are both required.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api<Record<string, unknown>>(`/v1/ops/customers/${id}/kyc-tier`, {
+        method: "PUT",
+        body: { tier: Number(tier), evidence: evidence.trim(), reason: reason.trim() },
+      });
+      setMsg(formatDualControlOutcome(res, `Wallet moved to Tier ${tier}.`));
+      setEvidence("");
+      setReason("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="panel">
+      <h2>Change a wallet's KYC tier</h2>
+      <p className="muted small">
+        A different operations administrator must approve the change.
+      </p>
+      {tiers.map(t => <p className="small" key={t.tier}>
+        Tier {t.tier} · Balance {formatMoney(t.maxBalance)} · Daily {formatMoney(t.dailyLimit)} · Monthly {formatMoney(t.monthlyLimit)}
+      </p>)}
+      {error && <p className="notice error" role="alert">{error}</p>}
+      {msg && <p className="notice ok">{msg}</p>}
+      <form onSubmit={(e) => void submit(e)} className="stack">
+        <label>Customer wallet ID
+          <input value={customerId} onChange={(e) => setCustomerId(e.target.value)} placeholder="UUID" />
+        </label>
+        <label>New tier
+          <select required value={tier} onChange={(e) => setTier(e.target.value)}>
+            <option value="">Select a tier</option>
+            {tiers.map(t => <option key={t.tier} value={t.tier}>Tier {t.tier}</option>)}
+          </select>
+        </label>
+        <label>Evidence (e.g. Ghana Card number and how it was checked)
+          <input value={evidence} maxLength={500} onChange={(e) => setEvidence(e.target.value)} />
+        </label>
+        <label>Reason
+          <input value={reason} maxLength={500} onChange={(e) => setReason(e.target.value)} />
+        </label>
+        <button type="submit" disabled={busy || !tier}>{busy ? "Submitting…" : "Propose tier change"}</button>
+      </form>
+    </section>
   );
 }
 
@@ -771,7 +920,7 @@ function Disputes({ canOpen, canResolve }: { canOpen: boolean; canResolve: boole
     setError(null);
     const amount = parseMoney(form.amount);
     const line = Number(form.line);
-    if (!form.checkout.trim() || !amount || amount <= 0 || !Number.isInteger(line) || line < 0 || !form.reason.trim()) {
+    if (!form.checkout.trim() || !amount || amount <= 0 || !/^\d+$/.test(form.line.trim()) || line > 2147483647 || !form.reason.trim()) {
       setError(`Enter a checkout reference, non-negative allocation line, valid ${appConfig.defaultCurrencySymbol} amount, and reason.`);
       return;
     }
@@ -817,7 +966,7 @@ function Disputes({ canOpen, canResolve }: { canOpen: boolean; canResolve: boole
   return (
     <>
       <div className="flex-between" style={{ marginBottom: "0.75rem" }}>
-        <span className="small muted">{rows.length} open dispute{rows.length === 1 ? "" : "s"}</span>
+        <span className="small muted">{!loading && !error ? `${rows.length} open dispute${rows.length === 1 ? "" : "s"}` : "Disputes"}</span>
         {canOpen && (
           <button type="button" className="small" onClick={() => setOpening(!opening)}>
             {opening ? "Close Form" : "+ Open Dispute"}
@@ -831,9 +980,9 @@ function Disputes({ canOpen, canResolve }: { canOpen: boolean; canResolve: boole
             <label>Checkout Reference<input className="mono" value={form.checkout} onChange={(e) => setForm({ ...form, checkout: e.target.value })} placeholder="chk_..." required /></label>
             <label>Allocation Line #<input inputMode="numeric" value={form.line} onChange={(e) => setForm({ ...form, line: e.target.value })} required /></label>
             <label>Disputed Amount ({appConfig.defaultCurrencySymbol})<input className="mono" inputMode="decimal" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} placeholder="50.00" required /></label>
-            <label>Bank / MTN Case Ref (optional)<input className="mono" value={form.caseReference} onChange={(e) => setForm({ ...form, caseReference: e.target.value })} placeholder="MML-CASE-001" /></label>
+            <label>Provider Case Ref (optional)<input className="mono" value={form.caseReference} maxLength={100} onChange={(e) => setForm({ ...form, caseReference: e.target.value })} placeholder="CASE-001" /></label>
           </div>
-          <label>Reason<input value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} placeholder="Customer reported unauthorized debit or non-delivery" required /></label>
+          <label>Reason<input value={form.reason} maxLength={500} onChange={(e) => setForm({ ...form, reason: e.target.value })} placeholder="Customer reported unauthorized debit or non-delivery" required /></label>
           <button type="submit" disabled={submittingOpen}>{submittingOpen ? "Opening…" : "Open Dispute"}</button>
         </form>
       )}
@@ -866,7 +1015,7 @@ function Disputes({ canOpen, canResolve }: { canOpen: boolean; canResolve: boole
                 </tr>
               );
             })}
-            {!loading && rows.length === 0 && (
+            {!loading && !error && rows.length === 0 && (
               <tr><td colSpan={5} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>No open disputes.</td></tr>
             )}
           </tbody>
@@ -928,6 +1077,7 @@ interface MakerCheckerProposal {
   resourceType: string;
   resourceId: string;
   merchantId: string | null;
+  payload?: Record<string, unknown> | null;
   reason: string | null;
   status: string;
   proposedBy: string;
@@ -951,34 +1101,24 @@ export const ACTION_LABELS: Record<string, string> = {
   SETTLEMENT_RULE_CHANGE: "Settlement Rule Change",
   DESTINATION_OPS_VERIFY: "Destination Ops Verification",
   VELOCITY_CEILING_CHANGE: "Velocity Ceiling Change",
-  PHONE_CHANGE: "Phone Number Change",
+  PHONE_CHANGE: "Phone Number Change or PIN Reset",
   REVENUE_SWEEP: "Platform Earned-Revenue Sweep",
+  OPERATING_ACCOUNT_REGISTER: "Operating Bank Account Registration",
+  KYC_TIER_CHANGE: "Customer KYC Tier Change",
+  PLATFORM_SETTING_CHANGE: "Business Setting Change",
+  PAYMENT_ROUTE_CHANGE: "Payment Route Change",
+  FRAUD_MODEL_CHANGE: "Switch On Fraud Model",
 };
 
-function MakerChecker({ canApprove }: { canApprove: boolean }) {
+function MakerChecker({ canApprove, canApproveSupport, onReviewed }: { canApprove: boolean; canApproveSupport: boolean; onReviewed: () => void }) {
   const askPrompt = useOpsPrompt();
-  const [proposals, setProposals] = useState<MakerCheckerProposal[]>([]);
-  const [statusFilter, setStatusFilter] = useState<string>("PENDING");
-  const [loading, setLoading] = useState<boolean>(true);
+  const [statusFilter, setStatusFilter] = useState("PENDING");
+  const q = statusFilter === "ALL" ? "" : `?status=${encodeURIComponent(statusFilter)}`;
+  const queue = useApiQuery<MakerCheckerProposal[]>(`/v1/ops/maker-checker/proposals${q}`);
+  const proposals = queue.data;
   const [busyId, setBusyId] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-
-  const load = async () => {
-    setLoading(true);
-    const q = statusFilter === "ALL" ? "" : `?status=${encodeURIComponent(statusFilter)}`;
-    try {
-      const res = await api<MakerCheckerProposal[]>(`/v1/ops/maker-checker/proposals${q}`);
-      setProposals(res);
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => { void load(); }, [statusFilter]);
 
   async function review(id: string, action: "approve" | "reject") {
     const rawNote = await askPrompt(action === "approve" ? "Approval note (optional)" : "Rejection reason");
@@ -996,7 +1136,8 @@ function MakerChecker({ canApprove }: { canApprove: boolean }) {
         body: { note },
       });
       setMsg(`Proposal ${res.id} ${res.status.toLowerCase()}.`);
-      await load();
+      queue.reload();
+      if (res.actionType === "KILL_SWITCH_CHANGE") onReviewed();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1012,7 +1153,8 @@ function MakerChecker({ canApprove }: { canApprove: boolean }) {
             <strong style={{ fontSize: "0.92rem" }}>Dual-Control Approval Queue</strong>
             <div className="small muted">Sensitive actions require a second independent ops_admin approval.</div>
           </div>
-          <select aria-label="Filter proposal status" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} style={{ width: "auto", margin: 0 }}>
+          <button className="small secondary" type="button" disabled={queue.loading || busyId !== null} onClick={queue.reload}>Refresh</button>
+          <select aria-label="Filter proposal status" value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setError(null); setMsg(null); }} style={{ width: "auto", margin: 0 }}>
             <option value="PENDING">Pending</option>
             <option value="APPROVED">Approved</option>
             <option value="REJECTED">Rejected</option>
@@ -1021,10 +1163,17 @@ function MakerChecker({ canApprove }: { canApprove: boolean }) {
         </div>
       </div>
 
-      {!canApprove && <p className="notice warn">View-only: Only an Operations Administrator (ops_admin) can approve dual-control proposals.</p>}
+      {!canApprove && (
+        <p className="notice">
+          {canApproveSupport
+            ? "You approve phone changes and PIN resets asked for by someone else. Other requests go to an administrator."
+            : "You can follow requests here. An administrator approves them."}
+        </p>
+      )}
       {error && <p className="notice error" role="alert">{error}</p>}
       {msg && <p className="notice ok">{msg}</p>}
-      {loading && proposals.length === 0 && <p className="muted">Loading proposals…</p>}
+      {queue.error && <p className="notice error" role="alert">Could not load proposals. {queue.error}</p>}
+      {queue.loading && <p className="muted">Loading proposals…</p>}
 
       <div className="table-wrap">
         <table className="grid">
@@ -1032,19 +1181,25 @@ function MakerChecker({ canApprove }: { canApprove: boolean }) {
             <tr><th>Action</th><th>Resource</th><th>Reason</th><th>Proposed By</th><th>Status</th><th>Actions</th></tr>
           </thead>
           <tbody>
-            {proposals.map((p) => (
+            {proposals?.map((p) => (
               <tr key={p.id}>
                 <td className="small"><strong>{ACTION_LABELS[p.actionType] ?? p.actionType}</strong></td>
-                <td className="mono small">{p.resourceType}:{p.resourceId}</td>
+                <td className="mono small">
+                  {p.resourceType}:{p.resourceId}
+                  {p.actionType === "PHONE_CHANGE" && p.payload && (
+                    <div><strong>{p.payload.resetUssdPin ? "Reset USSD PIN" : `New number ${String(p.payload.phone)}`}</strong></div>
+                  )}
+                  {p.actionType === "PAYMENT_ROUTE_CHANGE" && p.payload && <div><strong>{describeRoute(p.payload)}</strong></div>}
+                </td>
                 <td className="small">{p.reason ?? "—"}</td>
                 <td className="small">{p.proposedBy}</td>
                 <td><span className={`tag ${p.status === "APPROVED" ? "active" : p.status === "PENDING" ? "pending" : "failed"}`}>{p.status}</span></td>
                 <td className="num" style={{ whiteSpace: "nowrap" }}>
                   {p.status === "PENDING" ? (
-                    canApprove ? (
+                    canApprove || (canApproveSupport && p.actionType === "PHONE_CHANGE") ? (
                       <>
-                        <button className="small" disabled={busyId === p.id} onClick={() => void review(p.id, "approve")}>Approve</button>
-                        <button className="small secondary" disabled={busyId === p.id} onClick={() => void review(p.id, "reject")}>Reject</button>
+                        <button className="small" disabled={busyId !== null} onClick={() => void review(p.id, "approve")}>Approve</button>
+                        <button className="small secondary" disabled={busyId !== null} onClick={() => void review(p.id, "reject")}>Reject</button>
                       </>
                     ) : (
                       <span className="small muted">Awaiting ops_admin</span>
@@ -1055,7 +1210,7 @@ function MakerChecker({ canApprove }: { canApprove: boolean }) {
                 </td>
               </tr>
             ))}
-            {!loading && proposals.length === 0 && (
+            {proposals?.length === 0 && (
               <tr><td colSpan={6} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>No maker-checker proposals found.</td></tr>
             )}
           </tbody>
@@ -1077,10 +1232,10 @@ export interface ModuleSwitchRow {
 
 const PAYMENT_SWITCHES: Record<string, [string, string]> = {
   "card-payments": ["Card payments", "New card payments and card tokenisation (online checkout and in-store)."],
-  "mtn-collections": ["MTN MoMo payments in", "Customers paying by MTN Mobile Money."],
-  "mtn-payouts": ["MTN MoMo payouts", "Paying merchants and customers out to MTN Mobile Money."],
-  "pos-elepay-tenders": ["ELEPAY payments at the till", "MoMo push, GhQR, card and tap-to-pay processed by ELEPAY at POS tills. Needs a payments licence; cash is always allowed."],
-  "pos-recorded-tenders": ["Non-cash records at the till", "Recording payments the restaurant receives directly: its own MoMo number, card machine or POS, and bank transfers."],
+  "mtn-collections": ["Mobile money payments in", "Customers paying by mobile money."],
+  "mtn-payouts": ["Mobile money payouts", "Paying merchants and customers out to mobile money."],
+  "pos-elepay-tenders": ["ELEPAY payments at the till", "Mobile money prompts, GhQR, card and tap-to-pay processed by ELEPAY at POS tills. Needs a payments licence; cash is always allowed."],
+  "pos-recorded-tenders": ["Non-cash records at the till", "Recording payments the restaurant receives directly: its own mobile money number, card machine or POS, and bank transfers."],
 };
 
 const FEATURE_SWITCHES: Record<string, [string, string]> = {
@@ -1123,30 +1278,17 @@ interface KillSwitchStatus {
   modules: Record<string, boolean>;
 }
 
-function KillSwitches() {
-  const [status, setStatus] = useState<KillSwitchStatus | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+function KillSwitches({ status, loading, refresh }: {
+  status: KillSwitchStatus | null;
+  loading: boolean;
+  refresh: () => void;
+}) {
   const [busy, setBusy] = useState<boolean>(false);
   const [merchantId, setMerchantId] = useState("");
   const [reason, setReason] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmOff, setConfirmOff] = useState<string | null>(null);
-
-  const load = async () => {
-    setLoading(true);
-    try {
-      const res = await api<KillSwitchStatus>("/v1/ops/kill-switch/status");
-      setStatus(res);
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => { void load(); }, []);
 
   async function toggleGlobal(frozen: boolean) {
     setBusy(true);
@@ -1157,7 +1299,7 @@ function KillSwitches() {
         body: { frozen, reason: reason.trim() || undefined },
       });
       setMsg(formatDualControlOutcome(res, frozen ? "Global payout freeze activated." : "Global payout freeze lifted."));
-      await load();
+      refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1179,7 +1321,7 @@ function KillSwitches() {
         body: { frozen, reason: reason.trim() || undefined },
       });
       setMsg(formatDualControlOutcome(res, `Merchant ${trimmed} ${frozen ? "frozen" : "unfrozen"}.`));
-      await load();
+      refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1196,7 +1338,7 @@ function KillSwitches() {
         body: { enabled, reason: reason.trim() || undefined },
       });
       setMsg(formatDualControlOutcome(res, `Module ${moduleKey} ${enabled ? "enabled" : "disabled"}.`));
-      await load();
+      refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1416,12 +1558,12 @@ function CustodianTrust({ canManageFinance }: { canManageFinance: boolean }) {
           <div className="kpi-grid">
             <div className="kpi-card primary">
               <div className="kpi-label">Total Trust Assets</div>
-              <div className="kpi-value">{formatMoney(report.totalTrustAssetsPesewas)}</div>
+              <div className="kpi-value">{formatMoney(report.totalTrustAssetsPesewas, report.currency)}</div>
               <div className="kpi-meta">Reconciled bank &amp; clearing</div>
             </div>
             <div className="kpi-card">
               <div className="kpi-label">Safeguarded Liabilities</div>
-              <div className="kpi-value">{formatMoney(report.totalSafeguardedLiabilitiesPesewas)}</div>
+              <div className="kpi-value">{formatMoney(report.totalSafeguardedLiabilitiesPesewas, report.currency)}</div>
               <div className="kpi-meta">Merchant escrow, available &amp; reserved</div>
             </div>
             <div className="kpi-card">
@@ -1430,7 +1572,7 @@ function CustodianTrust({ canManageFinance }: { canManageFinance: boolean }) {
               <div className="progress-bar" style={{ margin: "0.35rem 0" }}>
                 <div className={`progress-fill ${outflowPct >= 90 ? "danger" : outflowPct >= 75 ? "warn" : ""}`} style={{ width: `${outflowPct}%` }} />
               </div>
-              <div className="kpi-meta mono">{formatMoney(report.todayTotalOutflowPesewas)} / {formatMoney(report.dailyOutflowCapPesewas)}</div>
+              <div className="kpi-meta mono">{formatMoney(report.todayTotalOutflowPesewas, report.currency)} / {formatMoney(report.dailyOutflowCapPesewas, report.currency)}</div>
             </div>
             <div className="kpi-card">
               <div className="kpi-label">Rejected Outflows Today</div>
@@ -1454,11 +1596,11 @@ function CustodianTrust({ canManageFinance }: { canManageFinance: boolean }) {
             </div>
             <div className="ops-dl-item">
               <dt>Per-Payout Cap</dt>
-              <dd className="mono">{formatMoney(config.perPayoutCapPesewas)}</dd>
+              <dd className="mono">{formatMoney(config.perPayoutCapPesewas, config.currency)}</dd>
             </div>
             <div className="ops-dl-item">
               <dt>Min Reserve Floor</dt>
-              <dd className="mono">{formatMoney(config.minReserveFloorPesewas)}</dd>
+              <dd className="mono">{formatMoney(config.minReserveFloorPesewas, config.currency)}</dd>
             </div>
           </dl>
           {canManageFinance && <CustodianConfigEditor config={config} onUpdated={load} />}
@@ -1467,7 +1609,7 @@ function CustodianTrust({ canManageFinance }: { canManageFinance: boolean }) {
 
       <PlatformRevenueSweepPanel canManageFinance={canManageFinance} onSwept={load} />
 
-      <MtnCompliancePanel />
+      <TransactionExportPanel />
     </div>
   );
 }
@@ -1502,6 +1644,12 @@ interface RevenueSweepRow {
   approvedBy: string | null;
 }
 
+export function activeSweepAccounts<T extends Pick<OperatingAccountRow, "status" | "currency">>(
+  accounts: T[], currency: string,
+): T[] {
+  return accounts.filter((a) => a.status === "active" && a.currency.trim() === currency);
+}
+
 function PlatformRevenueSweepPanel({ canManageFinance, onSwept }: { canManageFinance: boolean; onSwept: () => Promise<void> }) {
   const [preview, setPreview] = useState<RevenueSweepPreview | null>(null);
   const [accounts, setAccounts] = useState<OperatingAccountRow[]>([]);
@@ -1521,10 +1669,16 @@ function PlatformRevenueSweepPanel({ canManageFinance, onSwept }: { canManageFin
         api<RevenueSweepRow[]>(`/v1/ops/revenue-sweeps?limit=${appConfig.opsRevenueSweepsLimit}`),
       ]);
       setPreview(p);
-      setAccounts(a);
+      const active = activeSweepAccounts(a, appConfig.defaultCurrency);
+      setAccounts(active);
       setSweeps(s);
-      if (!accountId && a.length > 0) setAccountId(a[0].id);
+      setAccountId((current) => active.some((row) => row.id === current) ? current : "");
+      setErr(null);
     } catch (e) {
+      setPreview(null);
+      setAccounts([]);
+      setAccountId("");
+      setSweeps([]);
       setErr(e instanceof Error ? e.message : String(e));
     }
   };
@@ -1536,12 +1690,16 @@ function PlatformRevenueSweepPanel({ canManageFinance, onSwept }: { canManageFin
     setMsg(null);
     setErr(null);
     const pesewas = parseMoney(amount);
-    if (!accountId) {
+    if (!accounts.some((a) => a.id === accountId)) {
       setErr("Select a verified ELEPAY operating bank account.");
       return;
     }
     if (!pesewas || pesewas <= 0) {
       setErr(`Enter a positive sweep amount in ${appConfig.defaultCurrencySymbol}.`);
+      return;
+    }
+    if (!preview || pesewas > preview.maxSweepablePesewas) {
+      setErr("Enter an amount within the current sweep limit.");
       return;
     }
     setBusy(true);
@@ -1600,7 +1758,7 @@ function PlatformRevenueSweepPanel({ canManageFinance, onSwept }: { canManageFin
               Operating Account
               <select value={accountId} onChange={(e) => setAccountId(e.target.value)}>
                 <option value="">-- Select operating account --</option>
-                {accounts.filter((a) => a.status === "active").map((a) => (
+                {accounts.map((a) => (
                   <option key={a.id} value={a.id}>
                     {a.bankCode} — {a.accountNumber} ({a.accountName})
                   </option>
@@ -1616,7 +1774,7 @@ function PlatformRevenueSweepPanel({ canManageFinance, onSwept }: { canManageFin
             Reason
             <input value={reason} onChange={(e) => setReason(e.target.value)} />
           </label>
-          <button type="submit" className="small" disabled={busy || !preview || preview.maxSweepablePesewas <= 0}>
+          <button type="submit" className="small" disabled={busy || !accountId || !preview || preview.maxSweepablePesewas <= 0}>
             {busy ? "Submitting…" : "Propose Revenue Sweep"}
           </button>
         </form>
@@ -1631,7 +1789,7 @@ function PlatformRevenueSweepPanel({ canManageFinance, onSwept }: { canManageFin
               {sweeps.map((s) => (
                 <tr key={s.id}>
                   <td className="mono small">{s.reference}</td>
-                  <td className="num mono">{formatMoney(s.amountPesewas)}</td>
+                  <td className="num mono">{formatMoney(s.amountPesewas, s.currency)}</td>
                   <td><span className={`tag ${s.status.toLowerCase()}`}>{s.status}</span></td>
                   <td className="small">{s.requestedBy}</td>
                   <td className="small">{s.approvedBy ?? "—"}</td>
@@ -1672,11 +1830,11 @@ function CustodianConfigEditor({ config, onUpdated }: { config: TrustAccountConf
     const mRes = parseMoney(minReserve);
     const bBal = bankBalance.trim() ? parseMoney(bankBalance) : null;
     if (dCap === null || pCap === null || mRes === null || (bankBalance.trim() && bBal === null)) {
-      setErr(`Enter valid ${appConfig.defaultCurrencySymbol} amounts for all cap/floor fields.`);
+      setErr(`Enter valid ${config.currency} amounts for all cap/floor fields.`);
       return;
     }
     if (dCap <= 0 || pCap <= 0) {
-      setErr(`Daily and per-payout caps must be greater than ${appConfig.defaultCurrencySymbol} 0.00 (use the Outflow Frozen toggle to halt payouts).`);
+      setErr(`Daily and per-payout caps must be greater than ${config.currency} 0.00 (use the Outflow Frozen toggle to halt payouts).`);
       return;
     }
     if (pCap > dCap) {
@@ -1716,10 +1874,10 @@ function CustodianConfigEditor({ config, onUpdated }: { config: TrustAccountConf
       {open && (
         <form onSubmit={(e) => void save(e)} style={{ marginTop: "0.75rem", paddingTop: "0.75rem", borderTop: "1px solid var(--line)" }}>
           <div className="grid-2">
-            <label>Daily Outflow Cap ({appConfig.defaultCurrencySymbol})<input className="mono" inputMode="decimal" value={dailyCap} onChange={(e) => setDailyCap(e.target.value)} required /></label>
-            <label>Per-Payout Cap ({appConfig.defaultCurrencySymbol})<input className="mono" inputMode="decimal" value={perPayoutCap} onChange={(e) => setPerPayoutCap(e.target.value)} required /></label>
-            <label>Min Reserve Floor ({appConfig.defaultCurrencySymbol})<input className="mono" inputMode="decimal" value={minReserve} onChange={(e) => setMinReserve(e.target.value)} required /></label>
-            <label>Reconciled Bank Balance ({appConfig.defaultCurrencySymbol}, optional)<input className="mono" inputMode="decimal" value={bankBalance} onChange={(e) => setBankBalance(e.target.value)} placeholder="Leave blank to keep" /></label>
+            <label>Daily Outflow Cap ({config.currency})<input className="mono" inputMode="decimal" value={dailyCap} onChange={(e) => setDailyCap(e.target.value)} required /></label>
+            <label>Per-Payout Cap ({config.currency})<input className="mono" inputMode="decimal" value={perPayoutCap} onChange={(e) => setPerPayoutCap(e.target.value)} required /></label>
+            <label>Min Reserve Floor ({config.currency})<input className="mono" inputMode="decimal" value={minReserve} onChange={(e) => setMinReserve(e.target.value)} required /></label>
+            <label>Reconciled Bank Balance ({config.currency}, optional)<input className="mono" inputMode="decimal" value={bankBalance} onChange={(e) => setBankBalance(e.target.value)} placeholder="Leave blank to keep" /></label>
           </div>
           <label className="choice" style={{ marginTop: "0.4rem" }}>
             <input type="checkbox" checked={outflowFrozen} onChange={(e) => setOutflowFrozen(e.target.checked)} />
@@ -1734,23 +1892,9 @@ function CustodianConfigEditor({ config, onUpdated }: { config: TrustAccountConf
   );
 }
 
-interface MtnBalanceResponse {
-  available: boolean;
-  availableBalancePesewas: number;
-  currency: string;
-  message: string;
-}
-
-interface MtnAccountValidationResponse {
-  checked: boolean;
-  active: boolean;
-  msisdn: string;
-  message: string;
-}
-
 interface MmlTransactionRow {
   transaction_id: string;
-  mtn_financial_id: string | null;
+  rail_financial_id: string | null;
   transaction_date_time: string;
   direction: string;
   amount_pesewas: number;
@@ -1767,62 +1911,21 @@ function csvSafeCell(v: unknown): string {
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
-function MtnCompliancePanel() {
-  const [balMsg, setBalMsg] = useState<string | null>(null);
-  const [msisdn, setMsisdn] = useState("");
-  const [valResult, setValResult] = useState<MtnAccountValidationResponse | null>(null);
+function TransactionExportPanel() {
+  const [rail, setRail] = useState("");
   const [exportMsg, setExportMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
-  async function checkBalance(direction: "charge" | "payout") {
-    setBusy(true);
-    setBalMsg(null);
-    try {
-      const res = await api<MtnBalanceResponse>(`/v1/ops/mtn/balance?direction=${direction}`);
-      setBalMsg(
-        res.available
-          ? `MTN ${direction === "charge" ? "Collection" : "Disbursement"} Float: ${formatMoney(res.availableBalancePesewas, res.currency)}`
-          : res.message,
-      );
-    } catch (e) {
-      setBalMsg(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function validateMsisdn(e: React.FormEvent) {
-    e.preventDefault();
-    if (!msisdn.trim()) return;
-    setBusy(true);
-    setValResult(null);
-    try {
-      const res = await api<MtnAccountValidationResponse>(
-        `/v1/ops/mtn/validate-account?direction=payout&msisdn=${encodeURIComponent(msisdn.trim())}`,
-      );
-      setValResult(res);
-    } catch (err) {
-      setValResult({
-        checked: false,
-        active: false,
-        msisdn: msisdn.trim(),
-        message: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setBusy(false);
-    }
-  }
 
   async function downloadMmlCsv() {
     setBusy(true);
     setExportMsg(null);
     try {
       const rows = await api<MmlTransactionRow[]>(
-        `/v1/ops/compliance/mml-transactions?days=${appConfig.opsMmlExportDays}&limit=${appConfig.opsMmlExportLimit}`,
+        `/v1/ops/compliance/rail-transactions?rail=${encodeURIComponent(rail)}&days=${appConfig.opsMmlExportDays}&limit=${appConfig.opsMmlExportLimit}`,
       );
       const header = [
         "Transaction ID",
-        "MTN Financial ID",
+        "Rail reference",
         "Transaction Date/Time",
         "Direction",
         `Transaction Amount (${appConfig.defaultCurrency})`,
@@ -1836,7 +1939,7 @@ function MtnCompliancePanel() {
         ...rows.map((r) =>
           [
             r.transaction_id,
-            r.mtn_financial_id ?? "",
+            r.rail_financial_id ?? "",
             r.transaction_date_time,
             r.direction,
             (Number(r.amount_pesewas) / 100).toFixed(2),
@@ -1853,12 +1956,12 @@ function MtnCompliancePanel() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `elepay_mml_aml_transactions_${new Date().toISOString().slice(0, 10)}.csv`;
+      a.download = `elepay_rail_transactions_${new Date().toISOString().slice(0, 10)}.csv`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-      setExportMsg(`Exported ${rows.length} MTN transactions in MML AML §6C format.`);
+      setExportMsg(`Exported ${rows.length} transactions.`);
     } catch (err) {
       setExportMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1868,41 +1971,14 @@ function MtnCompliancePanel() {
 
   return (
     <section className="panel" style={{ marginTop: "1rem" }}>
-      <h3>MTN Ghana Rail &amp; MML AML Compliance Tools</h3>
-      <p className="small muted">
-        Live MTN MoMo OpenAPI float checks, subscriber account validation (UAT Sheets 4–5), and MML AML §6C transaction extract.
-      </p>
-      <div className="flex-row" style={{ marginBottom: "0.75rem" }}>
-        <button type="button" className="secondary small" disabled={busy} onClick={() => void checkBalance("charge")}>
-          Check MTN Collection Float
-        </button>
-        <button type="button" className="secondary small" disabled={busy} onClick={() => void checkBalance("payout")}>
-          Check MTN Disbursement Float
-        </button>
-        <button type="button" className="small" disabled={busy} onClick={() => void downloadMmlCsv()}>
-          Export MML AML Transactions (CSV)
+      <h3>Transaction export</h3>
+      <label>Rail code<input value={rail} onChange={e => setRail(e.target.value.trim())} /></label>
+      <div>
+        <button type="button" className="small" disabled={busy || !rail} onClick={() => void downloadMmlCsv()}>
+          Export rail Transactions (CSV)
         </button>
       </div>
-      {balMsg && <p className="notice" style={{ marginTop: 0 }}>{balMsg}</p>}
-      {exportMsg && <p className="notice ok" style={{ marginTop: 0 }}>{exportMsg}</p>}
-
-      <form onSubmit={(e) => void validateMsisdn(e)} className="flex-row" style={{ marginTop: "0.75rem" }}>
-        <input
-          className="mono"
-          value={msisdn}
-          onChange={(e) => setMsisdn(e.target.value)}
-          placeholder="Validate MTN MSISDN (e.g. 0241234567)"
-          style={{ maxWidth: "280px", margin: 0 }}
-        />
-        <button type="submit" className="secondary small" style={{ margin: 0 }} disabled={busy}>
-          Validate Account
-        </button>
-      </form>
-      {valResult && (
-        <p className={`notice ${valResult.checked && valResult.active ? "ok" : "warn"}`} style={{ marginTop: "0.65rem" }}>
-          <strong className="mono">{valResult.msisdn}</strong> — {valResult.message}
-        </p>
-      )}
+      {exportMsg && <p className="notice">{exportMsg}</p>}
     </section>
   );
 }
@@ -1920,6 +1996,38 @@ interface MerchantSearchRow {
   fee_bps: number;
   frozen: boolean;
   freeze_reason: string | null;
+  kind?: string;
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  review_note?: string | null;
+  managed_by_marketplace?: string | null;
+}
+
+export interface ScreeningFlag { kind: string; status: string; detail: string | null; created_at: string }
+
+const SCREENING_LABELS: Record<string, string> = {
+  pep_case: "PEP case needs senior compliance review",
+  pep_match: "PEP match raised at onboarding",
+  pep_screening_failed: "Onboarding screening could not complete",
+};
+
+/** How a merchant came to be approved, in words an operator understands. */
+export function describeOnboarding(m: Pick<MerchantSearchRow, "status" | "reviewed_by" | "reviewed_at" | "managed_by_marketplace">): string {
+  const when = m.reviewed_at ? ` on ${new Date(m.reviewed_at).toLocaleDateString()}` : "";
+  if (m.reviewed_by?.startsWith("partner-attestation:")) {
+    return `Auto-onboarded by marketplace ${m.managed_by_marketplace ?? m.reviewed_by.slice("partner-attestation:".length)}${when}`;
+  }
+  if (m.reviewed_by) return `Reviewed by ${m.reviewed_by}${when}`;
+  if (m.status === "pending_review") {
+    return m.managed_by_marketplace
+      ? `Waiting for ${m.managed_by_marketplace} to attest, or for ops review`
+      : "Waiting for ops review";
+  }
+  return "Not reviewed";
+}
+
+export function screeningLabel(flag: ScreeningFlag): string {
+  return SCREENING_LABELS[flag.kind] ?? flag.kind.replace(/_/g, " ");
 }
 
 interface MerchantControlsData {
@@ -1927,46 +2035,30 @@ interface MerchantControlsData {
   balances: { bucket: string; currency: string; balance: number }[];
   apiKeys: { id: string; key_prefix: string; key_type: string; status: string; label: string | null; created_at: string }[];
   terminals: { id: string; serial_number: string; model: string; status: string }[];
+  screening?: ScreeningFlag[];
 }
 
-function MerchantControls({ perms, isOpsAdmin = false }: { perms: OpsPermissions | null; isOpsAdmin?: boolean }) {
+function MerchantControls({ perms, canSeeMoney = false, isOpsAdmin = false, isMainAdmin = false }: { perms: OpsPermissions | null; canSeeMoney?: boolean; isOpsAdmin?: boolean; isMainAdmin?: boolean }) {
   const askPrompt = useOpsPrompt();
   const [query, setQuery] = useState("");
-  const [results, setResults] = useState<MerchantSearchRow[]>([]);
-  const [searching, setSearching] = useState<boolean>(true);
-  const [selected, setSelected] = useState<MerchantControlsData | null>(null);
-  const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
-  const [busy, setBusy] = useState<boolean>(false);
+  const [submittedQuery, setSubmittedQuery] = useState("");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const list = useApiQuery<MerchantSearchRow[]>(`/v1/ops/merchants/search?q=${encodeURIComponent(submittedQuery)}`);
+  const detail = useApiQuery<MerchantControlsData>(selectedId ? `/v1/ops/merchants/${selectedId}/controls` : null);
+  const selected = detail.data;
+  const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const search = async (q: string) => {
-    setSearching(true);
-    try {
-      const res = await api<MerchantSearchRow[]>(`/v1/ops/merchants/search?q=${encodeURIComponent(q)}`);
-      setResults(res);
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setSearching(false);
-    }
-  };
+  function search(q: string) {
+    if (q.trim() === submittedQuery) list.reload();
+    else setSubmittedQuery(q.trim());
+  }
 
-  useEffect(() => { void search(""); }, []);
-
-  const openMerchant = async (id: string) => {
-    setLoadingDetail(true);
-    try {
-      const res = await api<MerchantControlsData>(`/v1/ops/merchants/${id}/controls`);
-      setSelected(res);
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoadingDetail(false);
-    }
-  };
+  function openMerchant(id: string) {
+    if (id === selectedId) detail.reload();
+    else setSelectedId(id);
+  }
 
   async function toggleFreeze(id: string, frozen: boolean) {
     const rawReason = await askPrompt(frozen ? "Reason for freezing merchant payouts:" : "Reason for unfreezing merchant payouts:");
@@ -1984,8 +2076,36 @@ function MerchantControls({ perms, isOpsAdmin = false }: { perms: OpsPermissions
         body: { frozen, reason },
       });
       setMsg(formatDualControlOutcome(res, frozen ? "Merchant payouts frozen." : "Merchant payouts unfrozen."));
-      await openMerchant(id);
-      await search(query);
+      detail.reload();
+      list.reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function changeStatus(id: string, decision: "approve" | "suspend", flags: ScreeningFlag[]) {
+    const warning = decision === "approve" && flags.length
+      ? ` It has ${flags.length} open screening flag(s); compliance should clear them first.`
+      : "";
+    const rawReason = await askPrompt(decision === "approve"
+      ? `Reason for reinstating this merchant.${warning} A second approver must confirm.`
+      : "Reason for suspending this merchant. A second approver must confirm.");
+    if (rawReason === null) return;
+    const note = rawReason.trim();
+    if (!note) {
+      setError("A non-empty reason is required.");
+      return;
+    }
+    setBusy(true);
+    setMsg(null);
+    setError(null);
+    try {
+      const res = await api<Record<string, unknown>>(`/v1/ops/merchants/${id}/review`, { body: { decision, note } });
+      setMsg(formatDualControlOutcome(res, decision === "approve" ? "Merchant reinstated." : "Merchant suspended."));
+      openMerchant(id);
+      search(query);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -2009,7 +2129,7 @@ function MerchantControls({ perms, isOpsAdmin = false }: { perms: OpsPermissions
       setMsg(res.status === "ALREADY_REVOKED" || res.revoked === false
         ? `API key ${keyId} was already revoked.`
         : `API key ${keyId} revoked immediately.`);
-      await openMerchant(merchantId);
+      openMerchant(merchantId);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -2026,24 +2146,29 @@ function MerchantControls({ perms, isOpsAdmin = false }: { perms: OpsPermissions
         style={{ padding: "0.85rem 1rem", marginBottom: "0.85rem" }}
         onSubmit={(e) => {
           e.preventDefault();
-          void search(query);
+          if (busy) return;
+          setSelectedId(null);
+          setError(null);
+          setMsg(null);
+          search(query);
         }}
       >
         <div className="flex-row">
           <div className="pos-search-wrap" style={{ margin: 0, flex: "1 1 260px" }}>
             <IconSearch size={15} />
             <input
-              aria-label="Search merchants by name, ID, email, or phone"
+              aria-label="Search merchants by name, phone, code, or UUID"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Search merchant by name, phone, code, or UUID"
             />
           </div>
-          <button type="submit" style={{ margin: 0 }} disabled={searching}>{searching ? "Searching…" : "Search"}</button>
+          <button type="submit" style={{ margin: 0 }} disabled={list.loading || busy}>{list.loading ? "Searching…" : "Search"}</button>
         </div>
       </form>
       {error && <p className="notice error" role="alert">{error}</p>}
       {msg && <p className="notice ok">{msg}</p>}
+      {list.error && <p className="notice error" role="alert">Merchant search failed. {list.error}</p>}
 
       <div className="table-wrap">
         <table className="grid">
@@ -2051,25 +2176,26 @@ function MerchantControls({ perms, isOpsAdmin = false }: { perms: OpsPermissions
             <tr><th>Merchant</th><th>Phone</th><th>Status</th><th>Payouts</th><th className="num">Fee</th><th /></tr>
           </thead>
           <tbody>
-            {results.map((m) => (
+            {list.data?.map((m) => (
               <tr key={m.id}>
                 <td><strong>{m.trading_name}</strong><div className="small muted">{m.legal_name}</div></td>
                 <td className="small mono">{m.contact_phone ?? "—"}</td>
                 <td><span className={`tag ${m.status === "active" ? "active" : "pending"}`}>{m.status}</span></td>
                 <td><span className={`tag ${m.frozen ? "failed" : "active"}`}>{m.frozen ? "FROZEN" : "ACTIVE"}</span></td>
                 <td className="num mono small">{(m.fee_bps / 100).toFixed(2)}%</td>
-                <td className="num"><button className="small secondary" disabled={loadingDetail} onClick={() => void openMerchant(m.id)}>Inspect</button></td>
+                <td className="num"><button className="small secondary" disabled={busy} onClick={() => { setError(null); setMsg(null); openMerchant(m.id); }}>Inspect</button></td>
               </tr>
             ))}
-            {!searching && results.length === 0 && <tr><td colSpan={6} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>No merchants matched.</td></tr>}
+            {list.data?.length === 0 && <tr><td colSpan={6} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>No merchants matched.</td></tr>}
           </tbody>
         </table>
       </div>
 
-      {loadingDetail && <p className="muted">Loading merchant controls…</p>}
+      {detail.loading && <p className="muted">Loading merchant controls…</p>}
+      {detail.error && <p className="notice error" role="alert">Merchant details unavailable. {detail.error}</p>}
 
       {selected && (
-        <section className="panel" style={{ marginTop: "1.25rem" }}>
+        <section key={selected.merchant.id} className="panel" style={{ marginTop: "1.25rem" }}>
           <div className="flex-between" style={{ paddingBottom: "0.75rem", borderBottom: "1px solid var(--line)" }}>
             <div>
               <h3 style={{ margin: 0 }}>{selected.merchant.trading_name}</h3>
@@ -2088,13 +2214,57 @@ function MerchantControls({ perms, isOpsAdmin = false }: { perms: OpsPermissions
                   {selected.merchant.frozen ? "Unfreeze Merchant Payouts" : "Freeze Merchant Payouts"}
                 </button>
               )}
-              <button type="button" className="ghost small" aria-label="Close inspection" onClick={() => setSelected(null)}>
+              <button type="button" className="ghost small" aria-label="Close inspection" disabled={busy} onClick={() => setSelectedId(null)}>
                 <IconX size={16} />
               </button>
             </div>
           </div>
 
-          <MerchantCustodyPanel merchantId={selected.merchant.id} canEdit={isOpsAdmin} askReason={askPrompt} />
+          <div className="panel" style={{ margin: "1rem 0 0" }}>
+            <div className="flex-between" style={{ flexWrap: "wrap", gap: "0.5rem" }}>
+              <div>
+                <h3 style={{ margin: 0 }}>Onboarding &amp; screening</h3>
+                <p className="small muted" style={{ margin: "0.2rem 0 0" }}>
+                  {describeOnboarding(selected.merchant)}
+                  {selected.merchant.review_note ? ` · Note: ${selected.merchant.review_note}` : ""}
+                </p>
+              </div>
+              {(perms?.canOnboardMerchants ?? false) && (
+                <div className="flex-row" style={{ gap: "0.4rem" }}>
+                  {selected.merchant.status === "suspended" && (
+                    <button type="button" className="small" disabled={busy}
+                      onClick={() => void changeStatus(selected.merchant.id, "approve", selected.screening ?? [])}>
+                      Reinstate
+                    </button>
+                  )}
+                  {selected.merchant.status === "active" && (
+                    <button type="button" className="small btn-danger" disabled={busy}
+                      onClick={() => void changeStatus(selected.merchant.id, "suspend", selected.screening ?? [])}>
+                      Suspend
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+            {!selected.screening ? (
+              <p className="small muted" style={{ margin: "0.5rem 0 0" }}>Screening results are shown to onboarding and risk staff only.</p>
+            ) : selected.screening.length === 0 ? (
+              <p className="small" style={{ margin: "0.5rem 0 0" }}><IconCheckCircle size={14} /> No open screening flags.</p>
+            ) : (
+              <ul className="small" style={{ margin: "0.5rem 0 0" }}>
+                {selected.screening.map((f, i) => (
+                  <li key={`${f.kind}-${i}`} role="alert">
+                    <IconAlertTriangle size={14} /> {screeningLabel(f)}
+                    {f.kind === "pep_case" && f.detail ? ` (match ${Math.round(Number(f.detail) * 100)}%)` : ""}
+                    {" · "}{new Date(f.created_at).toLocaleString()}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          {canSeeMoney && <PaymentStops query={`merchantId=${selected.merchant.id}`} />}
+          <MerchantCustodyPanel merchantId={selected.merchant.id} canEdit={isOpsAdmin} canEnable={isMainAdmin} askReason={askPrompt} />
 
           <div className="kpi-grid" style={{ marginTop: "1rem" }}>
             {selected.balances.map((b) => (
@@ -2165,45 +2335,33 @@ interface AuditEntry {
 
 function AuditTrailPanel() {
   const [subject, setSubject] = useState("");
-  const [entries, setEntries] = useState<AuditEntry[]>([]);
-  const [searched, setSearched] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  async function lookup(e: React.FormEvent) {
-    e.preventDefault();
-    if (!subject.trim()) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await api<AuditEntry[]>(`/v1/ops/audit?subject=${encodeURIComponent(subject.trim())}`);
-      setEntries(res);
-      setSearched(true);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
+  const [lookupSubject, setLookupSubject] = useState("");
+  const lookup = useApiQuery<AuditEntry[]>(lookupSubject ? `/v1/ops/audit?subject=${encodeURIComponent(lookupSubject)}` : null);
+  const entries = lookup.data;
 
   return (
     <section className="panel" style={{ marginTop: "1.25rem" }}>
       <h3>Immutable Audit Trail Lookup</h3>
       <p className="small muted">Inspect append-only compliance &amp; admin audit events by merchant, customer, or reference subject.</p>
-      <form onSubmit={(e) => void lookup(e)} className="flex-row" style={{ marginBottom: "0.75rem" }}>
+      <form onSubmit={(e) => {
+        e.preventDefault();
+        if (!subject.trim()) return;
+        if (subject.trim() === lookupSubject) lookup.reload();
+        else setLookupSubject(subject.trim());
+      }} className="flex-row" style={{ marginBottom: "0.75rem" }}>
         <input
           className="mono"
           value={subject}
-          onChange={(e) => setSubject(e.target.value)}
+          onChange={(e) => { setSubject(e.target.value); setLookupSubject(""); }}
           placeholder="Subject (e.g. merchant:UUID or customer:UUID)"
           style={{ flex: "1 1 260px", margin: 0 }}
         />
-        <button type="submit" className="secondary small" style={{ margin: 0 }} disabled={busy}>
-          {busy ? "Querying…" : "Search Audit Log"}
+        <button type="submit" className="secondary small" style={{ margin: 0 }} disabled={lookup.loading || !subject.trim()}>
+          {lookup.loading ? "Querying…" : "Search Audit Log"}
         </button>
       </form>
-      {error && <p className="notice error" role="alert">{error}</p>}
-      {searched && (
+      {lookup.error && <p className="notice error" role="alert">{lookup.error}</p>}
+      {entries && (
         <div className="table-wrap" style={{ margin: 0 }}>
           <table className="grid">
             <thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Subject</th><th>Details</th></tr></thead>

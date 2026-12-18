@@ -1,3 +1,4 @@
+import { readKitchenPairing } from "./restaurantSetupLinks";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, newKey } from "./api";
 import { getToken } from "./auth";
@@ -5,7 +6,7 @@ import { config } from "./config";
 import { kitchenClient, learnServerTime, loadDevice, pairDevice, saveDevice, type DeviceCredential, type KitchenCall } from "./kds/device";
 import {
   applySync, backoff, bump, cancel, elapsed, groupByCourse, groupByLane, hasAutoReadyAtStation,
-  KDS_CANCEL_REASONS, LANES, load, nextStatus, save, settle, stationStatus, storageKey, urgency, visible,
+  KDS_CANCEL_REASONS, LANES, load, nextStatus, save, settle, stationStatus, storageKey, urgency, visible, isPermanentActionFailure, settleAcknowledgedAction,
   type BumpResult, type KdsState, type QueuedAction, type Status, type SyncResult, type TicketView,
 } from "./kds/engine";
 import { kitchenSetupKey, staffKitchenScope } from "./kds/setup";
@@ -29,6 +30,10 @@ function readSetup(key: string | null): Setup | null {
 /** Full-screen kitchen display for tablets and POS screens. Lives at /kitchen. */
 export function Kitchen() {
   const [device, setDevice] = useState<DeviceCredential | null>(loadDevice);
+  const [pairIntent,setPairIntent]=useState(()=>readKitchenPairing(window.location.hash));
+  useEffect(()=>{
+    if(pairIntent)window.history.replaceState(null,"",window.location.pathname+window.location.search);
+  },[pairIntent]);
   const [staff, setStaff] = useState<boolean | null>(null);
   const [staffScope, setStaffScope] = useState<string | null>(null);
   const [setup, setSetup] = useState<Setup | null>(() => {
@@ -93,9 +98,9 @@ export function Kitchen() {
     try { store()?.removeItem(kitchenSetupKey(true, null)!); } catch { /* ignore */ }
     setStaff(null); setStaffScope(null); setSetup(null); setStarted(false);
   };
-  if (!device && staff === null) return null;
-  if (!device && !staff) return <PairScreen onPaired={(d) => {
-    saveDevice(d); setDevice(d);
+  if (!device && !pairIntent && staff === null) return null;
+  if (!device && (pairIntent || !staff)) return <PairScreen initial={pairIntent} onPaired={(d) => {
+    setPairIntent(null); saveDevice(d); setDevice(d);
     if (d.stationId && d.stationName) {
       const s: Setup = { merchantId: d.merchantId, merchantName: d.merchantName, stationId: d.stationId, stationName: d.stationName, hasPrinter: Boolean(d.hasPrinter) };
       try { store()?.setItem(kitchenSetupKey(true, null)!, JSON.stringify(s)); } catch { /* ignore */ }
@@ -143,9 +148,9 @@ export function Kitchen() {
 }
 
 /** First run on a kitchen tablet: pair it with the codes a manager shows in the dashboard. */
-function PairScreen({ onPaired }: { onPaired: (d: DeviceCredential) => void }) {
-  const [merchantCode, setMerchantCode] = useState("");
-  const [code, setCode] = useState("");
+function PairScreen({ initial, onPaired }: { initial: {merchantCode:string;code:string} | null; onPaired: (d: DeviceCredential) => void }) {
+  const [merchantCode, setMerchantCode] = useState(initial?.merchantCode ?? "");
+  const [code, setCode] = useState(initial?.code ?? "");
   const [name, setName] = useState("Kitchen tablet");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -160,8 +165,7 @@ function PairScreen({ onPaired }: { onPaired: (d: DeviceCredential) => void }) {
         </div>
         <h1>Pair this kitchen screen</h1>
         <p className="small" style={{ marginBottom: "1.25rem" }}>
-          In the ELEPAY merchant dashboard, open <b>Restaurant &amp; KDS → Kitchen Display System</b> and tap <b>Pair a kitchen device</b>.
-          Enter the two codes shown there. You only do this once.
+          {initial ? "The scanned codes are filled in. Confirm this is the kitchen tablet, give it a name, and pair it." : <>In the ELEPAY merchant dashboard, open <b>Restaurant &amp; KDS → Kitchen Display System</b> and tap <b>Pair a kitchen device</b>. Scan the QR code, or enter the two codes here.</>}
         </p>
         {error && <p className="notice error" role="alert">{error}</p>}
         <form onSubmit={async (e) => {
@@ -349,11 +353,12 @@ function KitchenScreen({ setup, client, paired, onUnpair, onChangeStation, cache
         try {
           const result = await send(client, action);
           if (stopped) return;
-          update((s) => settle(s, action.actionId, result));
+          update((s) => settleAcknowledgedAction(s, action.actionId, result));
           if (!result.applied && result.reason === "STATUS_CHANGED") setNotice(`Order ${num(result.view)} was already updated on another screen.`);
         } catch (e) {
-          if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 401 && e.status !== 429) {
-            update((s) => settle(s, action.actionId, null));   // the server refused it; the next sync shows the truth
+          if (stopped) return;
+          if (isPermanentActionFailure(e)) {
+            update((s) => settle(s, action.actionId, null));
             setNotice(`Could not update order: ${e.message}`);
           } else {
             throw e;   // network down: keep it queued

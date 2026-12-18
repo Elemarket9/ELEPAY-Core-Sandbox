@@ -40,7 +40,7 @@ class CheckoutOperations {
     @PostMapping("/disputes")
     public CheckoutService.Dispute open(@Valid @RequestBody OpenDispute request) {
         Actor actor = Actor.current();
-        actor.requireSupport();
+        actor.require(com.elepay.identity.Duty.OPEN_DISPUTES);
         return txRetry.execute(() -> checkouts.openDispute(actor.subject(), request.checkout(), request.line(),
                 request.amount(), request.reason(), request.caseReference()));
     }
@@ -48,14 +48,14 @@ class CheckoutOperations {
     @PostMapping("/disputes/{id}/resolve")
     public CheckoutService.Dispute resolve(@PathVariable UUID id, @Valid @RequestBody Resolve request) {
         Actor actor = Actor.current();
-        actor.requireFinance();
+        actor.require(com.elepay.identity.Duty.RESOLVE_DISPUTES);
         Map<String, Object> payload = new HashMap<>();
         payload.put("disputeId", id.toString());
         payload.put("outcome", request.outcome());
         if (request.note() != null) payload.put("note", request.note()); // never persist the literal "null"
         dualControl.hold("DISPUTE_RESOLUTION", "dispute", id.toString(), null, payload, request.note(), actor);
         var dispute = txRetry.execute(() -> checkouts.resolveDispute(actor.subject(), id, request.outcome(), request.note()));
-        // A customer-won dispute paid by MoMo or card goes back through the original rail, only
+        // A customer-won dispute paid by mobile money or card goes back through the original rail, only
         // after the resolution commits so the rail intent is durable before the network call.
         checkouts.disputeRefundRailTx(id).ifPresent(tx -> AfterCommit.run(() -> rails.submit(tx)));
         return dispute;

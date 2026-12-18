@@ -14,6 +14,7 @@ export type TillTender =
   | "EXTERNAL_POS";
 
 export interface AvailableTenders {
+  momoNetworks?: string[];
   tenders: string[];
   elepayPayments: boolean;
   recordedPayments: boolean;
@@ -26,5 +27,7 @@ export const CASH_ONLY: AvailableTenders = { tenders: ["CASH"], elepayPayments: 
 export function allowedTenderModes<T extends string>(modes: readonly T[], available: AvailableTenders | null): T[] {
   const allowed = new Set((available ?? CASH_ONLY).tenders);
   allowed.add("CASH");
+  // Tap to pay opens ELEPAY checkout on the customer's phone, so it follows the ELEPAY payments switch.
+  if (available?.elepayPayments) allowed.add("TAP");
   return modes.filter((m) => allowed.has(m));
 }

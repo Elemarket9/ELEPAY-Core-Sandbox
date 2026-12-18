@@ -331,7 +331,7 @@ export function LoginScreen({
                 autoComplete="username"
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
-                placeholder="owner@business.gh or 0241234567"
+                placeholder="Email or 0241234567"
                 required
               />
             </label>
@@ -350,6 +350,7 @@ export function LoginScreen({
                 <button
                   type="button"
                   className="secondary"
+                  aria-label={showPassword ? "Hide password" : "Show password"}
                   onClick={() => setShowPassword((v) => !v)}
                   style={{ whiteSpace: "nowrap" }}
                 >
@@ -393,7 +394,7 @@ export function LoginScreen({
                 autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="ama@business.gh"
+                placeholder="Email address"
                 required
               />
             </label>
@@ -417,6 +418,7 @@ export function LoginScreen({
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Create a strong password"
+                  aria-describedby="registration-password-hint"
                   minLength={8}
                   style={{ flex: 1 }}
                   required
@@ -424,6 +426,7 @@ export function LoginScreen({
                 <button
                   type="button"
                   className="secondary"
+                  aria-label={showPassword ? "Hide password" : "Show password"}
                   onClick={() => setShowPassword((v) => !v)}
                   style={{ whiteSpace: "nowrap" }}
                 >
@@ -431,6 +434,7 @@ export function LoginScreen({
                 </button>
               </div>
             </label>
+            <p id="registration-password-hint" className="small muted">Use at least 8 characters and a password you don’t use elsewhere.</p>
             <label>
               Confirm Password
               <input
@@ -583,7 +587,7 @@ export function LoginScreen({
                 type="text"
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
-                placeholder="owner@business.gh or 0241234567"
+                placeholder="Email or 0241234567"
                 required
               />
             </label>
@@ -715,7 +719,7 @@ export function LoginScreen({
                 <input
                   value={devSubject}
                   onChange={(e) => setDevSubject(e.target.value)}
-                  placeholder={roles.includes("ops") ? "ops-admin@example.com" : "merchant-owner@example.com"}
+                  placeholder={roles.includes("ops") ? "ops-admin" : "merchant-owner"}
                   required
                 />
               </label>

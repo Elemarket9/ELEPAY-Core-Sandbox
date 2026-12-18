@@ -11,9 +11,9 @@ import org.springframework.stereotype.Component;
  *
  * <ul>
  *   <li>Cash is always allowed.</li>
- *   <li>{@link KillSwitchService#POS_RECORDED_TENDERS}: payments the restaurant receives directly (own MoMo number,
+ *   <li>{@link KillSwitchService#POS_RECORDED_TENDERS}: payments the restaurant receives directly (own mobile money number,
  *       own card machine or POS, bank transfer) that are only recorded at the till.</li>
- *   <li>{@link KillSwitchService#POS_ELEPAY_TENDERS}: payments ELEPAY processes (MoMo push, GhQR, card, tap-to-pay,
+ *   <li>{@link KillSwitchService#POS_ELEPAY_TENDERS}: payments ELEPAY processes (mobile money prompts, GhQR, card, tap-to-pay,
  *       wallet). These need a payments licence.</li>
  * </ul>
  * Switches stop new payments only; a payment already in flight can still be confirmed or cancelled.
@@ -26,7 +26,17 @@ public class PosTenderPolicy {
         this.switches = switches;
     }
 
-    public record AvailableTenders(List<TenderType> tenders, boolean elepayPayments, boolean recordedPayments) {}
+    private java.util.Set<String> networks = java.util.Set.of();
+
+    @org.springframework.beans.factory.annotation.Value(com.elepay.common.MomoNetworks.COLLECTION)
+    void configureNetworks(String csv) {
+        networks = com.elepay.common.MomoNetworks.parse(csv);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private org.springframework.beans.factory.ObjectProvider<com.elepay.rails.RailTransactions> railProvider;
+
+    public record AvailableTenders(List<TenderType> tenders, boolean elepayPayments, boolean recordedPayments, List<String> momoNetworks) {}
 
     public static boolean isElepayProcessed(TenderType type) {
         return type != TenderType.CASH && !type.isExternalRecorded();
@@ -70,6 +80,10 @@ public class PosTenderPolicy {
             if (t == TenderType.WALLET) continue; // not offered at the till
             if (t == TenderType.CASH || (t.isExternalRecorded() ? recorded : elepay)) tenders.add(t);
         }
-        return new AvailableTenders(List.copyOf(tenders), elepay, recorded);
+        var rails = elepay && railProvider != null ? railProvider.getIfAvailable() : null;
+        List<String> active = rails == null ? List.of() : networks.stream()
+                .filter(code -> rails.available("charge", "momo", code)).toList();
+        if (active.isEmpty()) tenders.remove(TenderType.MOMO);
+        return new AvailableTenders(List.copyOf(tenders), elepay, recorded, active);
     }
 }

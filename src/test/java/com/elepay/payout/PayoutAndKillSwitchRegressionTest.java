@@ -23,7 +23,6 @@ import com.elepay.identity.Actor;
 import com.elepay.identity.KillSwitchService;
 import com.elepay.ledger.Ledger;
 import com.elepay.merchant.MerchantAccess;
-import com.elepay.operations.EmtechCapture;
 import com.elepay.outbox.Outbox;
 import com.elepay.rails.NameVerifications;
 import com.elepay.rails.RailTransactions;
@@ -65,7 +64,6 @@ class PayoutAndKillSwitchRegressionTest extends PostgresTestBase {
     @Autowired RailTransactions rails;
     @Autowired Outbox outbox;
     @Autowired ApplicationEventPublisher events;
-    @Autowired EmtechCapture regulatory;
     @Autowired PayoutVelocityService velocityService;
     @Autowired LargePayoutHandler largePayoutHandler;
     @Autowired KillSwitchService killSwitch;
@@ -184,6 +182,17 @@ class PayoutAndKillSwitchRegressionTest extends PostgresTestBase {
     @Test
     @DisplayName("Regression: MerchantPayouts.batch enforces largePayoutPesewas dual control and LargePayoutHandler executes batch on approval")
     void testBatchPayoutDualControlAndLargePayoutHandler() {
+        approveLargeBatch(2_500_000L);
+    }
+
+    @Test
+    @DisplayName("Regression: an approved payout over the hourly limit runs, because that limit is what a merchant may pay out without approval")
+    void approvedPayoutOverTheHourlyLimitStillRuns() {
+        // Two items of GHS 30,000 make GHS 60,000, over the default GHS 50,000 an hour.
+        approveLargeBatch(3_000_000L);
+    }
+
+    private void approveLargeBatch(long eachItem) {
         UUID merchantId = UUID.randomUUID();
         String s = UUID.randomUUID().toString().substring(0, 8);
         String code = String.format("%06d", Math.abs(merchantId.hashCode()) % 900000 + 100000);
@@ -222,13 +231,13 @@ class PayoutAndKillSwitchRegressionTest extends PostgresTestBase {
         try {
             var batchInput = new MerchantPayouts.BatchInput(
                     List.of(
-                            new MerchantPayouts.ItemInput("ref-1-" + s, 3_000_000L, "momo", "mtn", "0241234567", "Kofi Mensah", null),
-                            new MerchantPayouts.ItemInput("ref-2-" + s, 3_000_000L, "momo", "mtn", "0241234568", "Ama Serwaa", null)
+                            new MerchantPayouts.ItemInput("ref-1-" + s, eachItem, "momo", "mtn", "0241234567", "Kofi Mensah", null),
+                            new MerchantPayouts.ItemInput("ref-2-" + s, eachItem, "momo", "mtn", "0241234568", "Ama Serwaa", null)
                     ),
-                    "Split large batch totaling 6M pesewas"
+                    "Split large batch of " + (2 * eachItem) + " pesewas"
             );
 
-            // Batch total 6,000,000 >= 5,000,000 triggers dual control hold (202 pending_approval)
+            // At or above the approval threshold the batch waits for a second person.
             assertThatThrownBy(() -> controller.batch(merchantId, "batch-key-" + s, batchInput))
                     .isInstanceOf(ApiException.class)
                     .hasMessageContaining("approve proposal");
@@ -285,6 +294,7 @@ class PayoutAndKillSwitchRegressionTest extends PostgresTestBase {
 
         ExternalWalletWithdrawalEngine engine1 = new ExternalWalletWithdrawalEngine(
                 null, funding, compliance, payouts, db, txManager);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(engine1, "configureNetworks", "mtn");
 
         // Caller tries to forge kycTier = 3 for a Tier 1 customer (Tier 1 limit = 100,000 pesewas)
         var forgedReq = new EnterpriseWithdrawalRequest(
@@ -308,6 +318,7 @@ class PayoutAndKillSwitchRegressionTest extends PostgresTestBase {
         // Simulate restart with a fresh engine instance: PostgreSQL idempotency returns replay
         ExternalWalletWithdrawalEngine engine2 = new ExternalWalletWithdrawalEngine(
                 null, funding, compliance, payouts, db, txManager);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(engine2, "configureNetworks", "mtn");
         var res2 = engine2.requestWithdrawal(validReq);
         assertThat(res2.replayed()).isTrue();
         assertThat(res2.withdrawalId()).isEqualTo(res1.withdrawalId());
@@ -330,7 +341,8 @@ class PayoutAndKillSwitchRegressionTest extends PostgresTestBase {
                         com.elepay.rails.NameVerification.Outcome.NOT_FOUND, null, "test"));
 
         Payouts customPayouts = new Payouts(db, ledger, rails, notFoundVerifier, outbox, audit, ops, json,
-                events, regulatory, null, velocityService);
+                events, null, velocityService);
+        customPayouts.setPayoutLimits("mtn");
 
         long beforeHourly = db.sql("SELECT COALESCE(SUM(total_outflow_pesewas), 0) FROM payout_global_velocity_window WHERE window_type = 'HOURLY'")
                 .query(Long.class).single();

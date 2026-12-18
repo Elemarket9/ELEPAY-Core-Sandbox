@@ -50,6 +50,19 @@ public class TransactionMonitor {
     private final com.elepay.checkout.CheckoutLookup checkouts;
     private final long velocityFloorPesewas;
 
+    private com.elepay.common.SettingValues liveSettings;
+
+    /** Business thresholds are console settings (maker-checker), not environment variables. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setPlatformSettings(com.elepay.common.PlatformSettings platformSettings) {
+        this.liveSettings = platformSettings;
+    }
+
+    private long velocityFloorPesewas() {
+        return liveSettings != null ? liveSettings.getLong(ComplianceSettings.VELOCITY_FLOOR) : velocityFloorPesewas;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
     public TransactionMonitor(JdbcClient db, AmlMonitoringService aml, StructuringDetectionService structuring,
                               OpsQueue ops, PlatformTransactionManager tm,
                               com.elepay.wallet.CustomerDirectory customers, com.elepay.payout.Payouts payouts,
@@ -57,12 +70,11 @@ public class TransactionMonitor {
         this(db, aml, structuring, ops, tm, customers, payouts, checkouts, VELOCITY_FLOOR_PESEWAS);
     }
 
-    @org.springframework.beans.factory.annotation.Autowired
     public TransactionMonitor(JdbcClient db, AmlMonitoringService aml, StructuringDetectionService structuring,
                               OpsQueue ops, PlatformTransactionManager tm,
                               com.elepay.wallet.CustomerDirectory customers, com.elepay.payout.Payouts payouts,
                               com.elepay.checkout.CheckoutLookup checkouts,
-                              @org.springframework.beans.factory.annotation.Value("${elepay.compliance.monitor.velocity-floor-pesewas:500000}") long velocityFloorPesewas) {
+                              long velocityFloorPesewas) {
         this.customers = customers;
         this.payouts = payouts;
         this.checkouts = checkouts;
@@ -91,6 +103,11 @@ public class TransactionMonitor {
         });
     }
 
+    /**
+     * Every paid checkout publishes this once: online, marketplace and till, by rail or wallet. Do not also listen
+     * to {@code PosCheckoutGateway.CheckoutPaidEvent}: it repeats rail-paid checkouts and would double the
+     * merchant's recorded volume.
+     */
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void onCheckoutPaid(CheckoutPaidEvent event) {
         if (event.checkoutId() == null || event.amountPesewas() <= 0) return;
@@ -98,13 +115,6 @@ public class TransactionMonitor {
                 checkouts.collectorOf(event.checkoutId())
                         .ifPresent(merchant -> record("merchant", merchant, "INFLOW", event.amountPesewas(),
                                 "checkout", "checkout:" + event.checkoutId())));
-    }
-
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
-    public void onPosPaid(com.elepay.checkout.PosCheckoutGateway.CheckoutPaidEvent event) {
-        if (event.merchantId() == null || event.reference() == null || event.amount() <= 0) return;
-        guarded("pos:" + event.reference(), () -> record("merchant", event.merchantId(), "INFLOW", event.amount(),
-                "pos_checkout", "pos:" + event.reference()));
     }
 
     /** Records one movement and evaluates the rules for its subject. Visible for tests. */
@@ -142,7 +152,7 @@ public class TransactionMonitor {
         // A daily average means something only with a month of history, and a spike only matters above a floor;
         // otherwise every second payment of a new or occasional user would be a "4x spike".
         boolean monthOfHistory = stats.firstSeen() != null && !stats.firstSeen().isAfter(baselineFrom);
-        long baseline = monthOfHistory && amount >= velocityFloorPesewas ? stats.thirtyDayVolume() / 30 : 0;
+        long baseline = monthOfHistory && amount >= velocityFloorPesewas() ? stats.thirtyDayVolume() / 30 : 0;
 
         // Rapid movement compares an outflow with the inflows of the last 15 minutes.
         List<AmlMonitoringService.AmlEvent> recent = !"OUTFLOW".equals(direction) ? List.of() : db.sql("""

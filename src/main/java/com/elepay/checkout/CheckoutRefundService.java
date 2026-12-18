@@ -12,7 +12,6 @@ import com.elepay.common.References;
 import com.elepay.ledger.Ledger;
 import com.elepay.ledger.Ledger.Leg;
 import com.elepay.merchant.MerchantAccess;
-import com.elepay.operations.EmtechCapture;
 import com.elepay.outbox.Outbox;
 import com.elepay.rails.RailEvents;
 import com.elepay.wallet.CustomerDirectory;
@@ -35,7 +34,6 @@ class CheckoutRefundService {
     private final Audit audit;
     private final OpsQueue ops;
     private final CustomerDirectory customers;
-    private final EmtechCapture regulatory;
     private final CheckoutStore store;
     private com.elepay.identity.KillSwitchService killSwitch;
 
@@ -44,15 +42,21 @@ class CheckoutRefundService {
         this.killSwitch = killSwitch;
     }
 
+    private com.elepay.wallet.TransferLimits transferLimits;
+
+    @Autowired(required = false)
+    void setTransferLimits(com.elepay.wallet.TransferLimits transferLimits) {
+        this.transferLimits = transferLimits;
+    }
+
     CheckoutRefundService(JdbcClient db, Ledger ledger, Outbox outbox, Audit audit, OpsQueue ops,
-                          CustomerDirectory customers, EmtechCapture regulatory, CheckoutStore store) {
+                          CustomerDirectory customers, CheckoutStore store) {
         this.db = db;
         this.ledger = ledger;
         this.outbox = outbox;
         this.audit = audit;
         this.ops = ops;
         this.customers = customers;
-        this.regulatory = regulatory;
         this.store = store;
     }
 
@@ -94,6 +98,17 @@ class CheckoutRefundService {
         Take t = CheckoutService.take(a, amount);
         String refundRef = References.next("RF");
         boolean toWallet = c.paymentMethod().equals("wallet");
+        if (toWallet && transferLimits != null) {
+            // The refund is the customer's own money coming back, so it is still credited; but a wallet pushed
+            // over its KYC tier balance (or one no longer active) is flagged for compliance review.
+            try {
+                transferLimits.checkCredit(c.customerId(), amount);
+            } catch (ApiException overLimit) {
+                ops.raise("wallet_refund_over_tier_limit", "medium", "checkout:" + c.reference(), Map.of(
+                        "customerId", String.valueOf(c.customerId()), "amount", amount,
+                        "line", line, "reason", String.valueOf(overLimit.getMessage())));
+            }
+        }
         List<Leg> legs = CheckoutStore.takeLegs(ledger, c, a, t);
         legs.add(Leg.credit(toWallet ? CustomerDirectory.available(c.customerId()) : Ledger.REFUNDS_IN_FLIGHT, amount));
         var posted = ledger.post(Ledger.Posting.of("refund", ledgerKey, "refund", legs)
@@ -132,7 +147,6 @@ class CheckoutRefundService {
         outbox.publish("refund", refundRef, toWallet ? "refund.completed" : "refund.pending", Map.of(
                 "refund", refundRef, "checkout", c.reference(), "line", line, "amount", amount),
                 CheckoutStore.setOf(a.merchantId(), c.collectorId()));
-        if (toWallet) regulatory.refund(id);
         return new Refund(id, refundRef, c.reference(), line, amount, t.fee(), t.platform(),
                 toWallet ? "wallet" : "rail", toWallet ? "completed" : "pending", posted.transactionId());
     }
@@ -156,27 +170,84 @@ class CheckoutRefundService {
         return db.sql("SELECT rail_tx FROM refund WHERE id = :id").param("id", refundId).query(UUID.class).single();
     }
 
-    @EventListener
-    @Transactional
-    void onRefundRail(RailEvents.Succeeded event) {
-        if (!event.purpose().equals("refund")) return;
-        record CompletingRefund(String reference, long amount, String status, UUID railTx,
-                                String checkout, int line, UUID merchant, UUID collector) {}
-        var refundOpt = db.sql("""
+    private record CompletingRefund(String reference, long amount, String status, UUID railTx,
+                                    String checkout, int line, UUID merchant, UUID collector) {}
+
+    private Optional<CompletingRefund> lockForCompletion(UUID refundId) {
+        return db.sql("""
                 SELECT r.reference, r.amount, r.status, r.rail_tx, c.reference, r.line, a.merchant_id, c.collector_id
                 FROM refund r
                 JOIN checkout c ON c.id = r.checkout_id
                 JOIN checkout_allocation a ON a.checkout_id = r.checkout_id AND a.line = r.line
                 WHERE r.id = :id FOR UPDATE OF r""")
-                .param("id", event.purposeId())
+                .param("id", refundId)
                 .query((rs, i) -> new CompletingRefund(rs.getString(1), rs.getLong(2), rs.getString(3),
                         rs.getObject(4, UUID.class), rs.getString(5), rs.getInt(6),
                         rs.getObject(7, UUID.class), rs.getObject(8, UUID.class)))
                 .optional();
+    }
+
+    /** The refund reached the customer: the funds kept in refunds_in_flight leave through the rail. */
+    private void completeRefund(String rail, UUID railTxId, UUID refundId, CompletingRefund refund) {
+        String clearing = ledger.openStripedSystem(Ledger.clearing(rail), "clearing", Ledger.GHS, true, refundId);
+        var posted = ledger.post(Ledger.Posting.of("refund-completion", railTxId.toString(), "refund_completion",
+                List.of(Leg.debit(Ledger.REFUNDS_IN_FLIGHT, refund.amount()), Leg.credit(clearing, refund.amount()))));
+        db.sql("UPDATE refund SET status = 'completed', completion_tx = :tx WHERE id = :id")
+                .param("tx", posted.transactionId()).param("id", refundId).update();
+        outbox.publish("refund", refund.reference(), "refund.completed", Map.of(
+                "refund", refund.reference(), "checkout", refund.checkout(), "line", refund.line(),
+                "amount", refund.amount()), CheckoutStore.setOf(refund.merchant(), refund.collector()));
+    }
+
+    /**
+     * The rail paid a refund ELEPAY had recorded as failed. If the refund is still failed (no attempt in flight or
+     * completed), it simply completes: the funds were still kept in refunds_in_flight, and completing it stops a
+     * retry from paying the customer a second time. If a retry is in flight or already completed, the customer may be
+     * paid twice: the amount that left is recorded against {@link Ledger#LATE_RAIL_SUCCESS_RECEIVABLE} for
+     * operations to recover, and the refund can no longer be retried.
+     */
+    @EventListener
+    @Transactional
+    void onRefundRailLateSucceeded(RailEvents.LateSucceeded event) {
+        if (!event.purpose().equals("refund")) return;
+        var refundOpt = lockForCompletion(event.purposeId());
+        if (refundOpt.isEmpty()) return;
+        var refund = refundOpt.get();
+        if ("failed".equals(refund.status())) {
+            completeRefund(event.rail(), event.railTxId(), event.purposeId(), refund);
+            ops.raise("refund_late_success_completed", "medium", "refund:" + refund.reference(), Map.of(
+                    "amount", refund.amount(), "railTx", event.railTxId().toString(),
+                    "note", "The rail paid this refund after it was recorded as failed; it is now completed and"
+                            + " can no longer be retried. Do not credit the customer's wallet for it."));
+            return;
+        }
+        String clearing = ledger.openStripedSystem(Ledger.clearing(event.rail()), "clearing", Ledger.GHS, true,
+                event.purposeId());
+        ledger.openSystem(Ledger.LATE_RAIL_SUCCESS_RECEIVABLE, "suspense", Ledger.GHS, true);
+        var posted = ledger.post(Ledger.Posting.of("refund-late-success", event.railTxId().toString(),
+                        "refund_late_success", List.of(
+                                Leg.debit(Ledger.LATE_RAIL_SUCCESS_RECEIVABLE, event.amount()),
+                                Leg.credit(clearing, event.amount())))
+                .describedAs("Refund " + refund.reference() + " paid by the rail after it failed and was retried")
+                .withMetadata(Map.of("refund", refund.reference(), "railTx", event.railTxId().toString())));
+        ops.raise("refund_paid_twice", "high", "refund:" + refund.reference(), Map.of(
+                "amount", event.amount(), "railTx", event.railTxId().toString(),
+                "currentRailTx", String.valueOf(refund.railTx()), "status", refund.status(),
+                "journalTx", posted.transactionId().toString(),
+                "note", "An earlier, failed attempt of this refund was paid after the refund was retried. The customer"
+                        + " may have received it twice; the amount is recorded against "
+                        + Ledger.LATE_RAIL_SUCCESS_RECEIVABLE + ". If the retry fails, settle it from refunds_in_flight"
+                        + " instead of retrying again."));
+    }
+
+    @EventListener
+    @Transactional
+    void onRefundRail(RailEvents.Succeeded event) {
+        if (!event.purpose().equals("refund")) return;
+        var refundOpt = lockForCompletion(event.purposeId());
         if (refundOpt.isEmpty()) return;
         var refund = refundOpt.get();
         String reference = refund.reference();
-        long amount = refund.amount();
         String status = refund.status();
         UUID currentRailTx = refund.railTx();
         if (currentRailTx != null && !currentRailTx.equals(event.railTxId())) {
@@ -186,15 +257,7 @@ class CheckoutRefundService {
             return;
         }
         if (!"pending".equals(status)) return;
-        String clearing = ledger.openStripedSystem(Ledger.clearing(event.rail()), "clearing", Ledger.GHS, true, event.purposeId());
-        var posted = ledger.post(Ledger.Posting.of("refund-completion", event.railTxId().toString(), "refund_completion",
-                List.of(Leg.debit(Ledger.REFUNDS_IN_FLIGHT, amount), Leg.credit(clearing, amount))));
-        db.sql("UPDATE refund SET status = 'completed', completion_tx = :tx WHERE id = :id")
-                .param("tx", posted.transactionId()).param("id", event.purposeId()).update();
-        outbox.publish("refund", reference, "refund.completed", Map.of(
-                "refund", reference, "checkout", refund.checkout(), "line", refund.line(), "amount", amount),
-                CheckoutStore.setOf(refund.merchant(), refund.collector()));
-        regulatory.refund(event.purposeId());
+        completeRefund(event.rail(), event.railTxId(), event.purposeId(), refund);
     }
 
     @EventListener
@@ -215,9 +278,8 @@ class CheckoutRefundService {
                     "currentRailTx", currentRailTx.toString(), "status", status));
             return;
         }
-        int failed = db.sql("UPDATE refund SET status = 'failed' WHERE id = :id AND status = 'pending' AND rail_tx = :rtx")
+        db.sql("UPDATE refund SET status = 'failed' WHERE id = :id AND status = 'pending' AND rail_tx = :rtx")
                 .param("id", event.purposeId()).param("rtx", event.railTxId()).update();
-        if (failed == 1) regulatory.refund(event.purposeId());
         ops.raise("refund_delivery_failed", "high", "refund:" + event.purposeId(), Map.of(
                 "amount", event.amount(), "reason", String.valueOf(event.reason()),
                 "note", "Funds are held in refunds_in_flight; retry or credit the customer's wallet"));
@@ -261,7 +323,6 @@ class CheckoutRefundService {
                 "amount", amount,
                 "reason", String.valueOf(event.reason()),
                 "note", "Returned refund funds restored to refunds_in_flight; retry from Custodian or credit customer wallet"));
-        regulatory.refund(event.purposeId());
     }
 
     /**
@@ -286,6 +347,10 @@ class CheckoutRefundService {
             throw ApiException.conflict("refund_not_retryable",
                     "Only failed rail refunds can be retried (current destination=" + row.destination()
                             + ", status=" + row.status() + ")");
+        }
+        if (store.refundPaidAfterFailure(row.id())) {
+            throw ApiException.conflict("refund_paid_late",
+                    "An earlier attempt of this refund was paid after it had failed; operations must settle it");
         }
         Checkout c = store.load(row.checkoutId(), false);
         UUID newRailTx = store.railRefund(c, row.id(), row.amount());

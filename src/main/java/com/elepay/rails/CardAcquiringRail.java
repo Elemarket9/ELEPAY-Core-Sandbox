@@ -92,10 +92,11 @@ public class CardAcquiringRail implements PaymentRail {
             @Value("${elepay.rails.card.acquirer-id:}") String acquirerId,
             @Value("${elepay.rails.card.acquirer-secret:}") String acquirerSecret,
             @Value("${elepay.rails.card.webhook-secret:}") String webhookSecret,
-            @Value("${elepay.rails.card.connect-timeout-seconds:5}") long connectTimeoutSeconds
+            @Value("${elepay.rails.card.connect-timeout-seconds:5}") long connectTimeoutSeconds,
+            org.springframework.core.env.Environment env
     ) {
         this(
-                ExecutionMode.parse(mode),
+                permitted(ExecutionMode.parse(mode), env),
                 parseAcquirerUri(acquirerUrl, ExecutionMode.parse(mode)),
                 acquirerId,
                 acquirerSecret,
@@ -112,7 +113,15 @@ public class CardAcquiringRail implements PaymentRail {
         );
     }
 
-    public CardAcquiringRail(
+    /** Test modes authorise cards without moving money, so production accepts only live. */
+    static ExecutionMode permitted(ExecutionMode mode, org.springframework.core.env.Environment env) {
+        if (mode != ExecutionMode.LIVE && com.elepay.common.RuntimeMode.isProduction(env)) {
+            throw new IllegalStateException("Card rail mode " + mode + " is forbidden in production");
+        }
+        return mode;
+    }
+
+    CardAcquiringRail(
             ObjectMapper json,
             NetworkHealthDetector health,
             CardTokenVault cardTokenVault,
@@ -125,7 +134,7 @@ public class CardAcquiringRail implements PaymentRail {
             String webhookSecret
     ) {
         this(json, health, cardTokenVault, networkTokenService, custodianBackstop,
-                mode, acquirerUrl, acquirerId, acquirerSecret, webhookSecret, 5L);
+                mode, acquirerUrl, acquirerId, acquirerSecret, webhookSecret, 5L, null);
     }
 
     public CardAcquiringRail(
@@ -162,12 +171,19 @@ public class CardAcquiringRail implements PaymentRail {
             return null;
         }
         URI uri = URI.create(rawUrl.trim());
-        if (mode == ExecutionMode.LIVE) {
-            if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null || uri.getUserInfo() != null) {
-                throw new IllegalStateException("Live card acquirer URL must be a valid HTTPS origin without userinfo");
-            }
+        if (mode == ExecutionMode.LIVE && !isLiveAcquirerUri(uri)) {
+            throw new IllegalStateException("Live card acquirer URL must be a valid HTTPS origin without userinfo");
         }
         return uri;
+    }
+
+    private static boolean isLiveAcquirerUri(URI uri) {
+        return "https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null && uri.getUserInfo() == null;
+    }
+
+    @Override
+    public boolean reportsOwnHealth() {
+        return true;
     }
 
     @Override
@@ -181,19 +197,34 @@ public class CardAcquiringRail implements PaymentRail {
 
     @Override
     public boolean supports(String direction, String channel, String network) {
-        if (!"charge".equalsIgnoreCase(direction) && !"refund".equalsIgnoreCase(direction)) {
+        // The production constructor rejects non-live modes; explicitly configured
+        // partner-test adapters keep their existing test-environment behavior.
+        if (channel == null
+                || !SUPPORTED_CHANNELS.contains(channel.toLowerCase(Locale.ROOT))) {
             return false;
         }
-        if (channel == null || channel.isBlank()) {
-            return false;
+        if ("charge".equalsIgnoreCase(direction)) {
+            return isConfigured();
         }
-        return SUPPORTED_CHANNELS.contains(channel.toLowerCase(Locale.ROOT));
+        // Preserve recovery/refunds of previously accepted card payments if callback
+        // configuration is lost; they can still complete through the outbound status API.
+        return "refund".equalsIgnoreCase(direction) && hasOutboundConfiguration();
     }
 
+    /** Charge readiness: pending hosted payments need a trusted path to completion. */
     public boolean isConfigured() {
+        return hasOutboundConfiguration() && (mode != ExecutionMode.LIVE || hasWebhookSecret());
+    }
+
+    private boolean hasOutboundConfiguration() {
         return acquirerBaseUri != null
+                && (mode != ExecutionMode.LIVE || isLiveAcquirerUri(acquirerBaseUri))
                 && acquirerId != null && !acquirerId.isBlank()
                 && acquirerSecret != null && !acquirerSecret.isBlank();
+    }
+
+    private boolean hasWebhookSecret() {
+        return webhookSecret != null && !webhookSecret.isBlank();
     }
 
     @Override
@@ -285,7 +316,7 @@ public class CardAcquiringRail implements PaymentRail {
         }
         // Custodian Bank outflow authorization is enforced once at the RailTransactions.send() boundary
         // for all outbound disbursements (payouts and refunds), avoiding double-reservation leaks.
-        if (!isConfigured()) {
+        if (!hasOutboundConfiguration()) {
             return Result.unavailable("Card acquirer is not configured for refund in " + mode.name().toLowerCase(Locale.ROOT) + " mode");
         }
 
@@ -321,7 +352,7 @@ public class CardAcquiringRail implements PaymentRail {
 
     @Override
     public Result query(String direction, String reference, String railReference) {
-        if (!isConfigured()) {
+        if (!hasOutboundConfiguration()) {
             return Result.unavailable("Card acquirer is not configured for status query");
         }
         try {
@@ -346,7 +377,7 @@ public class CardAcquiringRail implements PaymentRail {
 
     @Override
     public Callback verifyCallback(Map<String, String> headers, String body) {
-        if (webhookSecret == null || webhookSecret.isBlank()) {
+        if (!hasWebhookSecret()) {
             throw new InvalidCallbackException("Card acquirer webhook secret is not configured");
         }
         try {
@@ -370,7 +401,7 @@ public class CardAcquiringRail implements PaymentRail {
 
     @Override
     public boolean callbacksAreAuthoritative() {
-        return mode == ExecutionMode.LIVE && webhookSecret != null && !webhookSecret.isBlank();
+        return mode == ExecutionMode.LIVE && hasWebhookSecret();
     }
 
     private Result interpretAcquirerResponse(int statusCode, String body, Long expectedAmount, String expectedCurrency) {

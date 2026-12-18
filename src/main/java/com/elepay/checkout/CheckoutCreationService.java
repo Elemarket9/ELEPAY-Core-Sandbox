@@ -30,18 +30,6 @@ class CheckoutCreationService {
     private final CheckoutConfigService config;
     private final CheckoutStore store;
     private final CrossCellGuard crossCellGuard;
-    private int maxExpiryMinutes = 7 * 24 * 60;
-    private int maxReserveBps = 5000;
-
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    void setCreationLimits(
-            @org.springframework.beans.factory.annotation.Value("${elepay.checkout.max-expiry-minutes:10080}") int maxExpiryMinutes,
-            @org.springframework.beans.factory.annotation.Value("${elepay.checkout.max-reserve-bps:5000}") int maxReserveBps
-    ) {
-        if (maxExpiryMinutes >= 1) this.maxExpiryMinutes = maxExpiryMinutes;
-        if (maxReserveBps >= 0 && maxReserveBps <= 10_000) this.maxReserveBps = maxReserveBps;
-    }
-
     CheckoutCreationService(JdbcClient db, MerchantAccess merchants, Outbox outbox, Audit audit,
                             CheckoutConfigService config, CheckoutStore store,
                             CrossCellGuard crossCellGuard, PaymentCustody custody) {
@@ -100,6 +88,7 @@ class CheckoutCreationService {
         if (requested == null || requested.isEmpty() || requested.size() > maxAllocations) {
             throw ApiException.badRequest("invalid_allocations", "A checkout needs 1 to " + maxAllocations + " allocations");
         }
+        int maxExpiryMinutes = config.maxExpiryMinutes();
         if (expiresInMinutes < 1 || expiresInMinutes > maxExpiryMinutes) {
             throw ApiException.badRequest("invalid_expiry", "Expiry must be between 1 minute and " + maxExpiryMinutes + " minutes");
         }
@@ -111,6 +100,10 @@ class CheckoutCreationService {
         for (AllocationRequest a : requested) {
             if (a == null || a.merchantId() == null || a.amount() <= 0) {
                 throw ApiException.badRequest("invalid_allocation", "Each allocation needs a merchant and a positive amount");
+            }
+            // Reject oversized lines before any fee or reserve arithmetic, which would otherwise overflow.
+            if (a.amount() > maxTotal || a.amount() > maxTotal - subtotal) {
+                throw ApiException.badRequest("amount_too_large", "Checkout total exceeds the limit");
             }
             involvedMerchants.add(a.merchantId());
             String kind = a.kind() == null ? "sale" : a.kind();
@@ -134,6 +127,7 @@ class CheckoutCreationService {
             long commission = 0;
             long processing = 0;
             long reserve = 0;
+            int maxReserveBps = config.maxReserveBps();
             if (a.reserveBps() != null && (a.reserveBps() < 0 || a.reserveBps() > maxReserveBps)) {
                 throw ApiException.badRequest("invalid_reserve_bps", "Reserve must be 0 to " + (maxReserveBps / 100) + "%");
             }
@@ -201,6 +195,10 @@ class CheckoutCreationService {
         return store.load(c.id(), false);
     }
 
+    int defaultDeliveryConfirmDays() {
+        return config.defaultDeliveryConfirmDays();
+    }
+
     FeeSchedule feeSchedule(UUID marketplace) {
         var sched = db.sql("""
                 SELECT delivery_confirm_days, COALESCE(reserve_bps, 0), COALESCE(version, 1)
@@ -228,8 +226,9 @@ class CheckoutCreationService {
         if (deliveryConfirmDays < 1 || deliveryConfirmDays > 60) {
             throw ApiException.badRequest("invalid_delivery_days", "Delivery confirmation window must be 1 to 60 days");
         }
-        if (reserveBps < 0 || reserveBps > 5000) {
-            throw ApiException.badRequest("invalid_reserve_bps", "Reserve must be 0 to 50%");
+        int maxReserveBps = config.maxReserveBps(); // console setting
+        if (reserveBps < 0 || reserveBps > maxReserveBps) {
+            throw ApiException.badRequest("invalid_reserve_bps", "Reserve must be 0 to " + (maxReserveBps / 100) + "%");
         }
         Set<String> seen = new HashSet<>();
         List<FeeRule> clean = new ArrayList<>();
@@ -237,8 +236,9 @@ class CheckoutCreationService {
             String category = r.category() == null || r.category().equals("*") ? "*" : CheckoutService.normalizeCategory(r.category());
             if (!seen.add(category)) throw ApiException.badRequest("duplicate_category", "Category listed twice: " + category);
             if (r.commissionBps() < 0 || r.commissionBps() > 5000 || r.commissionMin() < 0 || r.processingFee() < 0
-                    || r.reserveBps() < 0 || r.reserveBps() > 5000) {
-                throw ApiException.badRequest("invalid_rule", "Commission and reserve must be 0 to 50% and fees non-negative");
+                    || r.reserveBps() < 0 || r.reserveBps() > maxReserveBps) {
+                throw ApiException.badRequest("invalid_rule", "Commission must be 0 to 50%, reserve 0 to "
+                        + (maxReserveBps / 100) + "%, and fees non-negative");
             }
             clean.add(new FeeRule(category, r.commissionBps(), r.commissionMin(), r.processingFee(), r.reserveBps()));
         }

@@ -1,9 +1,6 @@
 # syntax=docker/dockerfile:1
-# SANDBOX ONLY — builds ELEPAY-Core with simulated rails, /dev/token, and embedded Web UI.
-# Simulated rails live in src/test/java so they are never shipped in the production Dockerfile;
-# this sandbox-only Dockerfile includes test-classes + test-resources for SandboxApplication.
-# NEVER use this image with real money.
-
+# Hosted sandbox only. Its runtime contains a small, explicit set of simulated
+# components, not the local test API, test runners, or the production image.
 FROM node:22-alpine AS web
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
@@ -18,9 +15,14 @@ FROM maven:3.9-eclipse-temurin-25 AS build
 WORKDIR /src
 COPY pom.xml ./
 RUN mvn -B -q dependency:go-offline
-COPY src ./src
+COPY src/main ./src/main
+COPY src/test/resources/META-INF/elepay-test-classpath ./src/test/resources/META-INF/
+COPY src/test/java/com/elepay/identity/SandboxPasswordAccounts.java ./src/test/java/com/elepay/identity/
+COPY src/test/java/com/elepay/rails/SimulatedRail.java src/test/java/com/elepay/rails/SimulatedRailTables.java src/test/java/com/elepay/rails/SimulatedNameVerification.java src/test/java/com/elepay/rails/SandboxCardAuthorization.java ./src/test/java/com/elepay/rails/
+COPY src/test/java/com/elepay/fx/SimulatedFxPartner.java ./src/test/java/com/elepay/fx/
+COPY deploy/application-hosted-sandbox.properties ./src/test/resources/application-sandbox.properties
 COPY --from=web /web/dist ./src/main/resources/static
-RUN mvn -B -q test-compile dependency:copy-dependencies -DincludeScope=test -DoutputDirectory=/app/libs \
+RUN mvn -B -q -Dcyclonedx.skip=true test-compile dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=/app/libs \
     && cp -r target/classes /app/classes \
     && cp -r target/test-classes /app/test-classes
 
@@ -37,4 +39,4 @@ EXPOSE 8080
 ENV SPRING_PROFILES_ACTIVE=sandbox JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
 HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=5 \
     CMD curl -fsS "http://127.0.0.1:8080/actuator/health" || exit 1
-ENTRYPOINT ["java", "-cp", "/app/classes:/app/test-classes:/app/libs/*", "com.elepay.SandboxApplication"]
+ENTRYPOINT ["java", "-cp", "/app/classes:/app/test-classes:/app/libs/*", "com.elepay.ElepayApplication"]

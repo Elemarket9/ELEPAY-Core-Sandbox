@@ -9,7 +9,7 @@ import java.util.UUID;
 /**
  * Unified orchestration service for ELEPAY Fraud & Risk Engine.
  * Coordinates all component risk evaluations (velocity, rules, device fingerprinting,
- * SIM swap, geo-velocity, account takeover, behavioral biometrics, and GBDT ML scoring)
+ * SIM swap, geo-velocity, account takeover and behavioral biometrics. {@link FraudModel} looks at the records afterwards and has no part in a decision)
  * and conditionally issues bound step-up challenges.
  */
 @Service
@@ -26,7 +26,6 @@ public class RiskEngineService {
     private final MuleGraphService muleGraphService;
     private final SyntheticIdentityService syntheticIdentityService;
     private final BehavioralBiometricsService biometricsService;
-    private final GradientBoostedFraudModel mlFraudModel;
     private final ChargebackPredictionService chargebackService;
 
     public RiskEngineService(
@@ -41,7 +40,6 @@ public class RiskEngineService {
             MuleGraphService muleGraphService,
             SyntheticIdentityService syntheticIdentityService,
             BehavioralBiometricsService biometricsService,
-            GradientBoostedFraudModel mlFraudModel,
             ChargebackPredictionService chargebackService
     ) {
         this.velocityService = velocityService;
@@ -55,7 +53,6 @@ public class RiskEngineService {
         this.muleGraphService = muleGraphService;
         this.syntheticIdentityService = syntheticIdentityService;
         this.biometricsService = biometricsService;
-        this.mlFraudModel = mlFraudModel;
         this.chargebackService = chargebackService;
     }
 
@@ -92,12 +89,38 @@ public class RiskEngineService {
             GeoVelocityService.GeoVelocityResult geoResult,
             SimSwapService.SimSwapEvaluation simResult,
             AccountTakeoverService.AtoAssessment atoResult,
-            BehavioralBiometricsService.BiometricAssessment biometricResult,
-            GradientBoostedFraudModel.PredictionResult mlResult
+            BehavioralBiometricsService.BiometricAssessment biometricResult
     ) {}
 
     @Transactional
     public ComprehensiveRiskAssessment assessTransaction(AssessmentRequest req) {
+        return assess(req, true, false);
+    }
+
+    /** For {@link PaymentGate}, which sends its own code to the payer when one is needed. */
+    @Transactional
+    ComprehensiveRiskAssessment assessPayment(AssessmentRequest req) {
+        return assess(req, false, false);
+    }
+
+    /**
+     * For {@link PaymentGate}. When a second person has already approved this exact payment, going over the
+     * payment limits does not refuse it: those limits are what a payer may send <em>without</em> a second
+     * approval. The payment still counts toward the windows, and every other rule still applies.
+     */
+    @Transactional
+    ComprehensiveRiskAssessment assessPayment(AssessmentRequest req, boolean secondPersonApproved) {
+        return assess(req, false, secondPersonApproved);
+    }
+
+    private com.elepay.common.SettingValues settings = com.elepay.common.SettingValues.DEFAULTS;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setPlatformSettings(com.elepay.common.PlatformSettings platformSettings) {
+        this.settings = com.elepay.common.SettingValues.orDefaults(platformSettings);
+    }
+
+    private ComprehensiveRiskAssessment assess(AssessmentRequest req, boolean issueChallenge, boolean secondPersonApproved) {
         // 1. Velocity evaluation
         // Public rail checkouts (CHECKOUT_MOMO, CHECKOUT_CARD, CHECKOUT_GHQR, etc.) identify unauthenticated
         // payers by msisdn/email rather than a wallet customer UUID. Scope their velocity per merchant
@@ -114,13 +137,16 @@ public class RiskEngineService {
         if (velocityEntityId != null && velocityEntityId.length() > 128) {
             velocityEntityId = velocityEntityId.substring(0, 128);
         }
-        VelocityService.VelocityLimit velocityLimits = isPublicCheckout
-                ? VelocityService.VelocityLimit.publicCheckoutLimits()
-                : VelocityService.VelocityLimit.standardCustomerLimits();
+        boolean isMerchantPayout = "PAYOUT".equals(req.actionType()) && req.actorId() != null && req.actorId().startsWith("merchant:");
+        VelocityService.VelocityLimit velocityLimits = RiskSettings.limits(settings, isPublicCheckout
+                ? RiskSettings.CHECKOUT_LIMITS : isMerchantPayout ? RiskSettings.PAYOUT_LIMITS : RiskSettings.WALLET_LIMITS);
         var velEvent = new VelocityService.VelocityEvent(
                 velocityEntityType, velocityEntityId, req.amountMinorUnits(), req.currency(), req.actionType()
         );
         var velResult = velocityService.checkAndRecord(velEvent, velocityLimits);
+        if (secondPersonApproved && !velResult.allowed()) {
+            velResult = velocityService.recordApprovedOverLimit(velEvent, velResult);
+        }
 
         // 2. Device risk evaluation
         DeviceRiskService.DeviceRiskResult devResult = null;
@@ -164,22 +190,7 @@ public class RiskEngineService {
             bioResult = biometricsService.evaluateTelemetry(req.telemetry());
         }
 
-        // 7. GBDT ML fraud model prediction
-        var fraudFeatures = new GradientBoostedFraudModel.FraudFeatures(
-                req.amountMinorUnits(),
-                (int) velResult.stats().count1h(),
-                velResult.stats().amount24h(),
-                devResult != null ? devResult.riskScore() : 10,
-                geoResult != null ? geoResult.speedKmh() : 0.0,
-                simResult != null && simResult.swapAgeHours() != null ? simResult.swapAgeHours() : 500,
-                atoResult.atoScore(),
-                OffsetDateTime.now().getHour(),
-                devResult != null && devResult.isNewDeviceForActor(),
-                0
-        );
-        var mlResult = mlFraudModel.predict(req.referenceId() != null ? req.referenceId() : UUID.randomUUID().toString(), fraudFeatures);
-
-        // 8. Rules engine composite evaluation
+        // 7. Rules engine composite evaluation
         var context = new RuleEngineService.RiskContext(
                 req.actorId(),
                 req.referenceId(),
@@ -192,13 +203,13 @@ public class RiskEngineService {
                 simResult,
                 atoResult,
                 bioResult,
-                mlResult
+                req.targetRecipient()
         );
         var ruleResult = ruleEngineService.evaluate(context);
 
-        // 9. Adaptive Step-up challenge issuance if decision is STEP_UP
+        // 8. Adaptive Step-up challenge issuance if decision is STEP_UP
         StepUpAuthService.StepUpChallenge challenge = null;
-        if (ruleResult.decision() == RiskDecision.STEP_UP) {
+        if (issueChallenge && ruleResult.decision() == RiskDecision.STEP_UP) {
             var actionPayload = new StepUpAuthService.ActionPayload(
                     req.actorId(),
                     req.actionType(),
@@ -229,8 +240,7 @@ public class RiskEngineService {
                 geoResult,
                 simResult,
                 atoResult,
-                bioResult,
-                mlResult
+                bioResult
         );
     }
 
@@ -246,6 +256,5 @@ public class RiskEngineService {
     public MuleGraphService getMuleGraphService() { return muleGraphService; }
     public SyntheticIdentityService getSyntheticIdentityService() { return syntheticIdentityService; }
     public BehavioralBiometricsService getBiometricsService() { return biometricsService; }
-    public GradientBoostedFraudModel getMlFraudModel() { return mlFraudModel; }
     public ChargebackPredictionService getChargebackService() { return chargebackService; }
 }

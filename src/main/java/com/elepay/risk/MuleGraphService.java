@@ -25,17 +25,46 @@ public class MuleGraphService {
     private final double highDrainRatio;
     private final int suspectScoreThreshold;
 
+
+    private com.elepay.common.SettingValues liveSettings;
+
+    /** Business thresholds are console settings (maker-checker), not environment variables. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setPlatformSettings(com.elepay.common.PlatformSettings platformSettings) {
+        this.liveSettings = platformSettings;
+    }
+
+    private String liveValue(com.elepay.common.SettingDefinition d) {
+        return liveSettings != null ? liveSettings.get(d) : d.defaultValue();
+    }
+
+    private long minInflowMinorUnits() {
+        return liveSettings != null ? liveSettings.getLong(RiskSettings.MULE_MIN_INFLOW) : minInflowMinorUnits;
+    }
+
+    private double extremeDrainRatio() {
+        return liveSettings != null ? liveSettings.getDouble(RiskSettings.MULE_EXTREME_DRAIN) : extremeDrainRatio;
+    }
+
+    private double highDrainRatio() {
+        return liveSettings != null ? liveSettings.getDouble(RiskSettings.MULE_HIGH_DRAIN) : highDrainRatio;
+    }
+
+    private int suspectScoreThreshold() {
+        return liveSettings != null ? (int) liveSettings.getLong(RiskSettings.MULE_SUSPECT_SCORE) : suspectScoreThreshold;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
     public MuleGraphService(JdbcClient db) {
         this(db, 100_000L, 0.95, 0.85, 50);
     }
 
-    @org.springframework.beans.factory.annotation.Autowired
     public MuleGraphService(
             JdbcClient db,
-            @org.springframework.beans.factory.annotation.Value("${elepay.risk.mule.min-inflow-minor-units:100000}") long minInflowMinorUnits,
-            @org.springframework.beans.factory.annotation.Value("${elepay.risk.mule.extreme-drain-ratio:0.95}") double extremeDrainRatio,
-            @org.springframework.beans.factory.annotation.Value("${elepay.risk.mule.high-drain-ratio:0.85}") double highDrainRatio,
-            @org.springframework.beans.factory.annotation.Value("${elepay.risk.mule.suspect-score:50}") int suspectScoreThreshold) {
+            long minInflowMinorUnits,
+            double extremeDrainRatio,
+            double highDrainRatio,
+            int suspectScoreThreshold) {
         this.db = db;
         this.minInflowMinorUnits = minInflowMinorUnits >= 0 ? minInflowMinorUnits : 100_000L;
         this.extremeDrainRatio = extremeDrainRatio;
@@ -153,18 +182,22 @@ public class MuleGraphService {
         int score = 0;
 
         // Drain ratio evaluation: mules retain very little money
-        if (inStats.totalInflow >= minInflowMinorUnits) {
-            if (drainRatio >= extremeDrainRatio) {
+        if (inStats.totalInflow >= minInflowMinorUnits()) {
+            if (drainRatio >= extremeDrainRatio()) {
                 score += 35;
                 factors.add(String.format("EXTREME_DRAIN_RATIO (%.1f%% of inflow transferred out immediately)", drainRatio * 100));
-            } else if (drainRatio >= highDrainRatio) {
+            } else if (drainRatio >= highDrainRatio()) {
                 score += 20;
                 factors.add(String.format("HIGH_DRAIN_RATIO (%.1f%% of inflow transferred out)", drainRatio * 100));
             }
         }
 
         // Funnel pattern: high in-degree to low out-degree
-        if (inStats.inDegree >= 4 && outStats.outDegree <= 2 && outStats.totalOutflow >= 50_000L) {
+        long funnelMinInDegree = Long.parseLong(liveValue(RiskSettings.FUNNEL_MIN_IN_DEGREE));
+        long funnelMaxOutDegree = Long.parseLong(liveValue(RiskSettings.FUNNEL_MAX_OUT_DEGREE));
+        long funnelMinOutflow = Long.parseLong(liveValue(RiskSettings.FUNNEL_MIN_OUTFLOW));
+        if (inStats.inDegree >= funnelMinInDegree && outStats.outDegree <= funnelMaxOutDegree
+                && outStats.totalOutflow >= funnelMinOutflow) {
             score += 35;
             factors.add(String.format("FUNNEL_CONSOLIDATION_PATTERN (In-degree %d -> Out-degree %d)", inStats.inDegree, outStats.outDegree));
         }
@@ -179,7 +212,7 @@ public class MuleGraphService {
         }
 
         int muleScore = Math.min(100, score);
-        boolean isSuspect = muleScore >= suspectScoreThreshold;
+        boolean isSuspect = muleScore >= suspectScoreThreshold();
 
         // Upsert node
         db.sql("""

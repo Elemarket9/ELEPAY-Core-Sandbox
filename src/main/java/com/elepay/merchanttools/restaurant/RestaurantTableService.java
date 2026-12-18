@@ -186,7 +186,10 @@ public class RestaurantTableService {
             .query(RestaurantTable.class)
             .optional()
             .orElseThrow(() -> ApiException.notFound("Table not found"));
-        if (table.currentOrderId() != null && status != TableStatus.OCCUPIED && status != TableStatus.BILL_PRINTED) {
+        if (status == TableStatus.BILL_PRINTED) {
+            throw ApiException.conflict("bill_print_confirmation_required", "Use the bill print confirmation action");
+        }
+        if (table.currentOrderId() != null && status != TableStatus.OCCUPIED) {
             throw ApiException.conflict("table_in_use",
                     "Cannot change status to " + status.name() + " while table has an active order");
         }
@@ -201,6 +204,35 @@ public class RestaurantTableService {
 
         return getTable(tableId).orElseThrow();
     }
+
+    /** Claims a vacant table for a newly created POS order inside that order's transaction. */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public void claimPosTable(UUID merchantId, UUID branchId, UUID tableId, UUID orderId,
+                              boolean allowUnassignedTable) {
+        var table = db.sql("""
+                SELECT COALESCE(branch_id, waiter_branch_id) AS branch_id, status, current_order_id
+                FROM restaurant_table WHERE id = :table AND merchant_id = :merchant
+                FOR UPDATE
+                """)
+                .param("table", tableId).param("merchant", merchantId)
+                .query((rs, row) -> new PosTableClaim(
+                        rs.getObject("branch_id", UUID.class), rs.getString("status"),
+                        rs.getObject("current_order_id", UUID.class)))
+                .optional().orElseThrow(() -> ApiException.notFound("Table not found"));
+        if (!java.util.Objects.equals(branchId, table.branchId())
+                && !(allowUnassignedTable && table.branchId() == null)) {
+            throw ApiException.notFound("Table not found in branch");
+        }
+        if (table.orderId() != null || !"AVAILABLE".equals(table.status())) {
+            throw ApiException.conflict("table_in_use", "Table is not available. Choose another table or open its active order.");
+        }
+        db.sql("""
+                UPDATE restaurant_table SET status = 'OCCUPIED', current_order_id = :order
+                WHERE id = :table AND merchant_id = :merchant
+                """).param("order", orderId).param("table", tableId).param("merchant", merchantId).update();
+    }
+
+    private record PosTableClaim(UUID branchId, String status, UUID orderId) {}
 
     @Transactional
     public RestaurantTable seatTable(UUID tableId, UUID orderId) {
@@ -237,12 +269,20 @@ public class RestaurantTableService {
 
     @Transactional
     public RestaurantTable markBillPrinted(UUID tableId) {
+        return markBillPrinted(tableId, null);
+    }
+
+    @Transactional
+    public RestaurantTable markBillPrinted(UUID tableId, UUID expectedOrderId) {
         RestaurantTable table = db.sql("SELECT " + TABLE_COLUMNS + " FROM restaurant_table WHERE id = :id FOR UPDATE")
             .param("id", tableId)
             .query(RestaurantTable.class)
             .optional()
             .orElseThrow(() -> ApiException.notFound("Table not found"));
 
+        if (expectedOrderId != null && !expectedOrderId.equals(table.currentOrderId())) {
+            throw ApiException.conflict("bill_order_changed", "This table’s order changed. Open its latest bill.");
+        }
         if (table.currentOrderId() == null) {
             throw ApiException.conflict("table_not_occupied", "Table does not have an active order");
         }
@@ -265,23 +305,6 @@ public class RestaurantTableService {
             .update();
 
         return getTable(tableId).orElseThrow();
-    }
-
-    @Transactional
-    public int markBillPrintedForOrder(UUID merchantId, UUID orderId) {
-        if (merchantId == null || orderId == null) {
-            return 0;
-        }
-        return db.sql("""
-            UPDATE restaurant_table
-            SET status = 'BILL_PRINTED'
-            WHERE merchant_id = :merchantId
-              AND current_order_id = :orderId
-              AND status = 'OCCUPIED'
-            """)
-            .param("merchantId", merchantId)
-            .param("orderId", orderId)
-            .update();
     }
 
     @Transactional

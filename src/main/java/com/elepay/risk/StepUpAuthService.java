@@ -1,5 +1,6 @@
 package com.elepay.risk;
 
+import com.elepay.common.SecretCodeHasher;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -21,11 +22,18 @@ import java.util.UUID;
 @Service
 public class StepUpAuthService {
 
+    /** Codes from {@link #issueChallenge}, checked by {@link #verifyChallenge}. */
+    static final String CHALLENGE_CODE = "step-up-challenge-code";
+    /** Codes from {@link #prepare}, checked by {@link #confirm}. Kept apart so neither flow accepts the other's rows. */
+    static final String PAYMENT_CODE = "step-up-payment-code";
+
     private final JdbcClient db;
+    private final SecretCodeHasher codeHasher;
     private final SecureRandom secureRandom = new SecureRandom();
 
-    public StepUpAuthService(JdbcClient db) {
+    public StepUpAuthService(JdbcClient db, SecretCodeHasher codeHasher) {
         this.db = db;
+        this.codeHasher = java.util.Objects.requireNonNull(codeHasher, "codeHasher");
     }
 
     public enum ChallengeType {
@@ -112,7 +120,7 @@ public class StepUpAuthService {
             secretCode = String.valueOf(codeInt);
         }
 
-        String codeHash = hashCode(secretCode);
+        String codeHash = codeHasher.hash(CHALLENGE_CODE, challengeToken, secretCode);
 
         db.sql("""
             INSERT INTO risk_step_up_challenges (
@@ -218,12 +226,9 @@ public class StepUpAuthService {
             return new VerificationResult(false, "Cryptographic payload mismatch: challenge was not issued for this action or recipient");
         }
 
-        // Verify secret code hash
-        String expectedHash = rec.secretCodeHash;
-        String actualHash = hashCode(secretCode);
-
-        if (!java.security.MessageDigest.isEqual(expectedHash.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                actualHash.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+        // Verify the secret code: keyed, bound to this challenge, constant time
+        String legacy = SecretCodeHasher.isKeyedFormat(rec.secretCodeHash) ? null : legacyHash(secretCode);
+        if (!codeHasher.matches(rec.secretCodeHash, CHALLENGE_CODE, challengeToken, secretCode, legacy)) {
             int newAttempts = rec.attempts + 1;
             String newStatus = newAttempts >= rec.maxAttempts ? "FAILED" : "PENDING";
             db.sql("UPDATE risk_step_up_challenges SET attempts = :attempts, status = :status WHERE id = :id")
@@ -243,7 +248,69 @@ public class StepUpAuthService {
         return new VerificationResult(true, "Successfully verified");
     }
 
-    private String hashCode(String code) {
+    /** A payment's code before it is saved. The code itself is only ever sent to the payer. */
+    record PreparedCheck(String token, String code, ActionPayload payload) {}
+
+    PreparedCheck prepare(ActionPayload payload) {
+        return new PreparedCheck("ch_" + UUID.randomUUID().toString().replace("-", ""),
+                String.valueOf(100_000 + secureRandom.nextInt(900_000)), payload);
+    }
+
+    @Transactional
+    void save(PreparedCheck check) {
+        db.sql("""
+                INSERT INTO risk_step_up_challenges (id, challenge_token, actor_id, bound_action, bound_payload_hash,
+                    challenge_type, secret_code_hash, status, attempts, max_attempts, expires_at)
+                VALUES (:id, :token, :actor, :action, :payload, 'SMS_OTP', :code, 'PENDING', 0, 3, now() + interval '10 minutes')""")
+                .param("id", UUID.randomUUID()).param("token", check.token()).param("actor", check.payload().actorId())
+                .param("action", check.payload().actionType()).param("payload", check.payload().computeHash())
+                .param("code", codeHasher.hash(PAYMENT_CODE, check.token(), check.code())).update();
+    }
+
+    long recentlyIssued(String payer) {
+        return db.sql("SELECT count(*) FROM risk_step_up_challenges WHERE actor_id = :a AND created_at > now() - interval '1 hour'")
+                .param("a", payer).query(Long.class).single();
+    }
+
+    /** Checks the code on its own, outside any payment, so a wrong guess still counts when nothing else is saved. */
+    @Transactional
+    VerificationResult confirm(String token, String code, String payer) {
+        record Row(UUID id, String hash, int attempts, int max) {}
+        var row = db.sql("""
+                SELECT id, secret_code_hash, attempts, max_attempts FROM risk_step_up_challenges
+                WHERE challenge_token = :t AND actor_id = :a AND status = 'PENDING' AND expires_at > now() FOR UPDATE""")
+                .param("t", token).param("a", payer)
+                .query((rs, i) -> new Row(rs.getObject(1, UUID.class), rs.getString(2), rs.getInt(3), rs.getInt(4)))
+                .optional().orElse(null);
+        if (row == null) return new VerificationResult(false, "This code is no longer valid. Start the payment again.");
+        String legacy = SecretCodeHasher.isKeyedFormat(row.hash()) || code == null ? null : legacyHash(token + ":" + code);
+        boolean right = codeHasher.matches(row.hash(), PAYMENT_CODE, token, code, legacy);
+        int left = row.max() - row.attempts() - 1;
+        db.sql("""
+                UPDATE risk_step_up_challenges SET status = :s, attempts = attempts + 1,
+                       verified_at = CASE WHEN :s = 'VERIFIED' THEN now() END WHERE id = :id""")
+                .param("s", right ? "VERIFIED" : left > 0 ? "PENDING" : "FAILED").param("id", row.id()).update();
+        return right ? new VerificationResult(true, "Confirmed") : new VerificationResult(false, left > 0
+                ? "That code is not right. Tries left: " + left : "Too many wrong codes. Start the payment again.");
+    }
+
+    /**
+     * Spends a confirmed check on exactly the payment it was made for, once. Part of the payment's transaction, so if the
+     * payment fails for another reason the check can still be used.
+     */
+    boolean use(String token, ActionPayload payload) {
+        return db.sql("""
+                UPDATE risk_step_up_challenges SET status = 'USED'
+                WHERE challenge_token = :t AND actor_id = :a AND bound_payload_hash = :p AND status = 'VERIFIED'
+                  AND expires_at > now()""")
+                .param("t", token).param("a", payload.actorId()).param("p", payload.computeHash()).update() == 1;
+    }
+
+    /**
+     * The constant-salt SHA-256 used before keyed hashing. Only compared against rows already stored, which expire
+     * within ten minutes; never written.
+     */
+    private static String legacyHash(String code) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             byte[] hash = digest.digest(("elepay_step_up_salt:" + code).getBytes(StandardCharsets.UTF_8));

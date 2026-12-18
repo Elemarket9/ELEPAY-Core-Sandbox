@@ -37,7 +37,15 @@ import tools.jackson.databind.ObjectMapper;
 
 @Service
 public class PosOrderService {
-    private static final Set<String> MOMO_NETWORKS = Set.of("mtn", "telecel", "airteltigo");
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(PosOrderService.class);
+    private java.util.Set<String> configuredNetworks = com.elepay.common.MomoNetworks.DEFAULTS;
+
+    @org.springframework.beans.factory.annotation.Value(com.elepay.common.MomoNetworks.COLLECTION)
+    void configureNetworks(String csv) {
+        configuredNetworks = com.elepay.common.MomoNetworks.parse(csv);
+    }
+
+    private static final String OFFLINE_ORDER_TYPE = "OFFLINE_SYNC";
     private static final Set<String> PAYABLE_STATUSES = Set.of("PENDING", "PARTIAL");
     private static final Set<String> RESTAURANT_ORDER_TYPES = Set.of("DINE_IN", "TAKEAWAY", "TAKEOUT", "DELIVERY", "RESTAURANT");
 
@@ -258,6 +266,19 @@ public class PosOrderService {
         return Math.addExact(basePrice, modifierPrice);
     }
 
+    private long offlineUnitPrice(UUID merchantId, OrderItemInput item) {
+        if (item == null || item.quantity() == null || item.quantity().signum() <= 0
+                || item.unitPricePesewas() < 0 || item.discountPesewas() < 0 || item.taxPesewas() < 0) {
+            throw new IllegalArgumentException("Invalid POS item amounts");
+        }
+        if (item.variantId() != null
+                && db.sql("SELECT count(*) FROM inventory_variant WHERE id = :id AND merchant_id = :m")
+                        .param("id", item.variantId()).param("m", merchantId).query(Long.class).single() == 0) {
+            throw ApiException.notFound("Variant not found");
+        }
+        return item.unitPricePesewas();
+    }
+
     private long resolveModifierAdditionalPrice(UUID merchantId, UUID variantId, String modifiersJson, String orderType) {
         long total = 0L;
         java.util.Set<UUID> seenOptionIds = new java.util.HashSet<>();
@@ -378,6 +399,59 @@ public class PosOrderService {
             long tipPesewas,
             String orderType
     ) {
+        return createOrder(merchantId, branchId, terminalId, cashierId, customerId, items, discountPesewas, taxPesewas,
+                tipPesewas, orderType, false);
+    }
+
+    /**
+     * Records a cash sale already completed while the till was offline. The customer has paid and left, so the sale
+     * keeps the prices charged and the cashier who made it, whatever the catalogue price or open shift is now.
+     */
+    @Transactional
+    PosOrder createOfflineOrder(UUID merchantId, UUID branchId, UUID terminalId, UUID cashierId, UUID customerId,
+                                List<OrderItemInput> items, long discountPesewas, long taxPesewas, long tipPesewas) {
+        return createOrder(merchantId, branchId, terminalId, cashierId, customerId, items, discountPesewas, taxPesewas,
+                tipPesewas, OFFLINE_ORDER_TYPE, true);
+    }
+
+    /** Items whose catalogue price now differs from the price charged offline, described for the merchant. */
+    List<String> offlinePriceDifferences(UUID merchantId, List<OrderItemInput> items) {
+        List<String> differences = new ArrayList<>();
+        for (OrderItemInput item : items) {
+            if (item.variantId() == null) continue;
+            long current;
+            try {
+                current = resolveAuthoritativeUnitPrice(merchantId, item, OFFLINE_ORDER_TYPE);
+            } catch (ApiException e) {
+                differences.add(item.itemName() + ": sold at " + cedis(item.unitPricePesewas())
+                        + ", current price unavailable");
+                continue;
+            }
+            if (current != item.unitPricePesewas()) {
+                differences.add(item.itemName() + ": sold at " + cedis(item.unitPricePesewas())
+                        + ", price is now " + cedis(current));
+            }
+        }
+        return differences;
+    }
+
+    private static String cedis(long pesewas) {
+        return "GHS " + BigDecimal.valueOf(pesewas, 2).toPlainString();
+    }
+
+    private PosOrder createOrder(
+            UUID merchantId,
+            UUID branchId,
+            UUID terminalId,
+            UUID cashierId,
+            UUID customerId,
+            List<OrderItemInput> items,
+            long discountPesewas,
+            long taxPesewas,
+            long tipPesewas,
+            String orderType,
+            boolean completedOffline
+    ) {
         UUID orderId = UUID.randomUUID();
         String orderNumber = generateOrderNumber();
 
@@ -388,7 +462,7 @@ public class PosOrderService {
         if (terminalId != null) {
             var activeShift = cashierService.getActiveShift(terminalId);
             if (activeShift.isPresent()) {
-                if (effectiveCashierId != null && !effectiveCashierId.equals(activeShift.get().cashierId())) {
+                if (!completedOffline && effectiveCashierId != null && !effectiveCashierId.equals(activeShift.get().cashierId())) {
                     throw ApiException.forbidden("Cashier does not match active terminal shift");
                 }
                 if (effectiveCashierId == null) {
@@ -398,7 +472,7 @@ public class PosOrderService {
         }
         if (effectiveCashierId != null) {
             var cashier = cashierService.getCashier(effectiveCashierId)
-                    .filter(c -> c.merchantId().equals(merchantId) && c.isActive())
+                    .filter(c -> c.merchantId().equals(merchantId) && (completedOffline || c.isActive()))
                     .orElseThrow(() -> ApiException.notFound("Active cashier not found"));
             effectiveCashierId = cashier.id();
         }
@@ -408,7 +482,8 @@ public class PosOrderService {
         List<Long> lineTotals = new ArrayList<>(items.size());
         long subtotal = 0L;
         for (OrderItemInput item : items) {
-            long unitPrice = resolveAuthoritativeUnitPrice(merchantId, item, effectiveOrderType);
+            long unitPrice = completedOffline ? offlineUnitPrice(merchantId, item)
+                    : resolveAuthoritativeUnitPrice(merchantId, item, effectiveOrderType);
             long lineTotal = itemTotal(item, unitPrice);
             unitPrices.add(unitPrice);
             lineTotals.add(lineTotal);
@@ -592,16 +667,18 @@ public class PosOrderService {
                 FROM pos_order_item
                 WHERE order_id = :id AND NOT voided
                 """).param("id", orderId).query(Long.class).single();
+        long tax = taxFor(order, Math.subtractExact(subtotal, order.discountPesewas()));
         long total = Math.addExact(
-                Math.addExact(Math.subtractExact(subtotal, order.discountPesewas()), order.taxPesewas()),
+                Math.addExact(Math.subtractExact(subtotal, order.discountPesewas()), tax),
                 order.tipPesewas());
 
         db.sql("""
                 UPDATE pos_order
-                SET subtotal_pesewas = :subtotal, total_pesewas = :total
+                SET subtotal_pesewas = :subtotal, tax_pesewas = :tax, total_pesewas = :total
                 WHERE id = :id
                 """)
                 .param("subtotal", subtotal)
+                .param("tax", tax)
                 .param("total", total)
                 .param("id", orderId)
                 .update();
@@ -659,7 +736,12 @@ public class PosOrderService {
         int round = Math.max(kdsNext, itemNext);
         String clientRef = "pos:" + orderId + ":r" + round;
 
-        UUID tableId = tableIdOverride != null ? tableIdOverride : resolveOrderTableId(order.merchantId(), orderId);
+        UUID boundTable = resolveOrderTableId(order.merchantId(), orderId);
+        if (mode == DiningMode.DINE_IN && boundTable != null && tableIdOverride != null
+                && !boundTable.equals(tableIdOverride)) {
+            throw ApiException.conflict("order_table_mismatch", "This dine-in order is already assigned to another table");
+        }
+        UUID tableId = tableIdOverride != null ? tableIdOverride : boundTable;
         String serverName = (serverNameOverride != null && !serverNameOverride.isBlank())
                 ? serverNameOverride
                 : (order.cashierId() == null ? null
@@ -722,7 +804,8 @@ public class PosOrderService {
     private Optional<Link> link(UUID orderId) {
         return db.sql("""
                 SELECT id, order_id, checkout_ref, amount, status, split_key FROM pos_checkout_link
-                WHERE order_id = :id AND status IN ('open','applied') ORDER BY created_at DESC LIMIT 1
+                WHERE order_id = :id AND status IN ('open','applied')
+                ORDER BY (status = 'open') DESC, created_at DESC LIMIT 1
                 """).param("id", orderId).query(Link.class).optional();
     }
 
@@ -731,6 +814,7 @@ public class PosOrderService {
         return db.sql("""
                 SELECT id, order_id, checkout_ref, amount, status, split_key FROM pos_checkout_link
                 WHERE order_id = :id AND COALESCE(split_key, '') = :splitKey AND status IN ('open','applied')
+                ORDER BY (status = 'open') DESC, created_at DESC
                 LIMIT 1
                 """).param("id", orderId).param("splitKey", normalized).query(Link.class).optional();
     }
@@ -752,7 +836,8 @@ public class PosOrderService {
     public DigitalCheckout startDigital(UUID orderId, String actor) {
         PosOrder order = lockOrder(orderId);
         Optional<Link> existing = linkForSplit(orderId, null);
-        if (existing.isPresent()) {
+        // An applied link on a bill that still owes money was an earlier part payment: start a new checkout for the rest.
+        if (existing.isPresent() && ("open".equals(existing.get().status()) || !PAYABLE_STATUSES.contains(order.status()))) {
             Link l = existing.get();
             return new DigitalCheckout(l.id(), orderId, l.checkoutRef(), l.amount(), l.status(), checkout.payUrl(l.checkoutRef()));
         }
@@ -806,6 +891,51 @@ public class PosOrderService {
             throw ApiException.conflict("checkout_paid", "Paid checkout cannot be cancelled");
         checkout.cancel(order.merchantId(), order.branchId(), l.checkoutRef(), actor);
         db.sql("UPDATE pos_checkout_link SET status = 'cancelled' WHERE id = :id").param("id", l.id()).update();
+    }
+
+    /** Clears a checkout that expired or was cancelled unpaid, so the till can open a new one for the same bill. */
+    @Transactional
+    void releaseLapsedCheckout(UUID orderId, String splitKey, String actor) {
+        PosOrder order = lockOrder(orderId);
+        linkForSplit(orderId, splitKey)
+                .filter(l -> "open".equals(l.status()) && checkout.hasLapsed(l.checkoutRef()))
+                .ifPresent(l -> {
+                    checkout.cancel(order.merchantId(), order.branchId(), l.checkoutRef(), actor);
+                    db.sql("UPDATE pos_checkout_link SET status = 'cancelled' WHERE id = :id").param("id", l.id()).update();
+                });
+    }
+
+    /** The tax once the amount to be taxed changes: worked out again when the order carries a rate, else unchanged. */
+    long taxFor(PosOrder order, long taxable) {
+        Integer bps = db.sql("SELECT tax_bps FROM pos_order WHERE id = :id").param("id", order.id())
+                .query((rs, i) -> java.util.Optional.ofNullable(rs.getObject(1, Integer.class))).single().orElse(null);
+        return bps == null ? order.taxPesewas() : taxAt(taxable, bps);
+    }
+
+    /** Tax on an amount, rounded half-up to the pesewa. */
+    static long taxAt(long taxable, int bps) {
+        if (bps == 0 || taxable <= 0) return 0;
+        return java.math.BigDecimal.valueOf(taxable).multiply(java.math.BigDecimal.valueOf(bps))
+                .divide(java.math.BigDecimal.valueOf(10_000), 0, java.math.RoundingMode.HALF_UP).longValueExact();
+    }
+
+    /** Puts the restaurant's table-service tax rate on a new, unpaid order and returns it with its final total. */
+    @Transactional
+    public PosOrder applyTableTax(UUID orderId) {
+        PosOrder order = lockOrder(orderId);
+        int bps = db.sql("SELECT table_tax_bps FROM pos_merchant_settings WHERE merchant_id = :m")
+                .param("m", order.merchantId()).query(Integer.class).optional().orElse(0);
+        if (bps == 0) return order;
+        if (!"PENDING".equals(order.status()) || order.paidPesewas() > 0) {
+            throw ApiException.conflict("order_not_modifiable", "Tax can only be set on an unpaid order");
+        }
+        long taxable = Math.subtractExact(order.subtotalPesewas(), order.discountPesewas());
+        long tax = taxAt(taxable, bps);
+        db.sql("UPDATE pos_order SET tax_bps = :bps, tax_pesewas = :tax, total_pesewas = :total WHERE id = :id")
+                .param("bps", bps).param("tax", tax)
+                .param("total", Math.addExact(Math.addExact(taxable, tax), order.tipPesewas()))
+                .param("id", orderId).update();
+        return getOrder(orderId).orElseThrow();
     }
 
     @Transactional
@@ -919,15 +1049,11 @@ public class PosOrderService {
             throw ApiException.badRequest("amount_exceeds_balance", "Digital tender amount cannot exceed remaining balance");
         }
 
-        Optional<Link> existing = linkForSplit(orderId, splitKey);
+        // An applied link here was an earlier part payment (the balance checked above is still owed), so it is not reused.
+        Optional<Link> existing = linkForSplit(orderId, splitKey).filter(l -> "open".equals(l.status()));
         Link linkRecord;
         if (existing.isPresent()) {
             linkRecord = existing.get();
-            if ("applied".equals(linkRecord.status())) {
-                return new TenderResult(orderId, order.status(), req.tenderType(), linkRecord.amount(),
-                        linkRecord.id(), linkRecord.checkoutRef(), null, "paid",
-                        checkout.payUrl(linkRecord.checkoutRef()), null, null, "Tender already applied", order);
-            }
             if (linkRecord.amount() != amount) {
                 throw ApiException.conflict("open_checkout_amount_mismatch",
                         "An open digital checkout exists for a different amount; cancel it before changing tender amount");
@@ -956,8 +1082,8 @@ public class PosOrderService {
             case MOMO -> {
                 String msisdn = References.msisdn(req.phone());
                 String network = req.network() == null ? null : req.network().trim().toLowerCase();
-                if (network == null || !MOMO_NETWORKS.contains(network)) {
-                    throw ApiException.badRequest("invalid_network", "Choose mtn, telecel or airteltigo");
+                if (network == null || !configuredNetworks.contains(network)) {
+                    throw ApiException.badRequest("invalid_network", "Choose a configured mobile money network");
                 }
                 var railRes = checkout.startAndSubmitRail(linkRecord.checkoutRef(), "momo", msisdn, network, req.email());
                 yield new TenderResult(orderId, order.status(), TenderType.MOMO, linkRecord.amount(),
@@ -974,7 +1100,7 @@ public class PosOrderService {
             }
             case GHQR -> {
                 String terminalRef = order.terminalId() != null ? order.terminalId().toString().replace("-", "") : "POS";
-                // Show the code the rail generated: its reference is the one GhIPSS reports back on payment.
+                // Show the code the rail generated: its reference is the one the rail reports back on payment.
                 var railRes = checkout.startAndSubmitRail(linkRecord.checkoutRef(), "ghqr", null, null, req.email());
                 if (railRes.redirectUrl() == null || railRes.redirectUrl().isBlank()) {
                     throw ApiException.unprocessable("ghqr_unavailable", "GhQR is not available right now; choose another way to pay");
@@ -996,14 +1122,25 @@ public class PosOrderService {
         };
     }
 
+    /** Runs after the wallet payment commits, so it needs a transaction of its own. */
+    @EventListener
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+    public void onWalletCheckoutPaid(PosCheckoutGateway.WalletCheckoutPaid event) {
+        applyPaidCheckout(event.reference(), event.method(), event.journalTx());
+    }
+
     @EventListener
     @Transactional
     public void onCheckoutPaid(PosCheckoutGateway.CheckoutPaidEvent event) {
+        applyPaidCheckout(event.reference(), event.method(), event.journalTx());
+    }
+
+    private void applyPaidCheckout(String reference, String method, UUID journalTx) {
         Optional<UUID> orderIdOpt = db.sql("""
                 SELECT order_id
                 FROM pos_checkout_link
                 WHERE checkout_ref = :ref
-                """).param("ref", event.reference()).query(UUID.class).optional();
+                """).param("ref", reference).query(UUID.class).optional();
         if (orderIdOpt.isEmpty()) {
             return; // Not a POS checkout
         }
@@ -1014,7 +1151,7 @@ public class PosOrderService {
                 FROM pos_checkout_link
                 WHERE checkout_ref = :ref
                 FOR UPDATE
-                """).param("ref", event.reference()).query(Link.class).optional();
+                """).param("ref", reference).query(Link.class).optional();
         if (linkOpt.isEmpty()) {
             return;
         }
@@ -1029,12 +1166,12 @@ public class PosOrderService {
                     "orderStatus", String.valueOf(order.status()),
                     "checkoutRef", l.checkoutRef(),
                     "amountPesewas", String.valueOf(l.amount()),
-                    "journalTx", String.valueOf(event.journalTx())));
+                    "journalTx", String.valueOf(journalTx)));
             return;
         }
-        TenderType tenderType = mapMethodToTenderType(event.method());
+        TenderType tenderType = mapMethodToTenderType(method);
         db.sql("UPDATE pos_checkout_link SET status = 'applied', journal_tx = :journal WHERE id = :id")
-                .param("journal", event.journalTx())
+                .param("journal", journalTx)
                 .param("id", l.id())
                 .update();
         recordTender(order, tenderType, l.amount(), l.checkoutRef(), l.splitKey());
@@ -1205,8 +1342,12 @@ public class PosOrderService {
 
         // Update active shift ONLY for CASH (external tenders are excluded from shift cash drawer)
         if (tenderType == TenderType.CASH && order.terminalId() != null) {
-            cashierService.getActiveShift(order.terminalId())
-                    .ifPresent(shift -> cashierService.recordCashTender(shift.id(), applied));
+            if (OFFLINE_ORDER_TYPE.equals(order.orderType()) && order.cashierId() != null) {
+                cashierService.recordOfflineCash(order.terminalId(), order.cashierId(), applied);
+            } else {
+                cashierService.getActiveShift(order.terminalId())
+                        .ifPresent(shift -> cashierService.recordCashTender(shift.id(), applied));
+            }
         }
 
         if (splitKey != null) {
@@ -1301,87 +1442,104 @@ public class PosOrderService {
                 .orElse(null);
     }
 
-    private void deductInventoryForOrder(PosOrder order) {
-        UUID orderId = order.id();
-        UUID merchantId = order.merchantId();
-        Optional<UUID> warehouseOpt;
-        if (order.branchId() != null) {
-            warehouseOpt = db.sql("""
-                    SELECT id FROM inventory_warehouse
-                    WHERE merchant_id = :m AND branch_id = :b AND is_active = true
-                    LIMIT 1
-                    """)
-                    .param("m", merchantId)
-                    .param("b", order.branchId())
-                    .query(UUID.class)
-                    .optional();
-        } else {
-            warehouseOpt = db.sql("""
-                    SELECT id FROM inventory_warehouse
-                    WHERE merchant_id = :m AND branch_id IS NULL AND is_active = true
-                    LIMIT 1
-                    """)
-                    .param("m", merchantId)
-                    .query(UUID.class)
-                    .optional()
-                    .or(() -> db.sql("""
-                            SELECT id FROM inventory_warehouse
-                            WHERE merchant_id = :m AND is_active = true
-                            ORDER BY created_at ASC LIMIT 1
-                            """).param("m", merchantId).query(UUID.class).optional());
-        }
+    private record StockDeductionLine(UUID variantId, String itemName, BigDecimal quantity,
+                                      boolean trackInventory, boolean hasRecipe) {}
 
-        if (warehouseOpt.isEmpty()) {
+    private void deductInventoryForOrder(PosOrder order) {
+        List<UUID> eligible;
+        List<StockDeductionLine> stockLines;
+        try {
+            // Tracking the sellable SKU is distinct from tracking ingredients for a configured recipe.
+            stockLines = savepointTx.execute(st -> db.sql("""
+                    SELECT i.variant_id, i.item_name, i.quantity, v.track_inventory,
+                           EXISTS (SELECT 1 FROM restaurant_recipe r
+                                   JOIN restaurant_recipe_ingredient ri ON ri.recipe_id = r.id
+                                   WHERE r.merchant_id = :merchant AND r.menu_item_variant_id = i.variant_id
+                           ) AS has_recipe
+                    FROM pos_order_item i
+                    JOIN inventory_variant v ON v.id = i.variant_id AND v.merchant_id = :merchant
+                    WHERE i.order_id = :order AND NOT i.voided
+                    ORDER BY i.id
+                    """).param("merchant", order.merchantId()).param("order", order.id())
+                    .query(StockDeductionLine.class).list().stream()
+                    .filter(line -> line.trackInventory() || line.hasRecipe()).toList());
+            if (stockLines.isEmpty()) return;
+            // A branch sale draws from the branch's own store. A branch without one draws from the merchant-wide
+            // store (the single "Main store" the console sets up), and a branchless sale needs that store too.
+            // Never another branch's store, even if it has stock.
+            eligible = savepointTx.execute(st -> {
+                List<UUID> own = activeWarehouses(order.merchantId(), order.branchId());
+                return own.isEmpty() && order.branchId() != null ? activeWarehouses(order.merchantId(), null) : own;
+            });
+        } catch (RuntimeException e) {
+            log.warn("Inventory configuration lookup failed for paid POS order {}", order.id(), e);
+            queueInventoryIssue("pos_inventory_location", "pos-order:" + order.id(), Map.of(
+                    "orderId", order.id(), "merchantId", order.merchantId(),
+                    "reason", "warehouse_lookup_failed", "action", "Check warehouse configuration and reconcile this paid order."));
             return;
         }
 
-        UUID warehouseId = warehouseOpt.get();
-        List<PosOrderItem> items = listOrderItems(orderId);
-        for (PosOrderItem item : items) {
-            if (item.variantId() != null) {
+        if (eligible.size() != 1) {
+            String reason = eligible.isEmpty() ? "no_eligible_warehouse" : "ambiguous_warehouse";
+            queueInventoryIssue("pos_inventory_location", "pos-order:" + order.id(), Map.of(
+                    "orderId", order.id(), "merchantId", order.merchantId(),
+                    "branchId", order.branchId() == null ? "merchant-wide" : order.branchId().toString(),
+                    "reason", reason,
+                    "lines", stockLines.stream().map(line -> Map.of("variantId", line.variantId(),
+                            "item", line.itemName(), "quantity", line.quantity())).toList(),
+                    "action", "Set up one active stock store for this branch, or one merchant-wide store, and adjust stock for this paid order."));
+            return;
+        }
+
+        UUID warehouseId = eligible.getFirst();
+        for (StockDeductionLine item : stockLines) {
+            if (item.trackInventory()) {
                 try {
                     savepointTx.executeWithoutResult(st -> stockService.deductStock(
-                            warehouseId,
-                            item.variantId(),
-                            item.quantity(),
-                            MovementType.SALE_DEDUCTION,
-                            orderId,
-                            "POS Sale Order " + orderId
-                    ));
-                } catch (Exception e) {
-                    opsQueue.raise(
-                            "pos_low_stock",
-                            "medium",
-                            "pos-order:" + orderId + ":variant:" + item.variantId(),
-                            Map.of(
-                                    "orderId", orderId.toString(),
-                                    "merchantId", merchantId.toString(),
-                                    "warehouseId", warehouseId.toString(),
-                                    "variantId", item.variantId().toString(),
-                                    "quantity", item.quantity().toPlainString(),
-                                    "error", String.valueOf(e.getMessage())
-                            )
-                    );
-                }
-                try {
-                    savepointTx.executeWithoutResult(st ->
-                            recipeCostingService.deductRecipeStock(item.variantId(), item.quantity(), warehouseId, orderId));
-                } catch (Exception e) {
-                    opsQueue.raise(
-                            "pos_recipe_low_stock",
-                            "medium",
-                            "pos-order:" + orderId + ":recipe:" + item.variantId(),
-                            Map.of(
-                                    "orderId", orderId.toString(),
-                                    "merchantId", merchantId.toString(),
-                                    "warehouseId", warehouseId.toString(),
-                                    "variantId", item.variantId().toString(),
-                                    "quantity", item.quantity().toPlainString(),
-                                    "error", String.valueOf(e.getMessage())
-                            )
-                    );
+                            warehouseId, item.variantId(), item.quantity(), MovementType.SALE_DEDUCTION,
+                            order.id(), "POS Sale Order " + order.id()));
+                } catch (RuntimeException e) {
+                    log.warn("Stock deduction failed for paid POS order {}, variant {}", order.id(), item.variantId(), e);
+                    queueInventoryIssue("pos_low_stock", "pos-order:" + order.id() + ":variant:" + item.variantId(),
+                            inventoryIssue(order, warehouseId, item, "Check available stock and reconcile this paid order."));
                 }
             }
+            if (item.hasRecipe()) {
+                try {
+                    savepointTx.executeWithoutResult(st ->
+                            recipeCostingService.deductRecipeStock(item.variantId(), item.quantity(), warehouseId, order.id()));
+                } catch (RuntimeException e) {
+                    log.warn("Recipe stock deduction failed for paid POS order {}, variant {}", order.id(), item.variantId(), e);
+                    queueInventoryIssue("pos_recipe_low_stock", "pos-order:" + order.id() + ":recipe:" + item.variantId(),
+                            inventoryIssue(order, warehouseId, item, "Check ingredient stock and reconcile this paid order."));
+                }
+            }
+        }
+    }
+
+    /** Up to two active stores of the merchant at this branch, or merchant-wide ones when the branch is null. */
+    private List<UUID> activeWarehouses(UUID merchantId, UUID branchId) {
+        return db.sql("""
+                SELECT id FROM inventory_warehouse
+                WHERE merchant_id = :merchant AND branch_id IS NOT DISTINCT FROM :branch
+                  AND is_active = true
+                ORDER BY id
+                LIMIT 2
+                """)
+                .param("merchant", merchantId).param("branch", branchId)
+                .query(UUID.class).list();
+    }
+
+    private static Map<String, Object> inventoryIssue(PosOrder order, UUID warehouseId, StockDeductionLine item, String action) {
+        return Map.of("orderId", order.id(), "merchantId", order.merchantId(), "warehouseId", warehouseId,
+                "variantId", item.variantId(), "quantity", item.quantity(), "action", action);
+    }
+
+    private void queueInventoryIssue(String kind, String subject, Map<String, ?> details) {
+        try {
+            savepointTx.executeWithoutResult(st -> opsQueue.raise(kind, "medium", subject, details));
+        } catch (RuntimeException e) {
+            log.error("Could not queue inventory reconciliation for {} ({})", subject, kind, e);
         }
     }
 }

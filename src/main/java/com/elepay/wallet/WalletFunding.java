@@ -1,11 +1,11 @@
 package com.elepay.wallet;
 
+import com.elepay.common.MomoNetworks;
 import com.elepay.common.ApiException;
 import com.elepay.common.Idempotency;
 import com.elepay.common.References;
 import com.elepay.common.OpsQueue;
 import com.elepay.ledger.Ledger;
-import com.elepay.operations.EmtechCapture;
 import com.elepay.outbox.Outbox;
 import com.elepay.rails.RailEvents;
 import com.elepay.rails.RailTransactions;
@@ -15,7 +15,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.context.event.EventListener;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -31,7 +30,15 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 @RequestMapping("/v1/wallet")
 class WalletFunding {
-    private static final Set<String> NETWORKS = Set.of("mtn", "telecel", "airteltigo");
+    private Set<String> momoNetworks = MomoNetworks.DEFAULTS;
+
+    @org.springframework.beans.factory.annotation.Value(MomoNetworks.COLLECTION)
+    void setMomoNetworks(String csv) {
+        momoNetworks = MomoNetworks.parse(csv);
+    }
+
+    /** Rail purpose for returning a collected top-up that could not be credited to the wallet. */
+    static final String TOPUP_REFUND_PURPOSE = "wallet_topup_refund";
 
     private final JdbcClient db;
     private final Wallets wallets;
@@ -40,33 +47,29 @@ class WalletFunding {
     private final Ledger ledger;
     private final Outbox outbox;
     private final TransactionTemplate tx;
-    private final EmtechCapture regulatory;
     private final TransferLimits limits;
     private final OpsQueue ops;
 
     @org.springframework.beans.factory.annotation.Value("${elepay.wallet.topup-own-msisdn-only:true}")
     private boolean ownMsisdnOnly = true;
 
-    @org.springframework.beans.factory.annotation.Value("${elepay.wallet.topup.max-pesewas:100000000}")
-    private long maxTopupPesewas = 1_000_000_00L;
+    private com.elepay.common.SettingValues liveSettings;
 
-    private Set<String> momoNetworks = NETWORKS;
-
+    /** Business values are console settings (maker-checker), not environment variables. */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
-    void setMomoNetworks(@org.springframework.beans.factory.annotation.Value("${elepay.wallet.momo-networks:mtn,telecel,airteltigo}") String csv) {
-        if (csv != null && !csv.isBlank()) {
-            Set<String> parsed = java.util.Arrays.stream(csv.split(","))
-                    .map(s -> s.trim().toLowerCase(java.util.Locale.ROOT))
-                    .filter(s -> !s.isEmpty())
-                    .collect(java.util.stream.Collectors.toUnmodifiableSet());
-            if (!parsed.isEmpty()) {
-                this.momoNetworks = parsed;
-            }
-        }
+    void setPlatformSettings(com.elepay.common.PlatformSettings platformSettings) {
+        this.liveSettings = platformSettings;
     }
 
+    /** Largest single top-up (Settings → Wallets). */
+    private long maxTopupPesewas() {
+        return (liveSettings != null ? liveSettings : com.elepay.common.SettingValues.DEFAULTS).getLong(WalletSettings.MAX_TOPUP);
+    }
+
+
+
     WalletFunding(JdbcClient db, Wallets wallets, RailTransactions rails, Idempotency idempotency, Ledger ledger,
-                  Outbox outbox, PlatformTransactionManager tm, EmtechCapture regulatory, TransferLimits limits,
+                  Outbox outbox, PlatformTransactionManager tm, TransferLimits limits,
                   OpsQueue ops) {
         this.db = db;
         this.wallets = wallets;
@@ -75,12 +78,11 @@ class WalletFunding {
         this.ledger = ledger;
         this.outbox = outbox;
         this.tx = new TransactionTemplate(tm);
-        this.regulatory = regulatory;
         this.limits = limits;
         this.ops = ops;
     }
 
-    record TopUp(@Positive @Max(1_000_000_00L) long amount, @NotBlank @Pattern(regexp = "momo|card") String method,
+    record TopUp(@Positive @Max(WalletSettings.TOPUP_CEILING) long amount, @NotBlank @Pattern(regexp = "momo|card") String method,
                  @Size(max = 40) String phone, @Size(max = 20) String network) {}
 
     record Operation(UUID id, String reference, String kind, long amount, String status, String counterparty,
@@ -89,8 +91,8 @@ class WalletFunding {
     @PostMapping("/topups")
     public Operation topUp(@RequestHeader("Idempotency-Key") String key,
                            @RequestHeader(value = "X-Elepay-Channel", required = false) String channel,
-                           HttpServletRequest http,
                            @Valid @RequestBody TopUp request) {
+        long maxTopupPesewas = maxTopupPesewas();
         if (maxTopupPesewas > 0 && request.amount() > maxTopupPesewas) {
             throw ApiException.badRequest("amount_too_large", "Top-up amount exceeds configured limit");
         }
@@ -98,7 +100,7 @@ class WalletFunding {
         String msisdn = null;
         if (request.method().equals("momo")) {
             msisdn = References.msisdn(request.phone());
-            if (request.network() == null || !momoNetworks.contains(request.network())) throw ApiException.badRequest("invalid_network", "Choose mtn, telecel or airteltigo");
+            if (request.network() == null || !momoNetworks.contains(request.network())) throw ApiException.badRequest("invalid_network", "Choose a network from " + String.join(", ", momoNetworks));
         }
         String phone = msisdn;
         if (ownMsisdnOnly && msisdn != null) {
@@ -108,23 +110,20 @@ class WalletFunding {
             }
         }
         String payChannel = "MOBILE_APP".equals(channel) ? "MOBILE_APP" : "WEB";
-        String coarseIp = http.getRemoteAddr();
         Operation created = tx.execute(s -> idempotency.execute("wallet-topup:" + customer, key, request, Operation.class, () -> {
             limits.checkCredit(customer, request.amount());
             UUID id = UUID.randomUUID();
             String reference = References.next("TOP");
-            var origin = regulatory.customerOrigin(customer, payChannel, coarseIp);
             var railTx = rails.create(rails.defaultRail(), "charge", "wallet_topup", id, request.amount(),
                     new RailTransactions.Request(request.method(), phone, request.network(), null, null,
                             "ELEPAY wallet top-up " + reference, null, null, null, null, null, null));
             db.sql("""
                     INSERT INTO wallet_operation (id, reference, customer_id, kind, amount, status, rail_tx, counterparty,
-                        channel, origin_city, origin_region, origin_country, origin_source)
-                    VALUES (:id, :ref, :c, 'topup', :amount, 'pending', :tx, :cp, :channel, :city, :region, :country, :source)""")
+                        channel)
+                    VALUES (:id, :ref, :c, 'topup', :amount, 'pending', :tx, :cp, :channel)""")
                     .param("id", id).param("ref", reference).param("c", customer).param("amount", request.amount())
                     .param("tx", railTx.id()).param("cp", request.method() + (phone == null ? "" : " +" + phone))
-                    .param("channel", payChannel).param("city", origin.city()).param("region", origin.region())
-                    .param("country", origin.country()).param("source", origin.source()).update();
+                    .param("channel", payChannel).update();
             return operation(id);
         }));
         UUID railTx = db.sql("SELECT rail_tx FROM wallet_operation WHERE id = :id").param("id", created.id())
@@ -198,6 +197,25 @@ class WalletFunding {
         try {
             limits.checkCredit(customer, event.amount());
         } catch (ApiException e) {
+            // The payer's money has been collected but cannot be credited (KYC tier cap, or the wallet was
+            // closed meanwhile). Send it straight back over the same rail rather than leaving it in suspense.
+            var original = rails.find(event.railTxId()).orElse(null);
+            if (original != null && rails.canRefund(original)) {
+                var held = ledger.post(Ledger.Posting.of("wallet-topup-refund", event.purposeId().toString(),
+                        "wallet_topup_refund", List.of(
+                                Ledger.Leg.debit(clearing, event.amount()),
+                                Ledger.Leg.credit(Ledger.REFUNDS_IN_FLIGHT, event.amount())))
+                        .describedAs(reference + " returned: tier limit exceeded"));
+                var refund = rails.create(original.rail(), "refund", TOPUP_REFUND_PURPOSE, event.purposeId(),
+                        event.amount(), rails.refundRequestFor(original, "ELEPAY top-up returned " + reference));
+                db.sql("UPDATE wallet_operation SET status = 'returned', journal_tx = :tx, updated_at = now() WHERE id = :id")
+                        .param("tx", held.transactionId()).param("id", event.purposeId()).update();
+                ops.raise("topup_returned_tier_limit", "medium", "wallet_operation:" + reference, Map.of(
+                        "customerId", customer.toString(), "amount", event.amount(), "rail", event.rail(),
+                        "reason", e.getMessage(), "refundRailTx", refund.id().toString()));
+                afterCommit(() -> rails.submit(refund.id()));
+                return;
+            }
             var suspensePosted = ledger.post(Ledger.Posting.of("wallet-topup-suspense", event.purposeId().toString(),
                     "suspense", List.of(
                             Ledger.Leg.debit(clearing, event.amount()),
@@ -218,16 +236,87 @@ class WalletFunding {
                 Ledger.Leg.credit(CustomerDirectory.available(customer), event.amount()))).describedAs(reference));
         db.sql("UPDATE wallet_operation SET status = 'completed', journal_tx = :tx, updated_at = now() WHERE id = :id")
                 .param("tx", posted.transactionId()).param("id", event.purposeId()).update();
-        regulatory.walletTopup(event.purposeId(), null);
         outbox.publish("wallet", reference, "wallet.topup.completed",
                 Map.of("reference", reference, "amount", event.amount()), Set.of());
+    }
+
+    /** A returned top-up reached the payer: release the funds held for it. */
+    @EventListener
+    @Transactional
+    void onTopupRefundSucceeded(RailEvents.Succeeded event) {
+        if (!event.purpose().equals(TOPUP_REFUND_PURPOSE)) return;
+        String clearing = ledger.openStripedSystem(Ledger.clearing(event.rail()), "clearing", Ledger.GHS, true, event.purposeId());
+        ledger.post(Ledger.Posting.of("wallet-topup-refund-completion", event.railTxId().toString(),
+                "wallet_topup_refund_completion", List.of(
+                        Ledger.Leg.debit(Ledger.REFUNDS_IN_FLIGHT, event.amount()),
+                        Ledger.Leg.credit(clearing, event.amount()))));
+    }
+
+    /**
+     * The rail delivered a top-up return it had first reported as failed. The money is still held in refunds in
+     * flight (nothing retries a top-up return automatically), so the return is completed now, under the same key a
+     * timely success would have used, so that operations do not retry it or credit the wallet as well. If refunds in
+     * flight no longer covers it (it was settled by hand meanwhile), the rest is recorded against
+     * {@link Ledger#LATE_RAIL_SUCCESS_RECEIVABLE} instead of failing the callback.
+     */
+    @EventListener
+    @Transactional
+    void onTopupRefundLateSucceeded(RailEvents.LateSucceeded event) {
+        if (!event.purpose().equals(TOPUP_REFUND_PURPOSE)) return;
+        String clearing = ledger.openStripedSystem(Ledger.clearing(event.rail()), "clearing", Ledger.GHS, true, event.purposeId());
+        long covered = Math.min(event.amount(), Math.max(0, ledger.lockBalance(Ledger.REFUNDS_IN_FLIGHT)));
+        long shortfall = event.amount() - covered;
+        var legs = new java.util.ArrayList<Ledger.Leg>();
+        if (covered > 0) legs.add(Ledger.Leg.debit(Ledger.REFUNDS_IN_FLIGHT, covered));
+        if (shortfall > 0) {
+            ledger.openSystem(Ledger.LATE_RAIL_SUCCESS_RECEIVABLE, "suspense", Ledger.GHS, true);
+            legs.add(Ledger.Leg.debit(Ledger.LATE_RAIL_SUCCESS_RECEIVABLE, shortfall));
+        }
+        legs.add(Ledger.Leg.credit(clearing, event.amount()));
+        var posted = ledger.post(Ledger.Posting.of("wallet-topup-refund-completion", event.railTxId().toString(),
+                "wallet_topup_refund_completion", legs)
+                .describedAs("Top-up return delivered by the rail after it was reported failed"));
+        ops.raise("topup_return_paid_late", "high", "wallet_operation:" + event.purposeId(), Map.of(
+                "amount", event.amount(), "railTx", event.railTxId().toString(), "shortfall", shortfall,
+                "journalTx", posted.transactionId().toString(),
+                "note", "The rail delivered this top-up return after reporting it failed. It is now completed from"
+                        + " refunds_in_flight: do not retry it or credit the customer's wallet."
+                        + (shortfall > 0 ? " refunds_in_flight was short by " + shortfall + ", recorded against "
+                        + Ledger.LATE_RAIL_SUCCESS_RECEIVABLE + "; check whether the customer was paid twice." : "")));
+    }
+
+    /** The return could not be delivered: the money stays held in refunds in flight for operations to resolve. */
+    @EventListener
+    void onTopupRefundFailed(RailEvents.Failed event) {
+        if (!event.purpose().equals(TOPUP_REFUND_PURPOSE)) return;
+        ops.raise("topup_return_failed", "high", "wallet_operation:" + event.purposeId(), Map.of(
+                "amount", event.amount(), "reason", String.valueOf(event.reason()), "railTx", event.railTxId().toString(),
+                "note", "Funds are held in refunds_in_flight; retry the return or credit the customer once their limit allows"));
+    }
+
+    private static void afterCommit(Runnable action) {
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override public void afterCommit() {
+                            try {
+                                action.run();
+                            } catch (RuntimeException e) {
+                                // Still 'created': scheduled rail recovery submits it.
+                                org.slf4j.LoggerFactory.getLogger(WalletFunding.class)
+                                        .warn("Top-up return submission deferred to recovery: {}", e.getMessage());
+                            }
+                        }
+                    });
+        } else {
+            action.run();
+        }
     }
 
     @EventListener
     void onFailed(RailEvents.Failed event) {
         if (!event.purpose().equals("wallet_topup")) return;
-        int failed = db.sql("UPDATE wallet_operation SET status = 'failed', updated_at = now() WHERE id = :id AND status = 'pending'")
+        db.sql("UPDATE wallet_operation SET status = 'failed', updated_at = now() WHERE id = :id AND status = 'pending'")
                 .param("id", event.purposeId()).update();
-        if (failed == 1) regulatory.walletTopup(event.purposeId(), null);
     }
 }

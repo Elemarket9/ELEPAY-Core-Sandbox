@@ -1,5 +1,6 @@
 package com.elepay.wallet;
 
+import com.elepay.common.MomoNetworks;
 import com.elepay.common.ApiException;
 import com.elepay.common.Audit;
 import com.elepay.common.Idempotency;
@@ -41,8 +42,14 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 @RequestMapping("/v1/wallet")
 class RecipientConfirmations {
+    private Set<String> momoNetworks = MomoNetworks.DEFAULTS;
+
+    @org.springframework.beans.factory.annotation.Value(MomoNetworks.PAYOUT)
+    void setMomoNetworks(String csv) {
+        momoNetworks = MomoNetworks.parse(csv);
+    }
+
     private static final Set<String> RAILS = Set.of("wallet", "momo", "bank");
-    private static final Set<String> MOMO_NETWORKS = Set.of("mtn", "telecel", "airteltigo");
 
     private final JdbcClient db;
     private final Wallets wallets;
@@ -104,7 +111,7 @@ class RecipientConfirmations {
     record Preview(UUID confirmationId, String rail, String destination, String verifiedName, long amount, long fee,
                    long total, String currency, OffsetDateTime expiresAt) {}
 
-    /** {@code status}: completed for wallet transfers; submitted, succeeded or failed for MoMo and bank payouts. */
+    /** {@code status}: completed for wallet transfers; submitted, succeeded or failed for mobile money and bank payouts. */
     record ConfirmedReceipt(UUID transactionId, String reference, long amount, long fee, long total, String currency,
                             String verifiedName, String destination, String status, UUID payoutBatch) {}
 
@@ -113,6 +120,12 @@ class RecipientConfirmations {
                                 OffsetDateTime expiresAt, Long amount, String currency) {}
 
     // ---- lookup ---------------------------------------------------------------------------
+
+    @org.springframework.web.bind.annotation.GetMapping("/recipients/networks")
+    public java.util.List<String> recipientNetworks() {
+        wallets.customer(Actor.current());
+        return java.util.List.copyOf(momoNetworks);
+    }
 
     @PostMapping("/recipients/lookup")
     @Transactional(noRollbackFor = ApiException.class)
@@ -141,8 +154,8 @@ class RecipientConfirmations {
             case "momo" -> {
                 destination = References.msisdn(request.phone());
                 network = request.network() == null ? null : request.network().toLowerCase();
-                if (!MOMO_NETWORKS.contains(network)) {
-                    throw ApiException.badRequest("invalid_network", "Choose mtn, telecel or airteltigo");
+                if (network == null || !momoNetworks.contains(network)) {
+                    throw ApiException.badRequest("invalid_network", "Choose a network from " + String.join(", ", momoNetworks));
                 }
             }
             default -> {
@@ -309,7 +322,7 @@ class RecipientConfirmations {
                         r.currency(), maskName(c.name()), display(c), "completed", null);
             }
             limits.check(sender, request.amount());
-            // MoMo and bank transfers leave ELEPAY as a payout to the confirmed account.
+            // Mobile money and bank transfers leave ELEPAY as a payout to the confirmed account.
             var batch = payouts.create("customer", sender, java.util.List.of(new Payouts.Item("transfer-" + key,
                     request.amount(), new Payouts.Destination(c.rail(), c.network(), c.destination(), c.name()), null,
                     c.name())), "Transfer to " + c.name(), actorSubject);

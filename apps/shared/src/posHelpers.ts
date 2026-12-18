@@ -3,8 +3,8 @@ import { getMobileConfig } from "./config";
 import type { CatalogRow } from "./types";
 
 export type OrderType = "RETAIL" | "DINE_IN" | "TAKEAWAY" | "DELIVERY";
-export type MomoNetwork = "mtn" | "telecel" | "airteltigo";
-export type TenderMode = "CASH" | "MOMO" | "GHQR" | "CARD";
+export type MomoNetwork = string;
+export type TenderMode = "CASH" | "TAP" | "MOMO" | "GHQR" | "CARD";
 
 export const ORDER_TYPES: { value: OrderType; label: string }[] = [
   { value: "DINE_IN", label: "Dine-In" },
@@ -13,11 +13,7 @@ export const ORDER_TYPES: { value: OrderType; label: string }[] = [
   { value: "RETAIL", label: "Retail" },
 ];
 
-export const MOMO_NETWORKS: { value: MomoNetwork; label: string }[] = [
-  { value: "mtn", label: "MTN MoMo" },
-  { value: "telecel", label: "Telecel Cash" },
-  { value: "airteltigo", label: "AT Money" },
-];
+
 
 export interface PosTerminal {
   id: string;
@@ -176,7 +172,7 @@ export interface PaymentOptionsResponse {
 }
 
 /**
- * ELEPAY-collected tenders (ELEPAY MoMo, GhQR, card) are offered only when the server confirms the merchant
+ * ELEPAY-collected tenders (ELEPAY mobile money, GhQR, card) are offered only when the server confirms the merchant
  * is custodial (licensed). Fails closed: no answer yet, an error, or a non-custodial merchant hide them.
  */
 export function allowsElepayTenders(options: PaymentOptionsResponse | null | undefined): boolean {
@@ -273,6 +269,7 @@ export function buildPosOrderPayload(args: {
   terminalId: string | null;
   cashierId: string | null;
   orderType: OrderType;
+  tableId?: string | null;
   lines: PosCartLine[];
   discountPesewas: number;
   taxPesewas: number;
@@ -289,6 +286,7 @@ export function buildPosOrderPayload(args: {
     terminalId: args.terminalId,
     cashierId: args.cashierId,
     orderType: args.orderType,
+    ...(args.orderType === "DINE_IN" && args.tableId ? { tableId: args.tableId } : {}),
     items: args.lines.map((c) => ({
       variantId: c.variantId,
       itemName: c.label,

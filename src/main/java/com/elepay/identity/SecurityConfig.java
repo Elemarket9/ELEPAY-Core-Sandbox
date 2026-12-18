@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
@@ -20,7 +21,6 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.convert.converter.Converter;
 import org.springframework.core.env.Environment;
-import org.springframework.core.env.Profiles;
 import org.springframework.http.HttpMethod;
 import org.springframework.security.authentication.AbstractAuthenticationToken;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
@@ -37,6 +37,7 @@ import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import org.springframework.web.filter.CompositeFilter;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 
 @Configuration
 class SecurityConfig {
@@ -105,7 +106,7 @@ class SecurityConfig {
         config.setAllowedHeaders(List.of(
                 "Authorization", "Content-Type", "Accept", "Idempotency-Key",
                 "X-Elepay-Api-Key", "X-Elepay-Signature", "X-Elepay-Signature-Version",
-                "X-Elepay-Timestamp", "X-Elepay-Nonce", "X-Elepay-Channel", "X-Trace-Id"
+                "X-Elepay-Timestamp", "X-Elepay-Nonce", "X-Elepay-Channel", "X-Elepay-Check", "X-Trace-Id"
         ));
         config.setExposedHeaders(List.of("X-Trace-Id", "X-Span-Id", "Retry-After"));
         config.setAllowCredentials(false);
@@ -139,16 +140,16 @@ class SecurityConfig {
                             RateLimitFilter rateLimitFilter,
                             RequestSigningFilter requestSigningFilter,
                             @Autowired(required = false) DistributedSessionService sessionService,
+                            @Autowired(required = false) StaffAccountBinding staffBinding,
                             @Qualifier("cellRoutingFilter") @Autowired(required = false) OncePerRequestFilter cellRoutingFilter,
+                            @Qualifier("requestMappingHandlerMapping") ObjectProvider<RequestMappingHandlerMapping> mvcMappings,
                             Environment env,
                             @Value("${management.server.port:0}") int managementPort,
                             @Value("${elepay.security.trusted-proxies:}") String trustedProxies,
                             @Value("${spring.security.oauth2.resourceserver.jwt.issuer-uri:}") String issuerUri,
                             @Value("${elepay.security.hsts-max-age-seconds:31536000}") long hstsMaxAgeSeconds)
             throws Exception {
-        boolean allowDevSandbox = env != null
-                && env.acceptsProfiles(Profiles.of("test", "dev", "sandbox"))
-                && !env.acceptsProfiles(Profiles.of("prod", "production", "pilot"));
+        boolean testSignIn = !com.elepay.common.RuntimeMode.isProduction(env);
         String issuerOrigin = extractOrigin(issuerUri);
         String connectSrc = issuerOrigin != null ? "connect-src 'self' " + issuerOrigin : "connect-src 'self'";
 
@@ -184,10 +185,10 @@ class SecurityConfig {
                     } else {
                         auth.requestMatchers("/v1/auth/sandbox/**").denyAll();
                     }
-                    if (!allowDevSandbox || NativeAuthService.sandboxPasswordEnabled(env)) {
+                    if (!testSignIn || NativeAuthService.sandboxPasswordEnabled(env)) {
                         auth.requestMatchers("/sandbox/**", "/dev/token").denyAll();
                     } else {
-                        auth.requestMatchers("/sandbox/**", "/dev/token").permitAll();
+                        auth.requestMatchers("/dev/token").permitAll();
                     }
                     auth
                             .requestMatchers("/actuator/health/**", "/actuator/health", "/actuator/info").permitAll()
@@ -197,7 +198,7 @@ class SecurityConfig {
                                 return path != null && path.startsWith("/actuator/")
                                         && managementPort > 0 && request.getLocalPort() == managementPort;
                             }).permitAll()
-                            .requestMatchers("/actuator/**").hasAnyRole("ops", "ops_admin")
+                            .requestMatchers("/actuator/**").hasAnyRole("ops", "ops_admin", "technical_ops")
                             .requestMatchers("/v1/public/**").permitAll()
                             .requestMatchers(HttpMethod.POST,
                                     "/v1/auth/register", "/v1/auth/login", "/v1/auth/verify", "/v1/auth/verify-security-key",
@@ -207,26 +208,49 @@ class SecurityConfig {
                             .requestMatchers(HttpMethod.POST, "/v1/fx/partners/*/callbacks", "/v1/fx/partners/*/inbound").permitAll()
                             .requestMatchers(HttpMethod.POST, "/v1/ussd/**").permitAll()
                             .requestMatchers(HttpMethod.GET, "/", "/index.html", "/assets/**", "/pay/**", "/favicon.svg",
-                                    "/merchant", "/merchant/**", "/ops", "/ops/**", "/app", "/app/**", "/developer", "/developer/**",
+                                    "/merchant", "/merchant/**", "/ops", "/ops/**", "/help", "/app", "/app/**", "/developer", "/developer/**",
                                     "/kitchen", "/kitchen/**", "/kitchen-sw.js", "/kitchen.webmanifest").permitAll()
+                            // Auditors look and never change: refused here so no endpoint has to remember it.
+                            .requestMatchers(SecurityConfig::isAuditorWrite).denyAll()
                             .anyRequest().authenticated();
                 })
-                .oauth2ResourceServer(rs -> rs.jwt(jwt -> jwt.jwtAuthenticationConverter(new RolesConverter(sessionService))))
+                .exceptionHandling(ex -> ex.authenticationEntryPoint(new BrowserNotFoundEntryPoint(mvcMappings::getIfAvailable)))
+                .oauth2ResourceServer(rs -> rs.jwt(jwt -> jwt.jwtAuthenticationConverter(new RolesConverter(sessionService, staffBinding))))
                 .addFilterBefore(preAuthFilters, BearerTokenAuthenticationFilter.class)
                 .addFilterAfter(requestSigningFilter, BearerTokenAuthenticationFilter.class);
         return http.build();
     }
 
-    /** Maps the OIDC {@code roles} claim (and realm roles from Keycloak) to authorities, rejecting revoked JWTs. */
+    /** A change attempted by an auditor, other than to their own sign-in. Holding another role does not lift this. */
+    private static boolean isAuditorWrite(jakarta.servlet.http.HttpServletRequest request) {
+        if (java.util.Set.of("GET", "HEAD", "OPTIONS").contains(request.getMethod())) return false;
+        String path = RequestPaths.normalized(request);
+        if (path != null && path.startsWith("/v1/auth/") && !path.startsWith("/v1/auth/admin/")) return false;
+        var caller = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        return caller != null && caller.getAuthorities().stream()
+                .anyMatch(a -> ("ROLE_" + Actor.AUDITOR).equals(a.getAuthority()));
+    }
+
+    /**
+     * Maps the OIDC {@code roles} claim (and realm roles from Keycloak) to authorities, rejecting revoked JWTs.
+     * Staff roles are never trusted from the token alone: {@link StaffAccountBinding} cuts them down to the roles
+     * and status the server holds for the account, drops them for non-staff issuers and refuses suspended accounts.
+     */
     static final class RolesConverter implements Converter<Jwt, AbstractAuthenticationToken> {
         private final DistributedSessionService sessionService;
+        private final StaffAccountBinding staffBinding;
 
         RolesConverter() {
-            this(null);
+            this(null, null);
         }
 
         RolesConverter(DistributedSessionService sessionService) {
+            this(sessionService, null);
+        }
+
+        RolesConverter(DistributedSessionService sessionService, StaffAccountBinding staffBinding) {
             this.sessionService = sessionService;
+            this.staffBinding = staffBinding;
         }
 
         @Override
@@ -240,6 +264,12 @@ class SecurityConfig {
             if (roles == null && jwt.getClaim("realm_access") instanceof java.util.Map<?, ?> realm
                     && realm.get("roles") instanceof List<?> list) {
                 roles = list.stream().map(String::valueOf).toList();
+            }
+            if (roles != null && staffBinding != null) {
+                roles = staffBinding.effectiveRoles(jwt, roles);
+            } else if (roles != null) {
+                // Without the account binding nothing can vouch for a staff role: keep only the others.
+                roles = roles.stream().filter(r -> StaffRole.of(r).isEmpty()).toList();
             }
             if (roles != null) roles.forEach(r -> authorities.add(new SimpleGrantedAuthority("ROLE_" + r)));
             return new JwtAuthenticationToken(jwt, authorities, jwt.getSubject());
@@ -343,6 +373,9 @@ class SecurityConfig {
             var scopes = auth.scopes();
             if ("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method) || "OPTIONS".equalsIgnoreCase(method)) {
                 return scopes.contains("view");
+            }
+            if (path.matches("^/v1/merchants/[^/]+/seller-directory(?:/.*)?$")) {
+                return scopes.contains("seller_sync");
             }
             if (path.contains("/refunds")) {
                 return scopes.contains("refund");

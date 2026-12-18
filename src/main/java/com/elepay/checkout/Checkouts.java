@@ -36,9 +36,10 @@ class Checkouts {
     private final com.elepay.common.FinancialTxRetry txRetry;
     private final DualControl dualControl;
     private final String publicBaseUrl;
+    private final StoreCheckoutReturns returns;
 
     Checkouts(CheckoutService checkouts, MerchantAccess access, Idempotency idempotency, RailTransactions rails,
-              JdbcClient db, PlatformTransactionManager tm, DualControl dualControl,
+              JdbcClient db, PlatformTransactionManager tm, DualControl dualControl, StoreCheckoutReturns returns,
               @Value("${elepay.public-base-url}") String publicBaseUrl) {
         this.checkouts = checkouts;
         this.access = access;
@@ -48,21 +49,30 @@ class Checkouts {
         this.tx = new TransactionTemplate(tm);
         this.txRetry = new com.elepay.common.FinancialTxRetry(tm);
         this.dualControl = dualControl;
+        this.returns = returns;
         this.publicBaseUrl = publicBaseUrl;
     }
 
-    record AllocationInput(@NotNull UUID merchantId, @Pattern(regexp = "sale|delivery") String kind,
+    record AllocationInput(UUID merchantId, @Pattern(regexp = "sale|delivery") String kind,
                            @Positive long amount, @Size(max = 200) String description,
                            @Size(max = 64) String category,
-                           @Min(0) @Max(5000) Integer reserveBps,
-                           @Size(max = 64) String releaseCondition) {}
+                           @Min(0) @Max(10000) Integer reserveBps,
+                           @Size(max = 64) String releaseCondition, @Size(max = 128) String externalSellerId) {
+        UUID recipient(UUID marketplace, MerchantAccess access) {
+            if ((merchantId == null) == (externalSellerId == null))
+                throw ApiException.badRequest("invalid_recipient", "Provide either merchantId or externalSellerId");
+            if (merchantId != null) return merchantId;
+            return access.externalSeller(marketplace, externalSellerId);
+        }
+    }
 
     record CreateCheckout(@Positive Long amount, @Size(max = MAX) List<@Valid AllocationInput> allocations,
                           @Size(max = 500) String description, UUID branchId,
-                          @Min(1) @Max(10080) Integer expiresInMinutes,
+                          @Min(1) Integer expiresInMinutes,
                           @Size(max = 100) @Pattern(regexp = "[A-Za-z0-9._:-]+") String orderReference,
                           @Size(max = 40) String payerPhone) {
-        static final int MAX = CheckoutService.MAX_ALLOCATIONS;
+        // Request-size guard only. The business limit is elepay.checkout.max-allocations, enforced by the service.
+        static final int MAX = 1000;
     }
 
     record CheckoutCreated(String reference, String orderReference, String status, long subtotal, String payUrl,
@@ -89,10 +99,10 @@ class Checkouts {
 
     record FeeRuleInput(@NotBlank @Size(max = 64) String category, @Min(0) @Max(5000) int commissionBps,
                         @PositiveOrZero long commissionMin, @PositiveOrZero long processingFee,
-                        @Min(0) @Max(5000) Integer reserveBps) {}
+                        @Min(0) @Max(10000) Integer reserveBps) {}
 
     record FeeScheduleInput(@Min(1) @Max(60) Integer deliveryConfirmDays,
-                            @Min(0) @Max(5000) Integer reserveBps,
+                            @Min(0) @Max(10000) Integer reserveBps,
                             String changeReason,
                             @Size(max = 500) List<@Valid FeeRuleInput> rules) {}
 
@@ -118,7 +128,7 @@ class Checkouts {
             } else {
                 if (request.amount() != null) throw ApiException.badRequest("ambiguous_amount", "Provide either amount or allocations");
                 allocations = request.allocations().stream().map(x -> new CheckoutService.AllocationRequest(
-                        x.merchantId(), x.kind(), x.amount(), x.description(), x.category(),
+                        x.recipient(merchantId, access), x.kind(), x.amount(), x.description(), x.category(),
                         x.reserveBps(), x.releaseCondition())).toList();
             }
             var c = checkouts.create(merchantId, branch, null, allocations, request.description(),
@@ -128,6 +138,7 @@ class Checkouts {
                 db.sql("UPDATE checkout SET payer_phone = :p WHERE reference = :r")
                         .param("p", References.msisdn(request.payerPhone())).param("r", c.reference()).update();
             }
+            returns.bind(merchantId, c.id(), request.orderReference());
             return new CheckoutCreated(c.reference(), request.orderReference(), c.status(), c.subtotal(),
                     publicBaseUrl + "/pay/" + c.reference(), c.expiresAt());
         });
@@ -136,7 +147,9 @@ class Checkouts {
     /** Platform order lookup by the platform's own order reference. */
     @GetMapping("/orders/{orderReference}")
     @Transactional(readOnly = true)
-    public CheckoutSummary byOrder(@PathVariable UUID merchantId, @PathVariable String orderReference) {
+    public CheckoutSummary byOrder(@PathVariable UUID merchantId, @PathVariable String orderReference,
+                                   jakarta.servlet.http.HttpServletResponse response) {
+        response.setHeader("Cache-Control", "no-store");
         var a = access.require(merchantId, VIEW);
         UUID id = db.sql("SELECT id FROM checkout WHERE collector_id = :m AND order_reference = :o")
                 .param("m", merchantId).param("o", orderReference).query(UUID.class).optional()
@@ -268,7 +281,7 @@ class Checkouts {
                         r.reserveBps() != null ? r.reserveBps() : 0))
                 .toList();
         return checkouts.saveFeeSchedule(merchantId,
-                request.deliveryConfirmDays() == null ? 14 : request.deliveryConfirmDays(),
+                request.deliveryConfirmDays() == null ? checkouts.defaultDeliveryConfirmDays() : request.deliveryConfirmDays(),
                 request.reserveBps() != null ? request.reserveBps() : 0,
                 rules, request.changeReason(), a.actor().subject());
     }

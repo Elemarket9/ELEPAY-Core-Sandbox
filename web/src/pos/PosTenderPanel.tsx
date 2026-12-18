@@ -11,11 +11,7 @@ import {
   isPollStatusFailed,
   isTerminalStatusFailed,
   isTerminalStatusPaid,
-  MOMO_NETWORKS,
   MomoNetwork,
-  NfcTapResult,
-  NormalizedNfcTapResult,
-  normalizeNfcTapResult,
   normalizeTenderResult,
   PaymentOptionsResponse,
   PosOrder,
@@ -25,6 +21,8 @@ import {
   CASH_ONLY_TENDERS,
   isTenderModeAllowed,
 } from "./posHelpers";
+
+type ReaderSale = { id: string; state: "WAITING" | "DECLINED" | "RECORDED" | "REVIEW"; amount: number; currency: string };
 
 export type ExternalTenderMode = "BANK_TRANSFER" | "EXTERNAL_MOMO" | "EXTERNAL_POS" | "EXTERNAL_CARD";
 export type PanelTenderMode = TenderMode | ExternalTenderMode;
@@ -36,9 +34,9 @@ const EXTERNAL_TENDER_META: Record<ExternalTenderMode, { label: string; placehol
     hint: "Record a confirmed bank transfer (excluded from shift cash drawer; not settled by ELEPAY).",
   },
   EXTERNAL_MOMO: {
-    label: "Own MoMo",
-    placeholder: "e.g. MTN-TXN-8841209",
-    hint: "Record payment received on your own MoMo merchant SIM (excluded from cash drawer; ELEPAY never touches funds).",
+    label: "Own mobile money",
+    placeholder: "e.g. TXN-8841209",
+    hint: "Record payment received on your own mobile money merchant SIM (excluded from cash drawer; ELEPAY never touches funds).",
   },
   EXTERNAL_POS: {
     label: "External POS",
@@ -175,6 +173,11 @@ interface PosTenderPanelProps {
   onPartialPaid?: (order: PosOrder) => Promise<void> | void;
 }
 
+export function tapHeadline(s: { waiting: boolean; tapped: boolean }): string {
+  if (s.tapped) return "Phone connected. Waiting for the customer to approve";
+  return s.waiting ? "Ready. Tap the customer's phone on the tag" : "Tap window closed";
+}
+
 interface DigitalCheckoutFallback {
   id: string;
   reference: string;
@@ -217,10 +220,7 @@ export function PosTenderPanel({
   const [bankAmountInput, setBankAmountInput] = useState("");
   const [bankReference, setBankReference] = useState("");
   const [momoPhone, setMomoPhone] = useState("");
-  const [momoNetwork, setMomoNetwork] = useState<MomoNetwork>("mtn");
-  const [nfcKsn, setNfcKsn] = useState("");
-  const [nfcEmvTlvHex, setNfcEmvTlvHex] = useState("");
-  const [nfcMaskedPan, setNfcMaskedPan] = useState("");
+  const [momoNetwork, setMomoNetwork] = useState<MomoNetwork>("");
   const [activeOrder, setActiveOrder] = useState<PosOrder | null>(externalOrder);
   const [pendingRef, setPendingRef] = useState<string | null>(null);
   const [checkoutRef, setCheckoutRef] = useState<string | null>(null);
@@ -229,9 +229,33 @@ export function PosTenderPanel({
   const [qrReference, setQrReference] = useState<string | null>(null);
   const [qrImage, setQrImage] = useState<string | null>(null);
   const [cardPayUrl, setCardPayUrl] = useState<string | null>(null);
-  const [nfcResult, setNfcResult] = useState<NormalizedNfcTapResult | null>(null);
+  const [readerAvailable, setReaderAvailable] = useState(false);
+  const [readerSale, setReaderSale] = useState<ReaderSale | null>(null);
+  const readerKey = useRef<{ order: string; id: string } | null>(null);
+  const readerPending = readerSale?.state === "WAITING" || readerSale?.state === "REVIEW";
+  useEffect(() => {
+    let canceled = false;
+    setReaderAvailable(false);
+    if (terminalId) api<{ available: boolean }>(`/v1/pos/terminals/${terminalId}/managed-card`)
+      .then((r) => { if (!canceled) setReaderAvailable(r.available); })
+      .catch(() => {});
+    return () => { canceled = true; };
+  }, [terminalId]);
+  const readerOrderId = activeOrder?.id;
+  useEffect(() => {
+    let canceled = false;
+    setReaderSale(null);
+    if (readerOrderId && readerAvailable) {
+      api<ReaderSale | null>(`/v1/pos/orders/${readerOrderId}/managed-card`)
+        .then((r) => { if (!canceled && r) setReaderSale(prior => prior ?? r); })
+        .catch(() => {});
+    }
+    return () => { canceled = true; };
+  }, [readerOrderId, readerAvailable]);
   const [verifyNotice, setVerifyNotice] = useState<string | null>(null);
   const [partialNotice, setPartialNotice] = useState<string | null>(null);
+  const [tapArmed, setTapArmed] = useState(false);
+  const [tapStatus, setTapStatus] = useState({ waiting: false, tapped: false });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -259,7 +283,7 @@ export function PosTenderPanel({
   }, [merchantId]);
 
   useEffect(() => {
-    if (!elepayTendersAllowed && (mode === "MOMO" || mode === "GHQR" || mode === "NFC_CARD")) {
+    if (!elepayTendersAllowed && (mode === "TAP" || mode === "MOMO" || mode === "GHQR" || mode === "NFC_CARD")) {
       setMode("CASH");
     }
   }, [elepayTendersAllowed, mode]);
@@ -366,7 +390,8 @@ export function PosTenderPanel({
     }
   }, [handleSettledOrder, onModuleDisabled, splitKey, stopPolling]);
 
-  const startPolling = useCallback((orderObj: PosOrder, refToPoll: string, usedFallbackCheckout: boolean) => {
+  // After a tap the customer can try again on their own phone, so one failed attempt does not end the wait.
+  const startPolling = useCallback((orderObj: PosOrder, refToPoll: string, usedFallbackCheckout: boolean, customerCanRetry = false) => {
     stopPolling();
     const gen = ++pollGenRef.current;
     usedFallbackRef.current = usedFallbackCheckout;
@@ -383,7 +408,7 @@ export function PosTenderPanel({
           setPollStatus(st.railStatus && isTerminalStatusFailed(st.railStatus) ? st.railStatus : st.status);
           if (isTerminalStatusPaid(st.status)) {
             await completeDigitalOrder(orderObj, usedFallbackCheckout);
-          } else if (isPollStatusFailed(st)) {
+          } else if (customerCanRetry ? isTerminalStatusFailed(st.status) : isPollStatusFailed(st)) {
             stopPolling();
             const failedLabel = (isTerminalStatusFailed(st.railStatus) ? st.railStatus : st.status) ?? "failed";
             setError(st.message || `Payment ${failedLabel.toLowerCase()}.`);
@@ -532,12 +557,71 @@ export function PosTenderPanel({
     }
   }
 
+  /** Shows this bill on the till's NFC tag. Repeating it reuses the same checkout, so it can never charge twice. */
+  async function startTap(qrOnly = false) {
+    setError(null);
+    setPartialNotice(null);
+    if (!qrOnly && !terminalId) {
+      setError("Choose this till's terminal first.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const ord = await ensureOrder();
+      setActiveOrder(ord);
+      if (qrOnly) {
+        const checkout = normalizeTenderResult(await api<TenderInitiation>(`/v1/pos/orders/${ord.id}/tenders`, {
+          idempotencyKey: newKey(),
+          body: { tenderType: "WALLET", ...(splitKey ? { splitKey: splitKey } : {}) },
+        }));
+        if (!checkout.checkoutRef || !checkout.payUrl) throw new Error("No checkout link was returned.");
+        const url = new URL(checkout.payUrl);
+        if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) {
+          throw new Error("The checkout link is invalid.");
+        }
+        setTapArmed(false);
+        setPendingRef(checkout.checkoutRef);
+        setCheckoutRef(checkout.checkoutRef);
+        setQrPayload(url.toString());
+        startPolling(ord, checkout.checkoutRef, false, true);
+        return;
+      }
+      const shown = await api<{ checkoutRef: string; payUrl: string }>(`/v1/pos/orders/${ord.id}/tap`, {
+        body: { terminalId, ...(splitKey ? { splitKey } : {}) },
+      });
+      setTapArmed(true);
+      setTapStatus({ waiting: true, tapped: false });
+      setPendingRef(shown.checkoutRef);
+      setCheckoutRef(shown.checkoutRef);
+      setQrPayload(shown.payUrl);
+      startPolling(ord, shown.checkoutRef, false, true);
+    } catch (err) {
+      if (isFeatureNotEnabled(err)) { onModuleDisabled(); return; }
+      setError(err instanceof ApiError ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const tapOrderId = mode === "TAP" && tapArmed && pendingRef ? activeOrder?.id ?? null : null;
+  useEffect(() => {
+    if (!tapOrderId) return;
+    let stopped = false;
+    const timer = setInterval(() => {
+      api<{ waiting: boolean; tapped: boolean }>(`/v1/pos/orders/${tapOrderId}/tap`)
+        .then((s) => { if (!stopped) setTapStatus(s); })
+        .catch(() => { /* keep the last known state through a dropped connection */ });
+    }, config.posPollIntervalMs);
+    return () => { stopped = true; clearInterval(timer); };
+  }, [tapOrderId]);
+
   async function startMomoPush() {
     setError(null);
     setPartialNotice(null);
+    if (!availableTenders.momoNetworks?.includes(momoNetwork)) { setError("Choose an available mobile money network."); return; }
     const msisdn = normalizeGhanaPhone(momoPhone);
     if (!msisdn) {
-      setError("Enter a valid Ghana MoMo number, e.g. 024 123 4567");
+      setError("Enter a valid Ghana mobile money number, e.g. 024 123 4567");
       return;
     }
     setBusy(true);
@@ -569,7 +653,7 @@ export function PosTenderPanel({
           return;
         }
         if (isTerminalStatusFailed(normalized.paymentStatus)) {
-          throw new Error(normalized.prompt ?? `MoMo payment ${normalized.paymentStatus?.toLowerCase()}.`);
+          throw new Error(normalized.prompt ?? `Mobile money payment ${normalized.paymentStatus?.toLowerCase()}.`);
         }
       } catch (tenderErr) {
         if (isFeatureNotEnabled(tenderErr)) { onModuleDisabled(); return; }
@@ -593,7 +677,7 @@ export function PosTenderPanel({
       startPolling(ord, ref, usedFallback);
     } catch (err) {
       if (isFeatureNotEnabled(err)) { onModuleDisabled(); return; }
-      setError(`MoMo push failed: ${err instanceof ApiError ? err.message : String(err)}`);
+      setError(`Mobile money payment failed: ${err instanceof ApiError ? err.message : String(err)}`);
     } finally {
       setBusy(false);
     }
@@ -660,7 +744,6 @@ export function PosTenderPanel({
   async function startCardCheckout() {
     setError(null);
     setPartialNotice(null);
-    setNfcResult(null);
     setBusy(true);
     try {
       const ord = await ensureOrder();
@@ -701,57 +784,45 @@ export function PosTenderPanel({
     }
   }
 
-  async function initiateNfcTap() {
+  async function promptCardReader() {
     setError(null);
-    setPartialNotice(null);
-    setNfcResult(null);
-    if (!terminalId) {
-      setError("Select or pair an active POS terminal before initiating an NFC tap.");
-      return;
-    }
-    const ksn = nfcKsn.trim();
-    const emvTlvHex = nfcEmvTlvHex.trim();
-    if (!ksn || !emvTlvHex) {
-      setError("Enter both KSN and redacted EMV TLV hex from the NFC reader, or use Card Checkout below.");
-      return;
-    }
     setBusy(true);
     try {
       const ord = await ensureOrder();
       setActiveOrder(ord);
-      const duePesewas = computeTargetTenderAmount({
-        order: ord,
-        totalPesewas,
-        splitAmountPesewas,
-      });
-
-      const res = await api<NfcTapResult>(`/v1/pos/orders/${ord.id}/nfc-tap`, {
-        body: {
-          terminalId,
-          ksn,
-          emvTlvHex,
-          maskedPan: nfcMaskedPan.trim() || null,
-          amountPesewas: duePesewas,
-          currency: config.defaultCurrency,
-          ...(splitKey ? { splitKey } : {}),
-        },
-        idempotencyKey: newKey(),
-      });
-      const normalized = normalizeNfcTapResult(res);
-      setNfcResult(normalized);
-      if (isTerminalStatusPaid(normalized.status) || isTerminalStatusPaid(normalized.order?.status)) {
-        await handleSettledOrder(normalized.order ?? (await api<PosOrder>(`/v1/pos/orders/${ord.id}`)));
-      } else if (normalized.checkoutRef && !isTerminalStatusFailed(normalized.status)) {
-        setPendingRef(normalized.checkoutRef);
-        setCheckoutRef(normalized.checkoutRef);
-        setCardPayUrl(safeRedirectUrl(normalized.payUrl));
-        startPolling(ord, normalized.checkoutRef, false);
-      } else if (isTerminalStatusFailed(normalized.status)) {
-        setError(normalized.message ?? `NFC card authorization ${normalized.status.toLowerCase()}.`);
+      const id = readerKey.current?.order === ord.id && readerSale?.state !== "DECLINED"
+        ? readerKey.current.id : newKey();
+      readerKey.current = { order: ord.id, id };
+      const path = `/v1/pos/orders/${ord.id}/managed-card`;
+      try {
+        const sale = await api<ReaderSale>(path, { method: "POST", idempotencyKey: id });
+        setReaderSale(sale);
+      } catch (e) {
+        const current = await api<ReaderSale | null>(path).catch(() => null);
+        if (current) setReaderSale(current);
+        throw e;
       }
-    } catch (err) {
-      if (isFeatureNotEnabled(err)) { onModuleDisabled(); return; }
-      setError(`NFC Tap-to-Pay error: ${err instanceof ApiError ? err.message : String(err)}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not start the reader. Check its status before retrying.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function verifyCardReader() {
+    if (!activeOrder) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const sale = await api<ReaderSale>(`/v1/pos/orders/${activeOrder.id}/managed-card/verify`, { method: "POST" });
+      setReaderSale(sale);
+      if (sale.state === "DECLINED") readerKey.current = null;
+      if (sale.state === "RECORDED") {
+        const ord = await api<PosOrder>(`/v1/pos/orders/${activeOrder.id}`);
+        await handleSettledOrder(ord, "Card payment confirmed by reader provider");
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Reader status could not be verified. Do not take payment again yet.");
     } finally {
       setBusy(false);
     }
@@ -771,7 +842,6 @@ export function PosTenderPanel({
     setQrPayload(null);
     setQrReference(null);
     setCardPayUrl(null);
-    setNfcResult(null);
     setVerifyNotice(null);
   }
 
@@ -795,7 +865,7 @@ export function PosTenderPanel({
         {showTender("EXTERNAL_MOMO") && (
           <button type="button" className={mode === "EXTERNAL_MOMO" ? "active" : ""} onClick={() => { setMode("EXTERNAL_MOMO"); setError(null); }}>
             <IconSmartphone size={17} />
-            Own MoMo
+            Own mobile money
           </button>
         )}
         {showTender("EXTERNAL_POS") && (
@@ -816,10 +886,16 @@ export function PosTenderPanel({
             Bank
           </button>
         )}
+        {elepayTendersAllowed && showTender("TAP") && (
+          <button type="button" className={mode === "TAP" ? "active" : ""} onClick={() => { setMode("TAP"); setError(null); }}>
+            <IconSmartphone size={17} />
+            Tap phone
+          </button>
+        )}
         {elepayTendersAllowed && showTender("MOMO") && (
           <button type="button" className={mode === "MOMO" ? "active" : ""} onClick={() => { setMode("MOMO"); setError(null); }}>
             <IconSmartphone size={17} />
-            ELEPAY MoMo
+            ELEPAY mobile money
           </button>
         )}
         {elepayTendersAllowed && showTender("GHQR") && (
@@ -844,7 +920,7 @@ export function PosTenderPanel({
           <div className="flex-row" style={{ marginBottom: "0.5rem" }}>
             <span className="spinner" />
             <div>
-              <strong>Awaiting live rail confirmation</strong>
+              <strong>{mode === "TAP" ? (tapArmed ? tapHeadline(tapStatus) : "Checkout QR ready. Waiting for payment") : "Awaiting live rail confirmation"}</strong>
               <div className="small">
                 Ref <span className="mono">{pendingRef}</span>
                 {pollStatus && <> · Status: <strong>{pollStatus}</strong></>}
@@ -854,18 +930,30 @@ export function PosTenderPanel({
           <p className="small muted" style={{ marginBottom: "0.65rem" }}>Auto-polling every 3 seconds…</p>
           {mode === "MOMO" && (
             <p className="notice warn" style={{ margin: "0 0 0.65rem" }}>
-              <strong>Customer approval required:</strong> Ask customer to enter MoMo PIN, or dial{" "}
-              <strong className="mono">*170# → 6 (My Wallet) → 3 (My Approvals)</strong> if no prompt appeared.
+              <strong>Customer approval required:</strong> Ask the customer to enter their mobile money PIN. If no prompt appeared, they can look for
+              pending approvals in their mobile money menu or app.
             </p>
+          )}
+          {mode === "TAP" && tapArmed && !tapStatus.tapped && (
+            <p className="notice" style={{ margin: "0 0 0.65rem" }}>
+              {tapStatus.waiting
+                ? "Ask the customer to unlock their phone and hold it to the tag. If it has no NFC, they can scan the code below."
+                : "The tag has stopped showing this bill. Show it again when the customer is ready."}
+            </p>
+          )}
+          {mode === "TAP" && tapArmed && !tapStatus.waiting && !tapStatus.tapped && (
+            <button type="button" className="small" style={{ marginBottom: "0.65rem" }} onClick={() => void startTap()} disabled={busy}>
+              Show bill again
+            </button>
           )}
           {verifyNotice && <p className="notice warn" role="status" style={{ marginBottom: "0.65rem" }}>{verifyNotice}</p>}
           {qrImage && (
             <div className="qr-frame" style={{ margin: "0.65rem 0" }}>
-              <img src={qrImage} alt="EMVCo GhQR code" width={200} height={200} />
+              <img src={qrImage} alt={mode === "TAP" ? "Code that opens this bill" : "EMVCo GhQR code"} width={200} height={200} />
               {qrReference && <p className="small mono" style={{ margin: "0.25rem 0 0" }}>GhQR Ref: {qrReference}</p>}
             </div>
           )}
-          {qrPayload && (
+          {qrPayload && mode !== "TAP" && (
             <details style={{ marginBottom: "0.65rem" }}>
               <summary className="small muted" style={{ cursor: "pointer" }}>EMVCo Payload</summary>
               <p className="small mono" style={{ wordBreak: "break-all", marginTop: "0.3rem" }}>{qrPayload}</p>
@@ -978,19 +1066,35 @@ export function PosTenderPanel({
             </div>
           )}
 
+          {mode === "TAP" && (
+            <div>
+              <p className="small muted">The customer taps their own phone on this till's tag, and this bill opens for them to approve.</p>
+              {terminalId && (
+                <button type="button" className="large full-width" onClick={() => void startTap()} disabled={busy}>
+                  <IconSmartphone size={17} />
+                  {busy ? "Preparing checkout…" : `Ready to tap (${formatMoney(remainingPesewas)})`}
+                </button>
+              )}
+              <button type="button" className="secondary" onClick={() => void startTap(true)} disabled={busy}>
+                <IconQrCode size={17} /> Show checkout QR without NFC
+              </button>
+            </div>
+          )}
+
           {mode === "MOMO" && (
             <div>
               <div className="grid-2">
                 <label style={{ marginTop: 0 }}>
                   Network
-                  <select value={momoNetwork} onChange={(e) => setMomoNetwork(e.target.value as MomoNetwork)}>
-                    {MOMO_NETWORKS.map((n) => (
-                      <option key={n.value} value={n.value}>{n.label}</option>
+                  <select value={momoNetwork} onChange={e => setMomoNetwork(e.target.value)}>
+                    <option value="">Choose a network</option>
+                    {(availableTenders.momoNetworks ?? []).map(code => (
+                      <option key={code} value={code}>{code.toUpperCase()}</option>
                     ))}
                   </select>
                 </label>
                 <label style={{ marginTop: 0 }}>
-                  Customer MoMo Phone
+                  Customer mobile money number
                   <input
                     className="mono"
                     inputMode="tel"
@@ -1001,14 +1105,14 @@ export function PosTenderPanel({
                 </label>
               </div>
               <button type="button" className="large full-width" onClick={() => void startMomoPush()} disabled={busy} style={{ marginTop: "0.5rem" }}>
-                {busy ? "Sending Prompt…" : `Send MoMo Push (${formatMoney(remainingPesewas)})`}
+                {busy ? "Sending Prompt…" : `Send payment prompt (${formatMoney(remainingPesewas)})`}
               </button>
             </div>
           )}
 
           {mode === "GHQR" && (
             <div>
-              <p className="small muted">Generate a dynamic EMVCo GhQR code for the customer to scan with any Ghana bank or MoMo app.</p>
+              <p className="small muted">Generate a dynamic EMVCo GhQR code for the customer to scan with any Ghana bank or mobile money app.</p>
               <button type="button" className="large full-width" onClick={() => void startGhQr()} disabled={busy}>
                 <IconQrCode size={17} />
                 {busy ? "Generating GhQR…" : `Display GhQR (${formatMoney(remainingPesewas)})`}
@@ -1019,57 +1123,34 @@ export function PosTenderPanel({
           {mode === "NFC_CARD" && (
             <div>
               <p className="small muted">
-                Pay via online Card Checkout, or submit hardware DUKPT/EMV NFC tap data{terminalId ? ` (Terminal ${terminalId.slice(0, 8)})` : ""}.
+                Online card checkout and the contactless card reader are separate.
               </p>
-              <button type="button" className="large full-width" onClick={() => void startCardCheckout()} disabled={busy} style={{ marginBottom: "0.85rem" }}>
+              <button type="button" className="large full-width" onClick={() => void startCardCheckout()} disabled={busy || readerPending} style={{ marginBottom: "0.85rem" }}>
                 <IconCreditCard size={17} />
                 {busy ? "Creating Card Checkout…" : `Charge Card via Checkout (${formatMoney(remainingPesewas)})`}
               </button>
-              <details>
-                <summary className="small muted" style={{ cursor: "pointer", fontWeight: 600 }}>Hardware NFC Tap-to-Pay (DUKPT / EMV TLV)</summary>
-                <div style={{ marginTop: "0.6rem" }}>
-                  <div className="grid-2">
-                    <label>
-                      DUKPT KSN
-                      <input
-                        className="mono"
-                        value={nfcKsn}
-                        onChange={(e) => setNfcKsn(e.target.value)}
-                        placeholder="FFFF9876543210E00001"
-                      />
-                    </label>
-                    <label>
-                      Masked PAN (optional)
-                      <input
-                        className="mono"
-                        value={nfcMaskedPan}
-                        onChange={(e) => setNfcMaskedPan(e.target.value)}
-                        placeholder="411111******1111"
-                      />
-                    </label>
-                  </div>
-                  <label>
-                    Redacted EMV TLV Hex
-                    <input
-                      className="mono"
-                      value={nfcEmvTlvHex}
-                      onChange={(e) => setNfcEmvTlvHex(e.target.value)}
-                      placeholder="9F02060000000010005F2A020936..."
-                    />
-                  </label>
-                  <button type="button" className="secondary" onClick={() => void initiateNfcTap()} disabled={busy}>
-                    {busy ? "Authorizing Tap…" : `Initiate NFC Tap-to-Pay (${formatMoney(remainingPesewas)})`}
-                  </button>
-                </div>
-              </details>
-              {nfcResult && (
-                <p className="notice" style={{ marginTop: "0.6rem" }}>
-                  Backend Status: <strong>{nfcResult.status}</strong>
-                  {nfcResult.authCode && <> · Auth: <span className="mono">{nfcResult.authCode}</span></>}
-                  {nfcResult.cardScheme && <> · Scheme: {nfcResult.cardScheme}</>}
-                  {nfcResult.cvmMethod && <> · CVM: {nfcResult.cvmMethod}</>}
-                  {nfcResult.checkoutRef && <> · Ref: <span className="mono">{nfcResult.checkoutRef}</span></>}
-                </p>
+              {readerAvailable && !splitKey && (
+                <section aria-label="Managed card reader">
+                  {readerSale?.state === "WAITING" ? (
+                    <>
+                      <p role="status">Ask the customer to tap their card on the reader. Check the reader result before taking another payment.</p>
+                      <button type="button" className="secondary" onClick={() => void verifyCardReader()} disabled={busy}>
+                        Check reader payment
+                      </button>
+                    </>
+                  ) : readerSale?.state === "REVIEW" ? (
+                    <p role="alert">The reader reported a payment, but the bill changed. Reconcile it before charging again.</p>
+                  ) : readerSale?.state === "RECORDED" ? (
+                    <p role="status">Card payment recorded.</p>
+                  ) : (
+                    <>
+                      {readerSale?.state === "DECLINED" && <p role="status">The reader declined the payment. No payment was recorded.</p>}
+                      <button type="button" className="secondary" onClick={() => void promptCardReader()} disabled={busy}>
+                        Send {formatMoney(remainingPesewas)} to card reader
+                      </button>
+                    </>
+                  )}
+                </section>
               )}
             </div>
           )}

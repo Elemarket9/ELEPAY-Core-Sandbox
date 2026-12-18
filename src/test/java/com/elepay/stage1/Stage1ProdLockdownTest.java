@@ -39,6 +39,7 @@ class Stage1ProdLockdownTest {
     private static Map<String, Object> requiredProdSecrets() {
         Map<String, Object> secrets = new LinkedHashMap<>();
         secrets.put("ELEPAY_OIDC_ISSUER", "https://id.elepay.example/realms/elepay");
+        secrets.put("ELEPAY_PUBLIC_BASE_URL", "https://pay.platform.example");
         secrets.put("ELEPAY_OIDC_AUDIENCE", "elepay-api");
         secrets.put("ELEPAY_VAULT_MASTER_KEY", "o3Hc0gWk0Gk2cJ7Vq0r9b2p8Yz1mN4tE6aS5dF7gH8k=");
         secrets.put("ELEPAY_INTEGRITY_MAC_KEY", Base64.getEncoder().encodeToString(new byte[64]));
@@ -46,6 +47,8 @@ class Stage1ProdLockdownTest {
         secrets.put("ELEPAY_INTEGRITY_MLDSA65_KEY", "configured");
         secrets.put("ELEPAY_POS_DUKPT_BDK", "A1B2C3D4E5F60718293A4B5C6D7E8F90");
         secrets.put("ELEPAY_TRUSTED_PROXIES", "10.0.0.0/8");
+        secrets.put("ELEPAY_SECURITY_KEY_RP_ID", "platform.example");
+        secrets.put("ELEPAY_SECURITY_KEY_ORIGINS", "https://console.platform.example");
         return secrets;
     }
 
@@ -111,8 +114,8 @@ class Stage1ProdLockdownTest {
 
         for (String launchSwitch : List.of(
                 KillSwitchService.CARD_PAYMENTS,
-                KillSwitchService.MTN_COLLECTIONS,
-                KillSwitchService.MTN_PAYOUTS,
+                KillSwitchService.MOBILE_MONEY_COLLECTIONS,
+                KillSwitchService.MOBILE_MONEY_PAYOUTS,
                 KillSwitchService.CHECKOUT)) {
             assertThat(ks.isModuleEnabled(launchSwitch))
                     .as("Launch switch %s must stay enabled in prod", launchSwitch)

@@ -1,3 +1,20 @@
+/* Bundled OFL variable faces. Browsers use the CSP-safe same-origin Vite assets. */
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  src: url("@fontsource-variable/plus-jakarta-sans/files/plus-jakarta-sans-latin-wght-normal.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 200 800;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 800;
+  font-display: swap;
+}
+
 /* ============================================================================
    ELEPAY Fintech Design System
    Ghana's Payments, POS, KDS & Operations Platform
@@ -138,6 +155,45 @@ header nav {
   overflow-x: auto;
   scrollbar-width: none;
 }
+header.app-header .app-menu-toggle {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  header.app-header {
+    height: auto;
+    min-height: 60px;
+    padding: 0.5rem 0.75rem;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  header.app-header .brand {
+    white-space: normal;
+    min-width: 0;
+  }
+
+  header.app-header .app-menu-toggle {
+    display: inline-flex;
+  }
+
+  header.app-header .app-nav {
+    flex: 0 0 100%;
+    display: none;
+    flex-wrap: wrap;
+    overflow: visible;
+  }
+
+  header.app-header .app-nav.is-open {
+    display: flex;
+  }
+
+  header.app-header .app-nav span {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+}
+
 header nav::-webkit-scrollbar { display: none; }
 
 header a, header .link {
@@ -704,7 +760,8 @@ td.num, .lines .num {
   background: var(--surface-alt);
   border-color: var(--line-strong);
 }
-.tabs button.active {
+.tabs button.active,
+.tabs button.active:hover:not(:disabled) {
   background: var(--green);
   color: #fff;
   border-color: var(--green);
@@ -732,7 +789,8 @@ td.num, .lines .num {
   background: rgba(255, 255, 255, 0.5);
   box-shadow: none;
 }
-.segmented button.active {
+.segmented button.active,
+.segmented button.active:hover:not(:disabled) {
   background: var(--surface);
   color: var(--green-deep);
   box-shadow: var(--shadow-xs);
@@ -2107,3 +2165,15 @@ body.kitchen-body {
 /* End-of-day reconciliation differences */
 .text-danger { color: var(--danger); }
 .text-warn { color: var(--warn); }
+
+/* Keep the unpaid table bill separate from the rest of the merchant workspace on paper. */
+@media print {
+  body:has(> #table-bill-preview) > :not(#table-bill-preview) { display: none !important; }
+  #table-bill-preview { position: static; display: block; padding: 0; background: white; }
+  #table-bill-preview .modal-content {
+    padding: 0; width: auto; max-width: none; max-height: none; overflow: visible;
+    box-shadow: none; border: 0; animation: none;
+  }
+  #table-bill-preview tr { break-inside: avoid; }
+  #table-bill-preview .table-bill-actions { display: none !important; }
+}

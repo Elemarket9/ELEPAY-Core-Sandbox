@@ -65,3 +65,29 @@ Payment debits the customer's wallet, or the rail clearing account, once for the
 Settlement destinations are verified through the network's name enquiry when one is connected. Otherwise operations verify them from documents (`POST /v1/ops/merchants/{id}/settlement-destinations/{d}/verify`). A destination the network reports as not found is rejected.
 
 Recurring or off-session payments need a customer mandate that the payment method supports. Mandates are not implemented yet; every payment needs explicit customer approval.
+
+### Dine-in orders and POS inventory
+
+For `POST /v1/pos/orders`, send `tableId` with `orderType: "DINE_IN"` and the order's
+existing `Idempotency-Key`. The order and table assignment commit together.
+The table must be available and belong to the merchant and branch. An unassigned
+table is eligible for an unscoped merchant operator; branch-scoped staff need a
+table assigned to their branch. If the table is already occupied, open its active
+order or choose another table. Clients no longer need to call the seat endpoint
+after creation. Update older POS clients before enabling this backend change.
+
+A paid POS sale with tracked items or configured recipe ingredients uses the one active warehouse for that
+branch (or the merchant-wide warehouse for a branchless order). If there is
+no active warehouse or more than one eligible for the location, ELEPAY does
+not guess or debit another branch. It keeps the payment and opens a
+`pos_inventory_location` operations item with the order and quantities to
+reconcile. Fix the setup and reconcile the original sale; do not retry the
+payment to adjust stock.
+
+## Single-store checkout handoff
+
+Create the checkout on your store server at `POST /v1/merchants/{id}/checkouts`. For a single business use `amount` in pesewas and your own stable `orderReference`, without an allocation list. Persist the idempotency key before the first request and reuse it for retries of the same order payload. Production mutations use HMAC v2 request signing; the Developer dashboard's **Store API examples** show the headers and exact UTF-8 body handling. The API key and signing secret belong only on the store server.
+
+Save the checkout reference and send the shopper to the returned `payUrl`. Core's generic create API does not take a store return or cancel URL. Keep the store's own order-status page accessible and verify the order server-side at `GET /v1/merchants/{id}/orders/{orderReference}`. A browser redirect or receipt screen never authorizes fulfillment.
+
+Register an HTTPS receiver in **Developer → Webhooks** for `checkout.paid`. Verify the signature against the original body and deduplicate by event ID. Check the original checkout reference, paid status, and the order's original subtotal before fulfilling once. The customer's total can include a fee, so don't equate it with the order subtotal. Use the authenticated order lookup and event recovery if delivery is delayed.

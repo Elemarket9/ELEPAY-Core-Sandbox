@@ -9,7 +9,7 @@ import org.springframework.stereotype.Service;
 
 /**
  * Algorithm 014: Smart payment routing.
- * Selects optimal payment rail across MTN, Telecel, AirtelTigo, GHIPSS (banks), and Card
+ * Selects optimal payment rail from configured routes
  * based on channel capability, cost (bps & fixed fee), circuit health, and measured success rate.
  */
 @Service
@@ -61,16 +61,11 @@ public class SmartPaymentRouter {
             throw ApiException.badRequest("invalid_amount", "Amount must be positive");
         }
         String cleanChannel = channel != null ? channel.toLowerCase(Locale.ROOT) : "momo";
-        String cleanNetwork = network != null ? network.toLowerCase(Locale.ROOT) : "mtn";
+        String cleanNetwork = network != null ? network.toLowerCase(Locale.ROOT) : "";
 
         List<RouteConfig> configs = loadConfigs(cleanChannel, cleanNetwork);
         if (configs.isEmpty()) {
-            // Default fallback
-            String railName = defaultRailFor(cleanChannel, cleanNetwork);
-            if (!rails.names().contains(railName) || !healthDetector.isRailHealthyForRouting(railName))
-                throw ApiException.unprocessable("rail_unavailable", "No operational payment connection for this route");
-            return new SelectedRoute(railName, cleanChannel, cleanNetwork, 0L, 0.0,
-                    healthDetector.getHealth(railName).circuitState(), null, "configured_routing");
+            throw ApiException.unprocessable("rail_unavailable", "No configured route for this channel and network");
         }
 
         // Rank candidates
@@ -139,77 +134,45 @@ public class SmartPaymentRouter {
     public List<RouteConfig> loadConfigs(String channel, String network) {
         try {
             var list = db.sql("""
-                    SELECT id, channel, network, primary_rail, secondary_rail, cost_bps, cost_fixed, priority, enabled
-                    FROM rail_route_config
-                    WHERE enabled = true AND channel = :ch AND network = :net
-                    ORDER BY priority ASC""")
+                    SELECT channel, network, main_rail, backup_rail, cost_bps, cost_fixed, enabled
+                    FROM payment_route
+                    WHERE enabled AND channel = :ch AND network = :net""")
                     .param("ch", channel)
-                    .param("net", network)
+                    .param("net", PaymentRoutes.networkKey(channel, network))
                     .query(this::mapConfig)
                     .list();
             if (list != null && !list.isEmpty() && list.get(0) != null) return list;
         } catch (Exception e) {
-            log.warn("Could not query rail_route_config: {}", e.getMessage());
+            log.warn("Could not query payment_route: {}", e.getMessage());
         }
         return defaultConfigsFor(channel, network);
     }
 
-    private int defaultMtnCostBps = 100;
-    private int defaultTelecelCostBps = 75;
-    private int defaultAirteltigoCostBps = 50;
-    private long defaultGhipssCostFixed = 50L;
-    private int defaultCardCostBps = 150;
+    private com.elepay.common.SettingValues settings = com.elepay.common.SettingValues.DEFAULTS;
 
+    /** Business values (fees, limits) come from the console, never the environment. */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
-    void setDefaultRoutingCosts(
-            @org.springframework.beans.factory.annotation.Value("${elepay.rails.routing.default-cost-bps.mtn:100}") int mtnBps,
-            @org.springframework.beans.factory.annotation.Value("${elepay.rails.routing.default-cost-bps.telecel:75}") int telecelBps,
-            @org.springframework.beans.factory.annotation.Value("${elepay.rails.routing.default-cost-bps.airteltigo:50}") int airteltigoBps,
-            @org.springframework.beans.factory.annotation.Value("${elepay.rails.routing.default-cost-fixed.ghipss:50}") long ghipssFixed,
-            @org.springframework.beans.factory.annotation.Value("${elepay.rails.routing.default-cost-bps.card:150}") int cardBps
-    ) {
-        if (mtnBps >= 0) this.defaultMtnCostBps = mtnBps;
-        if (telecelBps >= 0) this.defaultTelecelCostBps = telecelBps;
-        if (airteltigoBps >= 0) this.defaultAirteltigoCostBps = airteltigoBps;
-        if (ghipssFixed >= 0) this.defaultGhipssCostFixed = ghipssFixed;
-        if (cardBps >= 0) this.defaultCardCostBps = cardBps;
+    void setPlatformSettings(com.elepay.common.PlatformSettings platformSettings) {
+        this.settings = com.elepay.common.SettingValues.orDefaults(platformSettings);
     }
 
     private List<RouteConfig> defaultConfigsFor(String channel, String network) {
-        if ("momo".equals(channel) && "mtn".equals(network)) {
-            return List.of(new RouteConfig(UUID.randomUUID(), "momo", "mtn", "mtn", null, defaultMtnCostBps, 0, 1, true));
-        }
-        if ("momo".equals(channel) && "telecel".equals(network)) {
-            return List.of(new RouteConfig(UUID.randomUUID(), "momo", "telecel", "telecel", null, defaultTelecelCostBps, 0, 1, true));
-        }
-        if ("momo".equals(channel) && "airteltigo".equals(network)) {
-            return List.of(new RouteConfig(UUID.randomUUID(), "momo", "airteltigo", "airteltigo", null, defaultAirteltigoCostBps, 0, 1, true));
-        }
-        if ("bank".equals(channel)) {
-            return List.of(new RouteConfig(UUID.randomUUID(), "bank", "ghipss", "ghipss", null, 0, defaultGhipssCostFixed, 1, true));
-        }
         if ("card".equals(channel)) {
-            return List.of(new RouteConfig(UUID.randomUUID(), "card", "card", "card", null, defaultCardCostBps, 0, 1, true));
+            return List.of(new RouteConfig(UUID.randomUUID(), "card", "card", "card", null, settings.getInt(RailSettings.ROUTE_COST_CARD), 0, 1, true));
         }
         return List.of();
     }
 
-    private String defaultRailFor(String channel, String network) {
-        if ("card".equals(channel)) return "card";
-        if ("bank".equals(channel)) return "ghipss";
-        return network;
-    }
-
     private RouteConfig mapConfig(java.sql.ResultSet rs, int i) throws java.sql.SQLException {
         return new RouteConfig(
-                rs.getObject("id", UUID.class),
+                UUID.randomUUID(),
                 rs.getString("channel"),
                 rs.getString("network"),
-                rs.getString("primary_rail"),
-                rs.getString("secondary_rail"),
+                rs.getString("main_rail"),
+                rs.getString("backup_rail"),
                 rs.getInt("cost_bps"),
                 rs.getLong("cost_fixed"),
-                rs.getInt("priority"),
+                1,
                 rs.getBoolean("enabled")
         );
     }

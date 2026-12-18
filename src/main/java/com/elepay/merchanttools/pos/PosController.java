@@ -1,7 +1,7 @@
 package com.elepay.merchanttools.pos;
 
 import com.elepay.common.ApiException;
-import com.elepay.emtech.DeviceEvents;
+import com.elepay.operations.DeviceEvents;
 import com.elepay.common.Idempotency;
 import com.elepay.merchant.MerchantAccess;
 import com.elepay.merchanttools.MerchantToolAccess;
@@ -89,7 +89,7 @@ public class PosController {
         access.requireTerminal(caller, terminalId);
         var terminal = terminalService.getTerminal(terminalId).orElseThrow(() -> ApiException.notFound("Terminal not found"));
         access.requireBranch(caller, terminal.branchId());
-        return deviceEvents.record(terminalId, null, terminal.id().toString(), req.health(), req.status(),
+        return deviceEvents.record(terminalId, terminal.id().toString(), req.health(), req.status(),
                 req.description(), null);
     }
 
@@ -197,6 +197,15 @@ public class PosController {
                 req.discountPinThresholdBps());
     }
 
+    public record TableTaxRequest(Integer taxBps) {}
+
+    @PutMapping("/settings/{merchantId}/table-tax")
+    public PosVoidDiscountService.MerchantPosSettings updateTableTax(@PathVariable UUID merchantId,
+                                                                     @RequestBody TableTaxRequest req) {
+        access.manage(merchantId);
+        return voidDiscountService.setTableTax(merchantId, req.taxBps());
+    }
+
     public record AuthenticateCashierRequest(UUID merchantId, String badgeNumber, String pin) {}
 
     @PostMapping("/cashiers/auth")
@@ -294,7 +303,10 @@ public class PosController {
             UUID merchantId, UUID branchId, UUID terminalId, UUID cashierId, UUID customerId,
             List<PosOrderService.OrderItemInput> items, long discountPesewas, long taxPesewas,
             long tipPesewas, String orderType,
-            String discountReason, String managerBadgeNumber, String managerPin
+            String discountReason, String managerBadgeNumber, String managerPin,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            @io.swagger.v3.oas.annotations.media.Schema(description = "Required for DINE_IN; must be an available table for this branch.")
+            UUID tableId
     ) {
         public CreateOrderRequest(
                 UUID merchantId, UUID branchId, UUID terminalId, UUID cashierId, UUID customerId,
@@ -302,7 +314,7 @@ public class PosController {
                 long tipPesewas, String orderType
         ) {
             this(merchantId, branchId, terminalId, cashierId, customerId, items,
-                    discountPesewas, taxPesewas, tipPesewas, orderType, null, null, null);
+                    discountPesewas, taxPesewas, tipPesewas, orderType, null, null, null, null);
         }
     }
 
@@ -319,9 +331,16 @@ public class PosController {
         return idempotency.execute("pos-order:" + req.merchantId(), key, req,
                 PosOrderService.PosOrder.class,
                 () -> {
+                    boolean dineIn = "DINE_IN".equalsIgnoreCase(req.orderType());
+                    if (dineIn && req.tableId() == null) {
+                        throw ApiException.badRequest("table_required", "Choose a table for this dine-in order");
+                    }
+                    if (!dineIn && req.tableId() != null) {
+                        throw ApiException.badRequest("table_not_applicable", "Only dine-in orders can start at a table");
+                    }
                     PosOrderService.PosOrder order = orderService.createOrder(
                             req.merchantId(), req.branchId(), req.terminalId(), req.cashierId(), req.customerId(),
-                            req.items(), req.discountPesewas(), req.taxPesewas(), req.tipPesewas(), req.orderType()
+                            req.items(), req.discountPesewas(), req.taxPesewas(), req.tipPesewas(), dineIn ? "DINE_IN" : req.orderType()
                     );
                     boolean hasDiscount = req.discountPesewas() > 0 || (req.items() != null
                             && req.items().stream().anyMatch(i -> i.discountPesewas() > 0));
@@ -329,6 +348,11 @@ public class PosController {
                         voidDiscountService.validateAndLogInitialDiscounts(
                                 order, req.discountPesewas(), req.items(),
                                 req.discountReason(), req.managerBadgeNumber(), req.managerPin(), actor);
+                    }
+                    if (dineIn) {
+                        // The table claim and the idempotent order are committed or rolled back together.
+                        tableService.claimPosTable(req.merchantId(), req.branchId(), req.tableId(), order.id(),
+                                caller == null || !caller.branchScoped());
                     }
                     return order;
                 });
@@ -498,7 +522,7 @@ public class PosController {
         }
         if (!req.tenderType().isDirectPosTender())
             throw ApiException.unprocessable("digital_payment_use_tenders",
-                    "Use POST /v1/pos/orders/{orderId}/tenders (MoMo/GhQR/Card) or /nfc-tap for ELEPAY digital payments");
+                    "Use POST /v1/pos/orders/{orderId}/tenders (mobile money/GhQR/Card) or /nfc-tap for ELEPAY digital payments");
         tenderPolicy.require(req.tenderType());
         // Live cash at a till must land in an open drawer, or the shift close cannot detect missing cash.
         // (Offline replays are reconciled through /v1/pos/sync and are not subject to this check.)

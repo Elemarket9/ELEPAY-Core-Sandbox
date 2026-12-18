@@ -1,9 +1,11 @@
 package com.elepay.identity;
 
+import com.elepay.common.RuntimeMode;
 import com.elepay.common.ApiException;
 import com.elepay.common.Audit;
 import com.elepay.common.Idempotency;
 import com.elepay.common.References;
+import com.elepay.common.SecretCodeHasher;
 import com.elepay.common.VerificationDelivery;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
@@ -11,7 +13,6 @@ import com.nimbusds.jose.crypto.MACSigner;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -26,7 +27,6 @@ import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
-import org.springframework.core.env.Profiles;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -37,7 +37,8 @@ import org.springframework.transaction.annotation.Transactional;
  * for account registration, sign-in (2FA), and password reset.
  */
 @Service
-public class NativeAuthService {
+@org.springframework.core.annotation.Order(2)
+public class NativeAuthService implements com.elepay.common.VerifiedPhone {
     private static final Pattern EMAIL_PATTERN = Pattern.compile("^[^@\\s]+@[^@\\s]+\\.[^@\\s]{2,}$");
     private static final Pattern E164_PATTERN = Pattern.compile("^\\+[1-9]\\d{7,14}$");
     private static final int MAX_LOGIN_FAILURES = 5;
@@ -45,6 +46,8 @@ public class NativeAuthService {
     private static final int CHALLENGE_TTL_MINUTES = 10;
     private static final int MAX_CHALLENGE_ATTEMPTS = 5;
     private static final int MAX_RESENDS = 3;
+    static final String EMAIL_CODE = "auth-email-code";
+    static final String SMS_CODE = "auth-sms-code";
 
     public record ChallengeResponse(
             UUID challengeId,
@@ -64,7 +67,8 @@ public class NativeAuthService {
             String phone,
             List<String> roles,
             boolean emailVerified,
-            boolean phoneVerified
+            boolean phoneVerified,
+            String status
     ) {}
 
     public record VerifyResponse(
@@ -99,6 +103,7 @@ public class NativeAuthService {
     private final Audit audit;
     private final DistributedSessionService sessionService;
     private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
+    private final SecretCodeHasher codeHasher;
     private final String jwtSigningSecret;
     private final long jwtTtlSeconds;
     private final long resendCooldownSeconds;
@@ -118,12 +123,13 @@ public class NativeAuthService {
             Audit audit,
             DistributedSessionService sessionService,
             SecurityKeyService securityKeys,
+            SecretCodeHasher codeHasher,
             String jwtSigningSecret,
             long jwtTtlSeconds,
             long resendCooldownSeconds,
             String jwtIssuer,
             String jwtAudience) {
-        this(db, verificationDelivery, env, audit, sessionService, securityKeys,
+        this(db, verificationDelivery, env, audit, sessionService, securityKeys, codeHasher,
                 jwtSigningSecret, jwtTtlSeconds, resendCooldownSeconds, jwtIssuer, jwtAudience,
                 MAX_LOGIN_FAILURES, LOCKOUT_MINUTES, CHALLENGE_TTL_MINUTES,
                 MAX_CHALLENGE_ATTEMPTS, MAX_RESENDS, MAX_SECURITY_KEY_ATTEMPTS);
@@ -137,6 +143,7 @@ public class NativeAuthService {
             @Autowired(required = false) Audit audit,
             @Autowired(required = false) DistributedSessionService sessionService,
             @Autowired(required = false) SecurityKeyService securityKeys,
+            SecretCodeHasher codeHasher,
             @Value("${elepay.auth.jwt-signing-secret:}") String jwtSigningSecret,
             @Value("${elepay.auth.jwt-ttl-seconds:3600}") long jwtTtlSeconds,
             @Value("${elepay.auth.resend-cooldown-seconds:30}") long resendCooldownSeconds,
@@ -154,6 +161,7 @@ public class NativeAuthService {
         this.audit = audit;
         this.sessionService = sessionService;
         this.securityKeys = securityKeys;
+        this.codeHasher = java.util.Objects.requireNonNull(codeHasher, "codeHasher");
         this.jwtSigningSecret = jwtSigningSecret == null ? "" : jwtSigningSecret.trim();
         this.jwtTtlSeconds = Math.max(300, jwtTtlSeconds);
         this.resendCooldownSeconds = Math.max(0, resendCooldownSeconds);
@@ -177,6 +185,21 @@ public class NativeAuthService {
         String phone = normalizePhone(rawPhone);
         if (email.endsWith("@tester.elepay.invalid")) throw ApiException.badRequest("invalid_email", "Enter a valid email address");
         validatePassword(password);
+
+        // A sign-up that was never verified must not hold an email or phone number forever: anyone who controls
+        // only one of the two could otherwise register it with their own other contact and lock the real owner
+        // out (they could neither register nor reset). Unverified sign-ups older than the code lifetime release
+        // both identifiers and are suspended, so the row stays for audit and can never sign in.
+        db.sql("""
+                UPDATE auth_account
+                SET email = 'released:' || id::text, phone = 'released:' || id::text,
+                    status = 'suspended', updated_at = now()
+                WHERE (email = :email OR phone = :phone)
+                  AND status = 'pending_verification'
+                  AND email_verified_at IS NULL AND phone_verified_at IS NULL
+                  AND created_at < now() - make_interval(mins => :ttl)""")
+                .param("email", email).param("phone", phone).param("ttl", challengeTtlMinutes)
+                .update();
 
         Integer existing = db.sql("SELECT COUNT(*) FROM auth_account WHERE email = :email OR phone = :phone")
                 .param("email", email).param("phone", phone)
@@ -269,8 +292,8 @@ public class NativeAuthService {
             throw ApiException.badRequest("codes_required", "Enter both the email code and the SMS code");
         }
 
-        boolean emailMatch = emailAlreadyVerified || (emailProvided && hashEquals(ch.emailCodeHash(), emailCode.trim()));
-        boolean smsMatch = smsAlreadyVerified || (smsProvided && hashEquals(ch.smsCodeHash(), smsCode.trim()));
+        boolean emailMatch = emailAlreadyVerified || (emailProvided && codeMatches(EMAIL_CODE, ch.id(), ch.emailCodeHash(), emailCode.trim()));
+        boolean smsMatch = smsAlreadyVerified || (smsProvided && codeMatches(SMS_CODE, ch.id(), ch.smsCodeHash(), smsCode.trim()));
 
         boolean wrongAttempt = (emailProvided && !emailMatch) || (smsProvided && !smsMatch);
         if (wrongAttempt) {
@@ -403,7 +426,8 @@ public class NativeAuthService {
                 token,
                 "Bearer",
                 jwtTtlSeconds,
-                new AuthUserView(account.id(), account.fullName(), account.email(), account.phone(), roles, true, true),
+                new AuthUserView(account.id(), account.fullName(), account.email(), account.phone(), roles, true, true,
+                        account.status()),
                 false,
                 null,
                 setupRequired
@@ -460,8 +484,8 @@ public class NativeAuthService {
                     last_sent_at = :now,
                     expires_at = :exp
                 WHERE id = :id""")
-                .param("eh", Idempotency.sha256(emailCode))
-                .param("sh", Idempotency.sha256(smsCode))
+                .param("eh", codeHasher.hash(EMAIL_CODE, challengeId.toString(), emailCode))
+                .param("sh", codeHasher.hash(SMS_CODE, challengeId.toString(), smsCode))
                 .param("now", now)
                 .param("exp", expiresAt)
                 .param("id", challengeId)
@@ -510,8 +534,8 @@ public class NativeAuthService {
         if (ch.consumedAt() != null || ch.expiresAt().isBefore(now) || ch.attempts() >= ch.maxAttempts()) {
             throw ApiException.forbidden("Password reset challenge is invalid or expired");
         }
-        boolean emailOk = emailCode != null && !emailCode.isBlank() && hashEquals(ch.emailCodeHash(), emailCode.trim());
-        boolean smsOk = smsCode != null && !smsCode.isBlank() && hashEquals(ch.smsCodeHash(), smsCode.trim());
+        boolean emailOk = emailCode != null && !emailCode.isBlank() && codeMatches(EMAIL_CODE, ch.id(), ch.emailCodeHash(), emailCode.trim());
+        boolean smsOk = smsCode != null && !smsCode.isBlank() && codeMatches(SMS_CODE, ch.id(), ch.smsCodeHash(), smsCode.trim());
         if (!emailOk || !smsOk) {
             db.sql("UPDATE auth_verification_challenge SET attempts = attempts + 1 WHERE id = :id")
                     .param("id", challengeId).update();
@@ -541,15 +565,9 @@ public class NativeAuthService {
         }
     }
 
-    public static final java.util.Set<String> ALLOWED_ROLES = java.util.Set.of(
-            "user",
-            Actor.OPS,
-            Actor.OPS_ADMIN,
-            Actor.SUPPORT_AGENT,
-            Actor.ONBOARDING_OFFICER,
-            Actor.FINANCE_OPS,
-            Actor.RISK_COMPLIANCE
-    );
+    public static final java.util.Set<String> ALLOWED_ROLES = java.util.stream.Stream.concat(
+            java.util.stream.Stream.of("user"), StaffRole.codes().stream())
+            .collect(java.util.stream.Collectors.toUnmodifiableSet());
 
     public record CallerProfile(
             String subject,
@@ -561,6 +579,12 @@ public class NativeAuthService {
             String email,
             String phone
     ) {}
+
+    @Override
+    public java.util.Optional<String> verifiedPhone(String subject, boolean walletPayment) {
+        return db.sql("SELECT phone FROM auth_account WHERE lower(email) = lower(:s) AND phone_verified_at IS NOT NULL")
+                .param("s", subject).query(String.class).optional();
+    }
 
     public CallerProfile currentProfile(Actor actor) {
         actor.requireUser();
@@ -578,13 +602,52 @@ public class NativeAuthService {
         );
     }
 
-    public List<AuthUserView> listAccounts(Actor actor) {
+    /**
+     * Lets an ops admin take the main_admin role when no account holds it (for example a fresh install
+     * created after the migration that assigns it). Afterwards only a transfer by the holder moves it.
+     */
+    @Transactional
+    public CallerProfile claimMainAdmin(Actor actor) {
+        actor.requireUser();
         actor.requireOpsAdmin();
+        if (freshAuth != null) freshAuth.require("claim the main administrator role");
+        db.sql("SELECT pg_advisory_xact_lock(hashtext('elepay:main-admin'))").query((rs, i) -> true).single();
+        boolean taken = db.sql("""
+                SELECT EXISTS (SELECT 1 FROM auth_account
+                WHERE 'main_admin' = ANY (regexp_split_to_array(trim(roles), '\\s*,\\s*')))""")
+                .query(Boolean.class).single();
+        if (taken) throw ApiException.conflict("main_admin_exists", "A main administrator already exists");
+        List<UUID> claimed = db.sql("""
+                UPDATE auth_account SET roles = roles || ',main_admin', updated_at = now()
+                WHERE lower(email) = lower(:s) AND status = 'active'
+                  AND 'ops_admin' = ANY (regexp_split_to_array(trim(roles), '\\s*,\\s*'))
+                RETURNING id""")
+                .param("s", actor.subject()).query(UUID.class).list();
+        if (claimed.size() != 1) throw ApiException.forbidden("Only an active administrator account can claim main_admin");
+        if (grants != null) {
+            grants.record(claimed.get(0), Actor.MAIN_ADMIN, "GRANT", "claim", actor.subject(), claimed.get(0),
+                    null, null, null);
+        }
+        if (binding != null) binding.evictAll();
+        if (audit != null) {
+            audit.record(actor.subject(), "auth.main_admin_claimed", "auth_account:" + actor.subject(), Map.of());
+        }
+        if (sessionService != null) sessionService.revokeAllForUser(null, actor.subject());
+        return currentProfile(actor);
+    }
+
+    /** Staff first, then the newest accounts; or the accounts matching a name, email or phone. */
+    public List<AuthUserView> listAccounts(Actor actor, String query) {
+        actor.requireOpsAdmin();
+        String q = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
         return db.sql("""
-                SELECT id, full_name, email, phone, roles, email_verified_at, phone_verified_at
+                SELECT id, full_name, email, phone, roles, email_verified_at, phone_verified_at, status
                 FROM auth_account
-                ORDER BY created_at DESC
+                WHERE :q = '' OR position(:q in lower(full_name)) > 0 OR position(:q in lower(email)) > 0
+                      OR position(:q in phone) > 0
+                ORDER BY (trim(roles) IN ('', 'user')), created_at DESC
                 LIMIT 200""")
+                .param("q", q)
                 .query((rs, i) -> new AuthUserView(
                         rs.getObject("id", UUID.class),
                         rs.getString("full_name"),
@@ -592,7 +655,8 @@ public class NativeAuthService {
                         rs.getString("phone"),
                         parseRoles(rs.getString("roles")),
                         rs.getObject("email_verified_at", OffsetDateTime.class) != null,
-                        rs.getObject("phone_verified_at", OffsetDateTime.class) != null
+                        rs.getObject("phone_verified_at", OffsetDateTime.class) != null,
+                        rs.getString("status")
                 ))
                 .list();
     }
@@ -600,6 +664,12 @@ public class NativeAuthService {
     @Transactional
     public AuthUserView updateAccountRolesAndStatus(Actor actor, UUID accountId, List<String> requestedRoles, String status) {
         actor.requireOpsAdmin();
+        if (freshAuth != null) freshAuth.require("change staff roles or account status");
+        if (requestedRoles != null && requestedRoles.stream()
+                .anyMatch(r -> r != null && Actor.MAIN_ADMIN.equals(r.trim().toLowerCase(Locale.ROOT)))) {
+            // Hand-overs of main_admin (and claims) run one at a time, so two at once cannot leave two holders.
+            db.sql("SELECT pg_advisory_xact_lock(hashtext('elepay:main-admin'))").query((rs, i) -> true).single();
+        }
         AccountRow target = db.sql("""
                 SELECT id, email, phone, full_name, password_hash, roles, failed_login_attempts, locked_until, status
                 FROM auth_account WHERE id = :id FOR UPDATE""")
@@ -618,15 +688,60 @@ public class NativeAuthService {
         if (cleanRoles.isEmpty() || !ALLOWED_ROLES.containsAll(cleanRoles)) {
             throw ApiException.badRequest("invalid_roles", "Roles must be from: " + ALLOWED_ROLES);
         }
+        requireSensibleRoles(actor, parseRoles(target.roles()), cleanRoles);
+        boolean wasMain = parseRoles(target.roles()).contains(Actor.MAIN_ADMIN);
+        if (wasMain && !actor.isMainAdmin()) {
+            throw ApiException.forbidden("Only the main administrator can change the main administrator's account");
+        }
+        boolean willBeMain = cleanRoles.contains(Actor.MAIN_ADMIN);
+        boolean transferMain = false;
+        if (wasMain != willBeMain) {
+            // Main admin is one account. Only the main admin can hand it on, and handing it on is a transfer.
+            if (!actor.isMainAdmin()) {
+                throw ApiException.forbidden("Only the main administrator can grant or remove the main_admin role");
+            }
+            if (!willBeMain) {
+                throw ApiException.forbidden("Transfer main_admin by granting it to another administrator");
+            }
+            transferMain = true;
+        }
+        if (transferMain) {
+            // The caller's main_admin comes from its sign-in. Under the lock above, check the account still holds
+            // it: an earlier hand-over may have moved it after this request was signed in.
+            boolean stillMain = db.sql("""
+                    SELECT EXISTS (SELECT 1 FROM auth_account
+                    WHERE lower(email) = lower(:s) AND status = 'active'
+                      AND 'main_admin' = ANY (regexp_split_to_array(trim(roles), '\\s*,\\s*')))""")
+                    .param("s", actor.subject()).query(Boolean.class).single();
+            if (!stillMain) {
+                throw ApiException.conflict("main_admin_moved",
+                        "The main administrator role has already been handed on; sign in again");
+            }
+        }
+        if (transferMain && !parseRoles(target.roles()).contains(Actor.OPS_ADMIN)) {
+            // ops_admin is granted under dual control first; the hand-over itself is the holder's alone.
+            throw ApiException.badRequest("main_admin_needs_admin",
+                    "Hand main_admin only to an existing operations administrator");
+        }
+        if (willBeMain && !cleanRoles.contains(Actor.OPS_ADMIN)) {
+            cleanRoles = java.util.stream.Stream.concat(cleanRoles.stream(), java.util.stream.Stream.of(Actor.OPS_ADMIN))
+                    .distinct().toList();
+        }
 
         String nextStatus = (status == null || status.isBlank()) ? target.status() : status.trim().toLowerCase(Locale.ROOT);
         if (!java.util.Set.of("pending_verification", "active", "suspended").contains(nextStatus)) {
             throw ApiException.badRequest("invalid_status", "Status must be pending_verification, active, or suspended");
         }
+        if (transferMain && !"active".equals(nextStatus)) {
+            throw ApiException.badRequest("main_admin_inactive", "main_admin can only be handed to an active account");
+        }
 
         if (target.email().equalsIgnoreCase(actor.subject())) {
             if (!cleanRoles.contains(Actor.OPS_ADMIN)) {
                 throw ApiException.forbidden("You cannot remove your own ops_admin role");
+            }
+            if (actor.isMainAdmin() && !cleanRoles.contains(Actor.MAIN_ADMIN)) {
+                throw ApiException.forbidden("Transfer main_admin by granting it to another administrator");
             }
             if ("suspended".equals(nextStatus)) {
                 throw ApiException.forbidden("You cannot suspend your own account");
@@ -635,35 +750,150 @@ public class NativeAuthService {
 
         List<String> beforeRoles = parseRoles(target.roles());
         String beforeStatus = target.status();
+        final List<String> afterRoles = cleanRoles;
+        // Granting a role that can make or check approvals needs a second person (the hand-over of main_admin
+        // to an existing administrator is the holder's own act and is recorded as a transfer).
+        List<String> needsApproval = afterRoles.stream()
+                .filter(r -> !beforeRoles.contains(r) && StaffRoleGrants.needsDualControl(r)
+                        && !Actor.MAIN_ADMIN.equals(r))
+                .toList();
+        UUID actorAccount = grants == null ? null : grants.currentCallerAccount(actor.subject()).orElse(null);
+        String grantKind = "direct";
+        DualControlGate gate = dualControl == null ? null : dualControl.getIfAvailable();
+        if (!needsApproval.isEmpty() && gate != null && gate.enforced()) {
+            if (bootstrapGrantAllowed(actor, actorAccount, accountId)) {
+                grantKind = "bootstrap";
+            } else {
+                Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                payload.put("accountId", accountId.toString());
+                payload.put("email", target.email());
+                payload.put("beforeRoles", beforeRoles);
+                payload.put("beforeStatus", beforeStatus);
+                payload.put("roles", afterRoles);
+                payload.put("status", nextStatus);
+                payload.put("grantedRoles", needsApproval);
+                if (actorAccount != null) payload.put("makerAccountId", actorAccount.toString());
+                gate.hold(DualControlGate.STAFF_ROLE_GRANT, "auth_account", accountId.toString(), payload,
+                        "Grant " + String.join(", ", needsApproval) + " to " + target.email(), actor);
+            }
+        }
+
+        if (transferMain) {
+            // Hand-over: the current holder loses main_admin in the same transaction (keeps ops_admin).
+            List<UUID> previous = db.sql("""
+                    UPDATE auth_account
+                    SET roles = array_to_string(array_remove(regexp_split_to_array(trim(roles), '\\s*,\\s*'), 'main_admin'), ','),
+                        updated_at = now()
+                    WHERE id <> :id AND 'main_admin' = ANY (regexp_split_to_array(trim(roles), '\\s*,\\s*'))
+                    RETURNING id""")
+                    .param("id", accountId).query(UUID.class).list();
+            if (grants != null) {
+                for (UUID old : previous) {
+                    grants.record(old, Actor.MAIN_ADMIN, "REVOKE", "transfer", actor.subject(), actorAccount,
+                            null, null, null);
+                }
+            }
+            if (sessionService != null) sessionService.revokeAllForUser(null, actor.subject());
+        }
 
         db.sql("""
                 UPDATE auth_account
                 SET roles = :roles, status = :status, updated_at = now()
                 WHERE id = :id""")
-                .param("roles", String.join(",", cleanRoles))
+                .param("roles", String.join(",", afterRoles))
                 .param("status", nextStatus)
                 .param("id", accountId)
                 .update();
+        if (grants != null) {
+            if (transferMain) {
+                grants.record(accountId, Actor.MAIN_ADMIN, "GRANT", "transfer", actor.subject(), actorAccount,
+                        null, null, null);
+            }
+            final boolean handedOver = transferMain;
+            grants.recordChanges(accountId,
+                    beforeRoles.stream().filter(r -> !Actor.MAIN_ADMIN.equals(r) || !handedOver).toList(),
+                    afterRoles.stream().filter(r -> !Actor.MAIN_ADMIN.equals(r) || !handedOver).toList(),
+                    grantKind, actor.subject(), actorAccount, null, null, null);
+        }
+        if (binding != null) binding.evictAll();
+        if ("bootstrap".equals(grantKind) && audit != null) {
+            audit.record(actor.subject(), "auth.staff_role_bootstrap_grant", "auth_account:" + accountId,
+                    Map.of("email", target.email(), "roles", needsApproval));
+        }
 
+        return finishRoleChange(actor.subject(), target, beforeRoles, afterRoles, beforeStatus, nextStatus);
+    }
+
+    /**
+     * Applies a staff role change after a different person approved it in the maker-checker queue. The account
+     * must still be exactly as it was when the change was asked for, and the rules are checked again.
+     */
+    @Transactional
+    public AuthUserView applyApprovedRoleChange(UUID proposalId, Map<String, Object> payload, String makerSubject,
+                                                String checkerSubject, UUID checkerAccount) {
+        UUID accountId = UUID.fromString(String.valueOf(payload.get("accountId")));
+        AccountRow target = findByIdForUpdate(accountId);
+        List<String> expectedRoles = stringList(payload.get("beforeRoles"));
+        String expectedStatus = String.valueOf(payload.get("beforeStatus"));
+        List<String> beforeRoles = parseRoles(target.roles());
+        if (!new java.util.HashSet<>(beforeRoles).equals(new java.util.HashSet<>(expectedRoles))
+                || !target.status().equalsIgnoreCase(expectedStatus)) {
+            throw ApiException.conflict("staff_role_change_stale",
+                    "This account's roles or status changed after the request was made; ask again");
+        }
+        List<String> afterRoles = stringList(payload.get("roles"));
+        String nextStatus = String.valueOf(payload.get("status"));
+        if (afterRoles.isEmpty() || !ALLOWED_ROLES.containsAll(afterRoles)
+                || !java.util.Set.of("pending_verification", "active", "suspended").contains(nextStatus)) {
+            throw ApiException.badRequest("invalid_proposal_payload", "The requested roles or status are not valid");
+        }
+        requireCompatibleRoles(beforeRoles, afterRoles);
+        if (beforeRoles.contains(Actor.MAIN_ADMIN) != afterRoles.contains(Actor.MAIN_ADMIN)) {
+            throw ApiException.forbidden("main_admin is handed on by its holder, not through approval");
+        }
+        if (checkerAccount != null && checkerAccount.equals(accountId)) {
+            throw new ApiException(org.springframework.http.HttpStatus.FORBIDDEN, "maker_checker_self_approval",
+                    "You cannot approve a change to your own roles");
+        }
+        UUID makerAccount = parseUuid(payload.get("makerAccountId"));
+        if (beforeRoles.contains(Actor.OPS_ADMIN) != afterRoles.contains(Actor.OPS_ADMIN) && mainAdminExists()
+                && (makerAccount == null || !makerAccount.equals(mainAdminAccount()))) {
+            // Re-checked at approval: the maker must still be the main administrator.
+            throw ApiException.forbidden("Only the main administrator can add or remove an operations administrator");
+        }
+        db.sql("UPDATE auth_account SET roles = :roles, status = :status, updated_at = now() WHERE id = :id")
+                .param("roles", String.join(",", afterRoles)).param("status", nextStatus).param("id", accountId)
+                .update();
+        if (grants != null) {
+            grants.recordChanges(accountId, beforeRoles, afterRoles, "dual_control", makerSubject, makerAccount,
+                    checkerSubject, checkerAccount, proposalId);
+        }
+        if (binding != null) binding.evictAll();
+        return finishRoleChange(makerSubject + " (approved by " + checkerSubject + ")", target, beforeRoles,
+                afterRoles, target.status(), nextStatus);
+    }
+
+    private AuthUserView finishRoleChange(String actorLabel, AccountRow target, List<String> beforeRoles,
+                                          List<String> afterRoles, String beforeStatus, String nextStatus) {
         if (audit != null) {
-            audit.record(actor.subject(), "auth.account_roles_status_updated", "auth_account:" + accountId,
+            audit.record(actorLabel, "auth.account_roles_status_updated", "auth_account:" + target.id(),
                     Map.of("email", target.email(),
                             "beforeRoles", beforeRoles,
-                            "afterRoles", cleanRoles,
+                            "afterRoles", afterRoles,
                             "beforeStatus", beforeStatus,
                             "afterStatus", nextStatus));
         }
 
         boolean statusChanged = !beforeStatus.equalsIgnoreCase(nextStatus);
-        boolean rolesChanged = !beforeRoles.equals(cleanRoles);
+        boolean rolesChanged = !beforeRoles.equals(afterRoles);
         if (sessionService != null && ("suspended".equalsIgnoreCase(nextStatus) || statusChanged || rolesChanged)) {
             sessionService.revokeAllForUser(target.id().toString(), target.email());
         }
 
         return db.sql("""
-                SELECT id, full_name, email, phone, roles, email_verified_at, phone_verified_at
+                SELECT id, full_name, email, phone, roles, email_verified_at, phone_verified_at, status
                 FROM auth_account WHERE id = :id""")
-                .param("id", accountId)
+                .param("id", target.id())
                 .query((rs, i) -> new AuthUserView(
                         rs.getObject("id", UUID.class),
                         rs.getString("full_name"),
@@ -671,9 +901,101 @@ public class NativeAuthService {
                         rs.getString("phone"),
                         parseRoles(rs.getString("roles")),
                         rs.getObject("email_verified_at", OffsetDateTime.class) != null,
-                        rs.getObject("phone_verified_at", OffsetDateTime.class) != null
+                        rs.getObject("phone_verified_at", OffsetDateTime.class) != null,
+                        rs.getString("status")
                 ))
                 .single();
+    }
+
+    /**
+     * Before anyone else could check a grant, the first administrators are set up directly: when no main
+     * administrator exists yet, or when the main administrator is the only administrator. Every such grant
+     * is recorded as {@code bootstrap}, audited and still subject to the cooling period.
+     *
+     * <p>Suspended and unverified administrators count: a status change needs no second person, so otherwise one
+     * administrator could suspend the others, grant ops_admin to a second account of their own, and reactivate
+     * them. An administrator who is only suspended can be reactivated to check the grant.
+     */
+    private boolean bootstrapGrantAllowed(Actor actor, UUID actorAccount, UUID targetAccount) {
+        boolean mainExists = mainAdminExists();
+        if (mainExists && !actor.isMainAdmin()) return false;
+        List<UUID> excluded = actorAccount == null ? List.of(targetAccount) : List.of(targetAccount, actorAccount);
+        Integer otherAdmins = db.sql("""
+                SELECT count(*) FROM auth_account
+                WHERE id NOT IN (:excluded)
+                  AND 'ops_admin' = ANY (regexp_split_to_array(trim(roles), '\\s*,\\s*'))""")
+                .param("excluded", excluded)
+                .query(Integer.class).single();
+        if (otherAdmins != null && otherAdmins > 0) return false;
+        // Nobody else could approve: the actor must at least be an active administrator account themselves.
+        return actorAccount != null || !mainExists;
+    }
+
+    private boolean mainAdminExists() {
+        return db.sql("""
+                SELECT EXISTS (SELECT 1 FROM auth_account
+                WHERE 'main_admin' = ANY (regexp_split_to_array(trim(roles), '\\s*,\\s*')))""")
+                .query(Boolean.class).single();
+    }
+
+    private UUID mainAdminAccount() {
+        List<UUID> holders = db.sql("""
+                SELECT id FROM auth_account
+                WHERE 'main_admin' = ANY (regexp_split_to_array(trim(roles), '\\s*,\\s*')) LIMIT 2""")
+                .query(UUID.class).list();
+        return holders.size() == 1 ? holders.get(0) : null;
+    }
+
+    private static List<String> stringList(Object raw) {
+        if (raw instanceof java.util.Collection<?> c) {
+            return c.stream().map(String::valueOf).map(String::trim).filter(s -> !s.isEmpty()).distinct().toList();
+        }
+        return List.of();
+    }
+
+    private static UUID parseUuid(Object raw) {
+        if (raw == null) return null;
+        try {
+            return UUID.fromString(String.valueOf(raw));
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /** Keeps duties apart: who may hold what together, and who may create another administrator. */
+    private void requireSensibleRoles(Actor actor, List<String> before, List<String> after) {
+        requireCompatibleRoles(before, after);
+        // An administrator who could create another one could approve their own requests through it.
+        if (before.contains(Actor.OPS_ADMIN) != after.contains(Actor.OPS_ADMIN) && !actor.isMainAdmin()
+                && mainAdminExists()) {
+            throw ApiException.forbidden("Only the main administrator can add or remove an operations administrator");
+        }
+    }
+
+    private static void requireCompatibleRoles(List<String> before, List<String> after) {
+        if (after.contains(Actor.OPS) && !before.contains(Actor.OPS)) {
+            throw ApiException.badRequest("invalid_roles",
+                    "General Operations mixes every department and is no longer given out; choose a department role");
+        }
+        if (after.contains(Actor.AUDITOR) && after.stream().anyMatch(r -> !r.equals(Actor.AUDITOR) && !r.equals("user"))) {
+            throw ApiException.badRequest("invalid_roles", "An auditor cannot also hold a role whose work they check");
+        }
+    }
+
+    // ---- staff governance collaborators (setter-injected to keep the constructor stable) -------------------
+
+    private StaffRoleGrants grants;
+    private StaffAccountBinding binding;
+    private FreshStrongAuth freshAuth;
+    private org.springframework.beans.factory.ObjectProvider<DualControlGate> dualControl;
+
+    @Autowired(required = false)
+    void setStaffGovernance(StaffRoleGrants grants, StaffAccountBinding binding, FreshStrongAuth freshAuth,
+                            org.springframework.beans.factory.ObjectProvider<DualControlGate> dualControl) {
+        this.grants = grants;
+        this.binding = binding;
+        this.freshAuth = freshAuth;
+        this.dualControl = dualControl;
     }
 
     private ChallengeResponse createAndDispatchChallenge(
@@ -698,8 +1020,8 @@ public class NativeAuthService {
                 .param("id", challengeId)
                 .param("accountId", accountId)
                 .param("purpose", purpose)
-                .param("eh", Idempotency.sha256(emailCode))
-                .param("sh", Idempotency.sha256(smsCode))
+                .param("eh", codeHasher.hash(EMAIL_CODE, challengeId.toString(), emailCode))
+                .param("sh", codeHasher.hash(SMS_CODE, challengeId.toString(), smsCode))
                 .param("maxAttempts", maxChallengeAttempts)
                 .param("now", now)
                 .param("exp", expiresAt)
@@ -732,7 +1054,11 @@ public class NativeAuthService {
     }
 
     private String mintJwt(AccountRow account, List<String> roles, List<String> amr) {
-        byte[] secret = resolveSigningSecret();
+        // FIX 8: native tokens are signed asymmetrically (ES256, kid-tagged) by the context's NativeTokenKeyRing.
+        var keyRing = NativeTokenKeyRegistry.forEnvironment(env);
+        if (keyRing.isEmpty() && RuntimeMode.isProduction(env)) {
+            throw new IllegalStateException("Native sign-in token signing keys are not configured");
+        }
         try {
             Instant now = Instant.now();
             String jti;
@@ -761,8 +1087,13 @@ public class NativeAuthService {
                     .issueTime(Date.from(now))
                     .expirationTime(Date.from(now.plusSeconds(jwtTtlSeconds)))
                     .build();
+            if (keyRing.isPresent()) {
+                return keyRing.get().mint(claims);
+            }
+            // Outside a Spring context (unit tests constructing this service directly, never production):
+            // legacy HS256 under the development secret.
             var jwt = new SignedJWT(new JWSHeader(JWSAlgorithm.HS256), claims);
-            jwt.sign(new MACSigner(secret));
+            jwt.sign(new MACSigner(resolveSigningSecret()));
             return jwt.serialize();
         } catch (Exception e) {
             throw new IllegalStateException("Failed to sign authentication token", e);
@@ -783,8 +1114,7 @@ public class NativeAuthService {
             }
             return bytes;
         }
-        boolean isProd = env != null && env.acceptsProfiles(Profiles.of("prod", "production", "pilot"))
-                && !env.acceptsProfiles(Profiles.of("test", "dev", "sandbox"));
+        boolean isProd = RuntimeMode.isProduction(env);
         if (!isProd && env != null) {
             String devSecret = env.getProperty("elepay.security.dev-jwt-secret", "");
             if (!devSecret.isBlank()) {
@@ -899,12 +1229,14 @@ public class NativeAuthService {
         }
     }
 
-    private static boolean hashEquals(String storedHex, String rawCode) {
-        if (storedHex == null || rawCode == null) return false;
-        String presented = Idempotency.sha256(rawCode);
-        return MessageDigest.isEqual(
-                storedHex.getBytes(StandardCharsets.UTF_8),
-                presented.getBytes(StandardCharsets.UTF_8));
+    /**
+     * Keyed, challenge-bound check of a verification code. Legacy unkeyed SHA-256 hashes are still accepted for
+     * challenges written before keyed hashing; those expire within {@code challenge-ttl-minutes}.
+     */
+    private boolean codeMatches(String purpose, UUID challengeId, String stored, String rawCode) {
+        if (rawCode == null) return false;
+        String legacy = SecretCodeHasher.isKeyedFormat(stored) ? null : Idempotency.sha256(rawCode);
+        return codeHasher.matches(stored, purpose, challengeId.toString(), rawCode, legacy);
     }
 
     private static List<String> parseRoles(String csv) {

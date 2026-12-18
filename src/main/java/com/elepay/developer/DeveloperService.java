@@ -28,7 +28,7 @@ import tools.jackson.databind.ObjectMapper;
 public class DeveloperService {
     private static final Logger log = LoggerFactory.getLogger(DeveloperService.class);
     private static final SecureRandom RANDOM = new SecureRandom();
-    public static final Set<String> ALLOWED_SCOPES = Set.of("view", "collect", "refund", "withdraw", "payouts");
+    public static final Set<String> ALLOWED_SCOPES = com.elepay.identity.ApiKeys.SCOPES;
     /**
      * New endpoints receive every event unless the merchant picks types. Subscriptions match an exact type
      * ({@code checkout.paid}), a group ({@code refund.*}) or everything ({@code *}).
@@ -49,35 +49,41 @@ public class DeveloperService {
     private final ObjectMapper json;
     private final com.elepay.identity.ApiKeys apiKeys;
     private final Webhooks webhooks;
-    private final String defaultApiBaseUrl;
-
     public DeveloperService(JdbcClient db, MerchantAccess access, Audit audit, ObjectMapper json,
                             com.elepay.identity.ApiKeys apiKeys, Webhooks webhooks) {
-        this(db, access, audit, json, apiKeys, webhooks, "https://api.elepay.com");
-    }
-
-    @org.springframework.beans.factory.annotation.Autowired
-    public DeveloperService(JdbcClient db, MerchantAccess access, Audit audit, ObjectMapper json,
-                            com.elepay.identity.ApiKeys apiKeys, Webhooks webhooks,
-                            @org.springframework.beans.factory.annotation.Value("${elepay.developer.default-api-base-url:https://api.elepay.com}") String defaultApiBaseUrl) {
         this.db = db;
         this.access = access;
         this.audit = audit;
         this.json = json;
         this.apiKeys = apiKeys;
         this.webhooks = webhooks;
-        this.defaultApiBaseUrl = (defaultApiBaseUrl == null || defaultApiBaseUrl.isBlank())
-                ? "https://api.elepay.com"
-                : defaultApiBaseUrl.trim().replaceAll("/+$", "");
     }
 
     // --- Records / DTOs ---
 
+    /** A new key; after a rotation, {@code oldKeyExpiresAt} says until when the replaced key still works. */
     public record ApiKeyCreated(UUID id, String prefix, String apiKey, String environment, String label,
-                                List<String> scopes, OffsetDateTime createdAt, String signingSecret) {}
+                                List<String> scopes, OffsetDateTime createdAt, String signingSecret,
+                                OffsetDateTime oldKeyExpiresAt) {
+        public ApiKeyCreated(UUID id, String prefix, String apiKey, String environment, String label,
+                             List<String> scopes, OffsetDateTime createdAt, String signingSecret) {
+            this(id, prefix, apiKey, environment, label, scopes, createdAt, signingSecret, null);
+        }
 
+        ApiKeyCreated withOldKeyExpiresAt(OffsetDateTime at) {
+            return new ApiKeyCreated(id, prefix, apiKey, environment, label, scopes, createdAt, signingSecret, at);
+        }
+    }
+
+    /** {@code expiresAt} is set on a key that was rotated with an overlap: it stops working then. */
     public record ApiKeyView(UUID id, String prefix, String environment, String label, List<String> scopes,
-                             OffsetDateTime createdAt, OffsetDateTime revokedAt, OffsetDateTime lastUsedAt) {}
+                             OffsetDateTime createdAt, OffsetDateTime revokedAt, OffsetDateTime lastUsedAt,
+                             OffsetDateTime expiresAt) {}
+
+    /** How long a rotated key keeps working by default, so integrations can switch over without downtime. */
+    public static final int DEFAULT_ROTATION_OVERLAP_HOURS = 24;
+    /** The longest overlap a merchant can ask for. */
+    public static final int MAX_ROTATION_OVERLAP_HOURS = 168;
 
     public record WebhookEndpointCreated(UUID id, String url, String secret, String environment, String description,
                                          List<String> eventTypes, boolean active, OffsetDateTime createdAt) {}
@@ -128,7 +134,8 @@ public class DeveloperService {
     public List<ApiKeyView> listApiKeys(UUID merchantId, String environment) {
         access.require(merchantId, MerchantAccess.Permission.MANAGE);
         return apiKeys.listWithEnvironment(merchantId, environment).stream().map(k -> new ApiKeyView(k.id(),
-                k.prefix(), k.environment(), k.label(), k.scopes(), k.createdAt(), k.revokedAt(), k.lastUsedAt())).toList();
+                k.prefix(), k.environment(), k.label(), k.scopes(), k.createdAt(), k.revokedAt(), k.lastUsedAt(),
+                k.expiresAt())).toList();
     }
 
     @Transactional
@@ -143,7 +150,21 @@ public class DeveloperService {
 
     @Transactional
     public ApiKeyCreated rotateApiKey(UUID merchantId, UUID oldKeyId, String label, String rotatedBy) {
+        return rotateApiKey(merchantId, oldKeyId, label, DEFAULT_ROTATION_OVERLAP_HOURS, rotatedBy);
+    }
+
+    /**
+     * Issues a new key with the same environment, scopes, type and allowlist. The old key keeps working for
+     * {@code overlapHours} (0 stops it at once, for a key that may have leaked) and then stops by itself; revoking
+     * it during the overlap still stops it at once. A key that was already rotated cannot be rotated again.
+     */
+    @Transactional
+    public ApiKeyCreated rotateApiKey(UUID merchantId, UUID oldKeyId, String label, int overlapHours, String rotatedBy) {
         access.require(merchantId, MerchantAccess.Permission.MANAGE);
+        if (overlapHours < 0 || overlapHours > MAX_ROTATION_OVERLAP_HOURS) {
+            throw ApiException.badRequest("invalid_overlap",
+                    "The old key can keep working for 0 to " + MAX_ROTATION_OVERLAP_HOURS + " hours");
+        }
         var old = apiKeys.rotationSource(merchantId, oldKeyId)
                 .orElseThrow(() -> ApiException.notFound("Active API key not found to rotate"));
         if (!com.elepay.identity.ApiKeys.isRotatableKeyType(old.keyType())) {
@@ -151,15 +172,24 @@ public class DeveloperService {
                     "Paired device keys (" + old.keyType() + ") cannot be rotated via the developer portal; revoke and re-pair the device");
         }
 
-        if (!revokeApiKey(merchantId, oldKeyId, rotatedBy)) {
-            throw ApiException.conflict("api_key_already_revoked", "API key has already been revoked or rotated");
+        OffsetDateTime oldKeyExpiresAt = null;
+        if (overlapHours == 0) {
+            if (!revokeApiKey(merchantId, oldKeyId, rotatedBy)) {
+                throw ApiException.conflict("api_key_already_revoked", "API key has already been revoked or rotated");
+            }
+        } else {
+            if (!apiKeys.expireAfter(merchantId, oldKeyId, java.time.Duration.ofHours(overlapHours))) {
+                throw ApiException.conflict("api_key_already_revoked", "API key has already been revoked or rotated");
+            }
+            oldKeyExpiresAt = OffsetDateTime.now().plusHours(overlapHours);
         }
         String newLabel = (label != null && !label.isBlank()) ? label : (old.label() == null ? "Rotated key" : old.label());
         ApiKeyCreated created = createApiKey(merchantId, newLabel, old.environment(), old.scopes(),
                 old.keyType(), old.allowedIps(), rotatedBy);
         audit.record(rotatedBy, "developer.api_key_rotated", "merchant:" + merchantId,
-                Map.of("oldKeyId", oldKeyId.toString(), "newKeyId", created.id().toString()));
-        return created;
+                Map.of("oldKeyId", oldKeyId.toString(), "newKeyId", created.id().toString(),
+                        "overlapHours", overlapHours));
+        return created.withOldKeyExpiresAt(oldKeyExpiresAt);
     }
 
     // --- 2. Webhook Endpoints ---
@@ -392,278 +422,9 @@ public class DeveloperService {
 
     // --- 4. Client SDK Code Snippet Generators ---
 
-    public SdkSnippet generateSnippet(String action, String language, String apiKey, String baseUrl) {
-        String key = (apiKey != null && !apiKey.isBlank()) ? apiKey : "ek_live_sample_key_123456789";
-        String host = (baseUrl != null && !baseUrl.isBlank()) ? baseUrl : defaultApiBaseUrl;
-        String lang = (language != null) ? language.toLowerCase() : "curl";
-        String act = (action != null) ? action.toLowerCase() : "create_checkout";
-
-        String code = switch (lang) {
-            case "nodejs", "javascript" -> generateNodeSnippet(act, key, host);
-            case "python" -> generatePythonSnippet(act, key, host);
-            case "php" -> generatePhpSnippet(act, key, host);
-            case "java" -> generateJavaSnippet(act, key, host);
-            default -> generateCurlSnippet(act, key, host);
-        };
-
-        return new SdkSnippet(lang, act, code);
-    }
-
-    private String generateCurlSnippet(String action, String key, String host) {
-        return switch (action) {
-            case "verify_payment" -> """
-                    curl -X GET "%s/v1/public/checkouts/chk_live_sample123/status" \\
-                      -H "X-Elepay-Api-Key: %s" \\
-                      -H "Accept: application/json"
-                    """.formatted(host, key);
-            case "create_refund" -> """
-                    curl -X POST "%s/v1/merchants/YOUR_MERCHANT_ID/checkouts/chk_123/allocations/1/refunds" \\
-                      -H "X-Elepay-Api-Key: %s" \\
-                      -H "Content-Type: application/json" \\
-                      -H "Idempotency-Key: $(uuidgen)" \\
-                      -d '{"amount": 5000, "reason": "Customer cancellation"}'
-                    """.formatted(host, key);
-            case "register_webhook" -> """
-                    curl -X POST "%s/v1/developer/webhooks" \\
-                      -H "X-Elepay-Api-Key: %s" \\
-                      -H "Content-Type: application/json" \\
-                      -d '{"url": "https://yourapp.com/webhooks", "environment": "live", "eventTypes": ["checkout.paid"]}'
-                    """.formatted(host, key);
-            default -> """
-                    curl -X POST "%s/v1/checkouts" \\
-                      -H "X-Elepay-Api-Key: %s" \\
-                      -H "Content-Type: application/json" \\
-                      -H "Idempotency-Key: $(uuidgen)" \\
-                      -d '{
-                        "currency": "GHS",
-                        "lines": [
-                          {"kind": "sale", "description": "Order #1001", "amount": 15000}
-                        ]
-                      }'
-                    """.formatted(host, key);
-        };
-    }
-
-    private String generateNodeSnippet(String action, String key, String host) {
-        return switch (action) {
-            case "verify_payment" -> """
-                    import { ElepayClient } from "@elepay/sdk";
-
-                    const elepay = new ElepayClient({
-                      apiKey: "%s",
-                      baseUrl: "%s"
-                    });
-
-                    async function verifyPayment(reference) {
-                      const status = await elepay.checkouts.getStatus(reference);
-                      console.log("Payment status:", status.status, "Paid at:", status.paidAt);
-                      return status;
-                    }
-                    verifyPayment("chk_live_sample123");
-                    """.formatted(key, host);
-            case "create_refund" -> """
-                    import { ElepayClient } from "@elepay/sdk";
-                    import { randomUUID } from "node:crypto";
-
-                    const elepay = new ElepayClient({ apiKey: "%s", baseUrl: "%s" });
-
-                    async function refund(merchantId, checkoutRef, lineIndex, amountPesewas) {
-                      const refund = await elepay.merchants(merchantId).refunds.create({
-                        checkoutReference: checkoutRef,
-                        line: lineIndex,
-                        amount: amountPesewas,
-                        reason: "Customer returned goods",
-                        idempotencyKey: randomUUID()
-                      });
-                      console.log("Refund recorded:", refund);
-                    }
-                    """.formatted(key, host);
-            default -> """
-                    import { ElepayClient } from "@elepay/sdk";
-                    import { randomUUID } from "node:crypto";
-
-                    const elepay = new ElepayClient({
-                      apiKey: "%s",
-                      baseUrl: "%s"
-                    });
-
-                    async function createCheckout() {
-                      const session = await elepay.checkouts.create({
-                        currency: "GHS",
-                        lines: [
-                          { kind: "sale", description: "Online Store Order #1001", amount: 15000 }
-                        ],
-                        returnUrl: "https://myshop.com/orders/success",
-                        cancelUrl: "https://myshop.com/orders/cancel",
-                        idempotencyKey: randomUUID()
-                      });
-                      console.log("Payment URL:", session.payUrl);
-                      return session.payUrl;
-                    }
-                    createCheckout();
-                    """.formatted(key, host);
-        };
-    }
-
-    private String generatePythonSnippet(String action, String key, String host) {
-        return switch (action) {
-            case "verify_payment" -> """
-                    import requests
-
-                    ELEPAY_API_KEY = "%s"
-                    BASE_URL = "%s"
-
-                    def verify_payment(reference: str):
-                        url = f"{BASE_URL}/v1/public/checkouts/{reference}/status"
-                        headers = {
-                            "X-Elepay-Api-Key": ELEPAY_API_KEY,
-                            "Accept": "application/json"
-                        }
-                        response = requests.get(url, headers=headers, timeout=10)
-                        response.raise_for_status()
-                        return response.json()
-
-                    status = verify_payment("chk_live_sample123")
-                    print("Status:", status.get("status"))
-                    """.formatted(key, host);
-            case "create_refund" -> """
-                    import uuid
-                    import requests
-
-                    ELEPAY_API_KEY = "%s"
-                    BASE_URL = "%s"
-
-                    def process_refund(merchant_id: str, checkout_ref: str, line_no: int, amount_pesewas: int):
-                        url = f"{BASE_URL}/v1/merchants/{merchant_id}/checkouts/{checkout_ref}/allocations/{line_no}/refunds"
-                        headers = {
-                            "X-Elepay-Api-Key": ELEPAY_API_KEY,
-                            "Content-Type": "application/json",
-                            "Idempotency-Key": str(uuid.uuid4())
-                        }
-                        payload = {"amount": amount_pesewas, "reason": "Customer cancellation"}
-                        res = requests.post(url, json=payload, headers=headers, timeout=10)
-                        res.raise_for_status()
-                        return res.json()
-                    """.formatted(key, host);
-            default -> """
-                    import uuid
-                    import requests
-
-                    ELEPAY_API_KEY = "%s"
-                    BASE_URL = "%s"
-
-                    def create_checkout_session(amount_pesewas: int, description: str):
-                        url = f"{BASE_URL}/v1/checkouts"
-                        headers = {
-                            "X-Elepay-Api-Key": ELEPAY_API_KEY,
-                            "Content-Type": "application/json",
-                            "Idempotency-Key": str(uuid.uuid4())
-                        }
-                        payload = {
-                            "currency": "GHS",
-                            "lines": [
-                                {"kind": "sale", "description": description, "amount": amount_pesewas}
-                            ]
-                        }
-                        res = requests.post(url, json=payload, headers=headers, timeout=10)
-                        res.raise_for_status()
-                        return res.json()
-
-                    session = create_checkout_session(15000, "Online Order #1001")
-                    print("Pay URL:", session["payUrl"])
-                    """.formatted(key, host);
-        };
-    }
-
-    private String generatePhpSnippet(String action, String key, String host) {
-        return switch (action) {
-            case "verify_payment" -> """
-                    <?php
-                    $apiKey = '%s';
-                    $baseUrl = '%s';
-                    $reference = 'chk_live_sample123';
-
-                    $ch = curl_init("$baseUrl/v1/public/checkouts/$reference/status");
-                    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-                    curl_setopt($ch, CURLOPT_HTTPHEADER, [
-                        'X-Elepay-Api-Key: ' . $apiKey,
-                        'Accept: application/json'
-                    ]);
-                    $response = curl_exec($ch);
-                    curl_close($ch);
-
-                    $data = json_decode($response, true);
-                    echo "Status: " . $data['status'];
-                    """.formatted(key, host);
-            default -> """
-                    <?php
-                    $apiKey = '%s';
-                    $baseUrl = '%s';
-
-                    $payload = json_encode([
-                        'currency' => 'GHS',
-                        'lines' => [
-                            ['kind' => 'sale', 'description' => 'WooCommerce Order #1001', 'amount' => 15000]
-                        ]
-                    ]);
-
-                    $ch = curl_init("$baseUrl/v1/checkouts");
-                    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-                    curl_setopt($ch, CURLOPT_POST, true);
-                    curl_setopt($ch, CURLOPT_POSTFIELDS, $payload);
-                    curl_setopt($ch, CURLOPT_HTTPHEADER, [
-                        'X-Elepay-Api-Key: ' . $apiKey,
-                        'Content-Type: application/json',
-                        'Idempotency-Key: ' . bin2hex(random_bytes(16))
-                    ]);
-
-                    $res = curl_exec($ch);
-                    curl_close($ch);
-                    $session = json_decode($res, true);
-                    header('Location: ' . $session['payUrl']);
-                    exit;
-                    """.formatted(key, host);
-        };
-    }
-
-    private String generateJavaSnippet(String action, String key, String host) {
-        return """
-                package com.example;
-
-                import java.net.URI;
-                import java.net.http.HttpClient;
-                import java.net.http.HttpRequest;
-                import java.net.http.HttpResponse;
-                import java.util.UUID;
-
-                public class ElepayClientDemo {
-                    private static final String API_KEY = "%s";
-                    private static final String BASE_URL = "%s";
-
-                    public static void main(String[] args) throws Exception {
-                        HttpClient client = HttpClient.newHttpClient();
-                        String payload = \"\"\"
-                            {
-                              "currency": "GHS",
-                              "lines": [
-                                {"kind": "sale", "description": "Order #1001", "amount": 15000}
-                              ]
-                            }
-                            \"\"\";
-
-                        HttpRequest request = HttpRequest.newBuilder()
-                            .uri(URI.create(BASE_URL + "/v1/checkouts"))
-                            .header("X-Elepay-Api-Key", API_KEY)
-                            .header("Content-Type", "application/json")
-                            .header("Idempotency-Key", UUID.randomUUID().toString())
-                            .POST(HttpRequest.BodyPublishers.ofString(payload))
-                            .build();
-
-                        HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-                        System.out.println("Checkout Response: " + response.body());
-                    }
-                }
-                """.formatted(key, host);
+    public SdkSnippet generateSnippet(String action, String language, String ignoredApiKey, String ignoredBaseUrl) {
+        // Retain the existing query parameters for compatibility; never reflect secrets or caller-provided URLs.
+        return StoreApiSnippets.generate(action, language);
     }
 
     // --- 5. Partner Certification ---

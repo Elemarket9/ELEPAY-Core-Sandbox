@@ -1,12 +1,12 @@
 package com.elepay.payout;
 
+import com.elepay.common.MomoNetworks;
 import com.elepay.common.ApiException;
 import com.elepay.common.Audit;
 import com.elepay.common.OpsQueue;
 import com.elepay.common.References;
 import com.elepay.ledger.Ledger;
 import com.elepay.ledger.Ledger.Leg;
-import com.elepay.operations.EmtechCapture;
 import com.elepay.outbox.Outbox;
 import com.elepay.rails.NameVerifications;
 import com.elepay.rails.PayoutMerchantResolver;
@@ -21,7 +21,7 @@ import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * Payouts from merchant or customer balances to MoMo or bank destinations.
+ * Payouts from merchant or customer balances to mobile money or bank destinations.
  *
  * <p>Each item reserves its amount (available to reserved) before anything is
  * sent and carries its own rail reference, so items in a batch succeed, fail
@@ -32,7 +32,13 @@ import tools.jackson.databind.ObjectMapper;
  */
 @Service
 public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyControlsReport {
-    private static final Set<String> MOMO = Set.of("mtn", "telecel", "airteltigo");
+    private Set<String> momoNetworks = MomoNetworks.DEFAULTS;
+
+    @org.springframework.beans.factory.annotation.Value(MomoNetworks.PAYOUT)
+    void setPayoutLimits(String csv) {
+        momoNetworks = MomoNetworks.parse(csv);
+    }
+
     public static final int MAX_BATCH = 500;
 
     private final JdbcClient db;
@@ -46,11 +52,10 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
     private final com.elepay.identity.KillSwitchService killSwitchService;
     private final PayoutVelocityService velocityService;
     private com.elepay.common.SanctionsScreener sanctionsScreening;
-    private com.elepay.risk.RiskEngineService riskEngine;
+    private com.elepay.risk.PaymentGate riskEngine;
     private com.elepay.merchant.MerchantAccess merchantAccess;
 
     private final org.springframework.context.ApplicationEventPublisher events;
-    private final EmtechCapture regulatory;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setSanctionsScreening(com.elepay.common.SanctionsScreener sanctionsScreening) {
@@ -58,7 +63,7 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
     }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
-    void setRiskEngine(com.elepay.risk.RiskEngineService riskEngine) {
+    void setRiskEngine(com.elepay.risk.PaymentGate riskEngine) {
         this.riskEngine = riskEngine;
     }
 
@@ -67,31 +72,38 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
         this.merchantAccess = merchantAccess;
     }
 
-    private int maxBatch = MAX_BATCH;
-    private Set<String> momoNetworks = MOMO;
+    public static final com.elepay.common.SettingDefinition MAX_BATCH_SIZE = new com.elepay.common.SettingDefinition(
+            "payouts.max_batch_size", "Payouts", "Payouts per batch",
+            "Largest number of payouts in one batch, for JSON batches and pain.001 files alike.", "count",
+            Integer.toString(MAX_BATCH), com.elepay.common.SettingDefinition.longBetween(1, 10_000));
 
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    void setPayoutLimits(
-            @org.springframework.beans.factory.annotation.Value("${elepay.payouts.max-batch-size:500}") int maxBatch,
-            @org.springframework.beans.factory.annotation.Value("${elepay.payouts.momo-networks:mtn,telecel,airteltigo}") String momoNetworksCsv
-    ) {
-        if (maxBatch > 0) this.maxBatch = maxBatch;
-        if (momoNetworksCsv != null && !momoNetworksCsv.isBlank()) {
-            Set<String> parsed = java.util.Arrays.stream(momoNetworksCsv.split(","))
-                    .map(s -> s.trim().toLowerCase(java.util.Locale.ROOT))
-                    .filter(s -> !s.isEmpty())
-                    .collect(java.util.stream.Collectors.toUnmodifiableSet());
-            if (!parsed.isEmpty()) this.momoNetworks = parsed;
+    /** Registers the payout settings with the console. */
+    @org.springframework.stereotype.Component
+    static class Settings implements com.elepay.common.SettingDefinitions {
+        @Override
+        public List<com.elepay.common.SettingDefinition> settings() {
+            return List.of(MAX_BATCH_SIZE);
         }
     }
 
+    private com.elepay.common.PlatformSettings settings;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setPlatformSettings(com.elepay.common.PlatformSettings settings) {
+        this.settings = settings;
+    }
+
+    /** Payout batch ceiling, set by operations in the console (Settings → Payouts). */
+    public int maxBatch() {
+        return Integer.parseInt(com.elepay.common.PlatformSettings.valueOf(settings, MAX_BATCH_SIZE));
+    }
+
+
     Payouts(JdbcClient db, Ledger ledger, RailTransactions rails, NameVerifications verifications, Outbox outbox,
             Audit audit, OpsQueue ops, ObjectMapper json, org.springframework.context.ApplicationEventPublisher events,
-            EmtechCapture regulatory,
             @org.springframework.beans.factory.annotation.Autowired(required = false) com.elepay.identity.KillSwitchService killSwitchService,
             @org.springframework.beans.factory.annotation.Autowired(required = false) PayoutVelocityService velocityService) {
         this.events = events;
-        this.regulatory = regulatory;
         this.db = db;
         this.ledger = ledger;
         this.rails = rails;
@@ -118,7 +130,7 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
     public java.util.List<String> missingMoneyControls() {
         java.util.List<String> missing = new java.util.ArrayList<>();
         if (killSwitchService == null) missing.add("KillSwitchService");
-        if (riskEngine == null) missing.add("RiskEngineService");
+        if (riskEngine == null) missing.add("PaymentGate");
         if (sanctionsScreening == null) missing.add("SanctionsScreener");
         return missing;
     }
@@ -145,7 +157,7 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
         if (d.accountName() == null || d.accountName().isBlank()) throw ApiException.badRequest("invalid_destination", "Account name is required");
         return switch (d.type()) {
             case "momo" -> {
-                if (d.network() == null || !momoNetworks.contains(d.network())) throw ApiException.badRequest("invalid_network", "Choose mtn, telecel or airteltigo");
+                if (d.network() == null || !momoNetworks.contains(d.network())) throw ApiException.badRequest("invalid_network", "Choose a network from " + String.join(", ", momoNetworks));
                 yield new Destination("momo", d.network(), References.msisdn(d.accountNumber()), d.accountName());
             }
             case "bank" -> {
@@ -172,6 +184,7 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
     @Transactional
     Batch create(String ownerType, UUID owner, List<Item> items, String batchDescription, String actor,
                  boolean makerCheckerApproved) {
+        int maxBatch = maxBatch();
         if (items == null || items.isEmpty() || items.size() > maxBatch) {
             throw ApiException.badRequest("invalid_batch", "A batch needs 1 to " + maxBatch + " items");
         }
@@ -192,18 +205,9 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
         if (killSwitchService != null) {
             killSwitchService.requirePayoutsAllowed("merchant".equalsIgnoreCase(ownerType) ? owner : null);
         }
+        requireNoLateSuccessHold(ownerType, owner);
         UUID batchId = UUID.randomUUID();
-        if (riskEngine != null) {
-            String riskActor = "merchant".equalsIgnoreCase(ownerType)
-                    ? "merchant:" + owner
-                    : (actor != null ? actor : ownerType + ":" + owner);
-            var assessment = riskEngine.assessTransaction(new com.elepay.risk.RiskEngineService.AssessmentRequest(
-                    riskActor, batchId.toString(), "PAYOUT", total, Ledger.GHS,
-                    owner.toString(), null, null, null, null, null, false, false, false, false, false, null));
-            if (!makerCheckerApproved && assessment.decision() == com.elepay.risk.RiskDecision.REJECT) {
-                throw ApiException.conflict("risk_blocked", "Payout blocked by risk engine: " + assessment.explanation());
-            }
-        }
+        assessPayout(ownerType, owner, actor, batchId, items, total, makerCheckerApproved);
         db.sql("""
                 INSERT INTO payout_batch (id, reference, owner_type, owner_id, item_count, total, description, created_by)
                 VALUES (:id, :ref, :ot, :o, :n, :t, :d, :by)""")
@@ -223,6 +227,26 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
         audit.record(actor, "payout.batch_created", ownerType + ":" + owner, Map.of("batch", batchId.toString(),
                 "items", items.size(), "total", total));
         return batch(batchId);
+    }
+
+    private void assessPayout(String ownerType, UUID owner, String actor, UUID batchId, List<Item> items,
+                              long total, boolean makerCheckerApproved) {
+        if (riskEngine != null) {
+            String riskActor = "merchant".equalsIgnoreCase(ownerType)
+                    ? "merchant:" + owner
+                    : (actor != null ? actor : ownerType + ":" + owner);
+            riskEngine.admit(new com.elepay.risk.RiskEngineService.AssessmentRequest(
+                    riskActor, batchId.toString(), "PAYOUT", total, Ledger.GHS,
+                    receiverKey(items), null, null, null, null, null, false, false, false, false, false, null), actor,
+                    com.elepay.common.Idempotency.sha256(json.writeValueAsString(items)), makerCheckerApproved);
+        }
+    }
+
+    /** Who is being paid, without storing an account number: the same receiver always gives the same key. */
+    private static String receiverKey(List<Item> items) {
+        if (items.size() > 1) return "batch";
+        Destination d = items.getFirst().destination();
+        return d == null ? "unknown" : "account:" + com.elepay.common.Idempotency.sha256(d.type() + "|" + d.network() + "|" + d.accountNumber());
     }
 
     private UUID createItem(String ownerType, UUID owner, UUID batchId, Item item, UUID retryOf, String actor) {
@@ -335,6 +359,11 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
      */
     @Transactional
     public Batch retry(String ownerType, UUID owner, String reference, String actor) {
+        return retry(ownerType, owner, reference, actor, false);
+    }
+
+    @Transactional
+    public Batch retry(String ownerType, UUID owner, String reference, String actor, boolean makerCheckerApproved) {
         var original = db.sql("""
                 SELECT id, status, amount, destination::text, client_reference, platform, batch_id, owner_type, owner_id
                 FROM payout WHERE reference = :r FOR UPDATE""").param("r", reference)
@@ -351,19 +380,28 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
         long already = db.sql("SELECT count(*) FROM payout WHERE retry_of = :id").param("id", original[0])
                 .query(Long.class).single();
         if (already > 0) throw ApiException.conflict("already_retried", "This payout was already retried");
+        UUID originalRailTx = db.sql("SELECT rail_tx FROM payout WHERE id = :id").param("id", original[0])
+                .query(UUID.class).optional().orElse(null);
+        if (originalRailTx != null && rails.paidAfterFailure(originalRailTx)) {
+            throw ApiException.conflict("payout_paid_late",
+                    "The network reported this payout paid after it had failed; it cannot be retried");
+        }
         requireActiveMerchant(ownerType, owner);
         if (killSwitchService != null) {
             killSwitchService.requirePayoutsAllowed("merchant".equalsIgnoreCase(ownerType) ? owner : null);
         }
+        requireNoLateSuccessHold(ownerType, owner);
         Destination d = json.readValue((String) original[3], Destination.class);
         UUID batchId = UUID.randomUUID();
+        long amount = (long) original[2];
+        Item item = new Item((String) original[4], amount, d, (String) original[5], null);
+        assessPayout(ownerType, owner, actor, batchId, List.of(item), amount, makerCheckerApproved);
         db.sql("""
                 INSERT INTO payout_batch (id, reference, owner_type, owner_id, item_count, total, description, created_by)
                 VALUES (:id, :ref, :ot, :o, 1, :t, :d, :by)""")
                 .param("id", batchId).param("ref", References.next("PB")).param("ot", ownerType).param("o", owner)
                 .param("t", original[2]).param("d", "Retry of " + reference).param("by", actor).update();
-        UUID createdId = createItem(ownerType, owner, batchId, new Item((String) original[4], (long) original[2], d,
-                (String) original[5], null), (UUID) original[0], actor);
+        UUID createdId = createItem(ownerType, owner, batchId, item, (UUID) original[0], actor);
         if (velocityService != null && createdId != null) {
             velocityService.checkAndRecordOutflow(ownerType, owner, (long) original[2], 1, actor);
         }
@@ -406,7 +444,6 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
         db.sql("UPDATE payout SET status = 'succeeded', completion_tx = :tx, completed_at = now() WHERE id = :id")
                 .param("tx", posted.transactionId()).param("id", p.id()).update();
         publish(p, "payout.succeeded", null);
-        regulatory.payout(p.id());
     }
 
     @EventListener
@@ -424,7 +461,93 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
             velocityService.releaseOutflow(p.amount(), p.createdAt());
         }
         publish(p, "payout.failed", event.reason());
-        regulatory.payout(p.id());
+    }
+
+    /** Idempotency scope of the posting that takes back a late-settled payout; the key is the rail transaction. */
+    static final String LATE_SUCCESS_HOLD_SCOPE = "payout-late-success-hold";
+
+    /**
+     * The rail paid out a payout ELEPAY had recorded as failed, after its funds were released to the owner's
+     * available balance. Without this the owner could withdraw them again and be paid twice. In this transaction:
+     * the amount moves from available to the owner's {@code holding} bucket (any part available no longer covers
+     * is recorded against {@link Ledger#LATE_RAIL_SUCCESS_RECEIVABLE}), the owner's payouts stop while that hold
+     * stands (and a merchant's payouts are frozen by the kill switch), and operations get an item to resolve:
+     * release the hold to clearing if the payment stands, or back to available if the rail is wrong.
+     */
+    @EventListener
+    @Transactional
+    void onLateSucceeded(RailEvents.LateSucceeded event) {
+        if (!"payout".equals(event.purpose())) return;
+        var p = lock(event.purposeId()).orElse(null);
+        if (p == null) return;
+        String key = event.railTxId().toString();
+        if (ledger.findTransactionByIdempotency(LATE_SUCCESS_HOLD_SCOPE, key).isPresent()) return;
+        UUID[] txs = db.sql("SELECT rail_tx, completion_tx FROM payout WHERE id = :id").param("id", p.id())
+                .query((rs, i) -> new UUID[]{rs.getObject(1, UUID.class), rs.getObject(2, UUID.class)}).single();
+        UUID releaseTx = txs[1];
+        if (!"failed".equals(p.status()) || !event.railTxId().equals(txs[0]) || releaseTx == null) {
+            ops.raise("payout_late_success_unexpected", "high", "payout:" + p.reference(), Map.of(
+                    "status", p.status(), "railTx", key, "amount", p.amount(),
+                    "note", "The rail reported a failed transaction paid, but this payout was not released by it;"
+                            + " nothing was moved. Check the payout and the rail statement."));
+            return;
+        }
+        String available = bucket(p.ownerType(), p.owner(), "available");
+        String holding = ledger.open(p.ownerType(), p.owner(), "holding", Ledger.GHS);
+        long covered = Math.min(p.amount(), Math.max(0, ledger.lockBalance(available)));
+        long shortfall = p.amount() - covered;
+        List<Leg> legs = new ArrayList<>();
+        if (covered > 0) legs.add(Leg.debit(available, covered));
+        if (shortfall > 0) {
+            ledger.openSystem(Ledger.LATE_RAIL_SUCCESS_RECEIVABLE, "suspense", Ledger.GHS, true);
+            legs.add(Leg.debit(Ledger.LATE_RAIL_SUCCESS_RECEIVABLE, shortfall));
+        }
+        legs.add(Leg.credit(holding, p.amount()));
+        var posted = ledger.post(Ledger.Posting.of(LATE_SUCCESS_HOLD_SCOPE, key, "payout_late_success_hold", legs)
+                .describedAs(p.reference() + " paid by the rail after it failed: held for review")
+                .relatedTo(releaseTx)
+                .withMetadata(Map.of("payout", p.reference(), "railTx", key)));
+        db.sql("UPDATE payout SET failure_reason = :r WHERE id = :id")
+                .param("r", "The network reported this payout paid after it had failed; the amount is held for review")
+                .param("id", p.id()).update();
+        boolean frozen = false;
+        if ("merchant".equalsIgnoreCase(p.ownerType()) && killSwitchService != null
+                && !killSwitchService.isMerchantFrozen(p.owner())) {
+            killSwitchService.setMerchantFrozen(p.owner(), true,
+                    "Payout " + p.reference() + " was paid by the rail after it failed; funds held pending review",
+                    "system:late-rail-success");
+            frozen = true;
+        }
+        List<String> retries = db.sql("SELECT reference FROM payout WHERE retry_of = :id ORDER BY created_at")
+                .param("id", p.id()).query(String.class).list();
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("amount", p.amount());
+        details.put("owner", p.ownerType() + ":" + p.owner());
+        details.put("railTx", key);
+        details.put("reportedAmount", String.valueOf(event.reportedAmount()));
+        details.put("heldFromAvailable", covered);
+        details.put("shortfall", shortfall);
+        details.put("journalTx", posted.transactionId().toString());
+        details.put("retries", retries);
+        details.put("merchantFrozen", frozen);
+        details.put("note", "Moved to " + holding + (shortfall > 0 ? "; the owner's balance was short by "
+                + shortfall + ", recorded against " + Ledger.LATE_RAIL_SUCCESS_RECEIVABLE : "")
+                + ". The owner cannot pay out while the hold stands. If the payment stands, move the hold to the"
+                + " rail's clearing account; if not, back to available. Then lift any freeze.");
+        ops.raise("payout_late_success_held", "high", "payout:" + p.reference(), details);
+        audit.record("system:late-rail-success", "payout.late_success_held", p.ownerType() + ":" + p.owner(),
+                Map.of("payout", p.reference(), "amount", p.amount(), "shortfall", shortfall));
+    }
+
+    /**
+     * Payouts stop while an owner has funds on hold for a payout the rail paid after it failed: the owner may already
+     * have been paid twice, and nothing more should leave until operations resolve it.
+     */
+    private void requireNoLateSuccessHold(String ownerType, UUID owner) {
+        if (ledger.rawBalance(bucket(ownerType, owner, "holding")) > 0) {
+            throw ApiException.conflict("payouts_on_hold",
+                    "Payouts are on hold while operations review a payout the network paid after it had failed");
+        }
     }
 
     @EventListener
@@ -448,7 +571,6 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
         ops.raise("payout_returned", "medium", "payout:" + p.reference(), Map.of("amount", p.amount(),
                 "reason", String.valueOf(event.reason()), "note", "Funds are back in the owner's available balance"));
         publish(p, "payout.returned", event.reason());
-        regulatory.payout(p.id());
     }
 
     private void publish(Locked p, String type, String reason) {

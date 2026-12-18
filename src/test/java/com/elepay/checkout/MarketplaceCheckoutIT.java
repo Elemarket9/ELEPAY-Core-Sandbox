@@ -74,6 +74,14 @@ class MarketplaceCheckoutIT extends PostgresTestBase {
         assertThat(code).isEqualTo(200);
     }
 
+    String callbackOutcome(String railReference, String status, Long amount) {
+        var signed = simulated.callback(railReference, status, amount);
+        var body = api.http.post().uri("/v1/rails/sandbox/callbacks")
+                .header("x-sandbox-signature", signed.getKey()).header("Content-Type", "application/json")
+                .body(signed.getValue()).retrieve().body(tools.jackson.databind.JsonNode.class);
+        return body.get("outcome").asString();
+    }
+
     String createThreeWayCheckout() {
         var created = api.call("POST", "/v1/merchants/" + marketplace + "/checkouts", mpOwner, UUID.randomUUID().toString(),
                 Map.of("description", "Order 1001", "allocations", List.of(
@@ -273,6 +281,48 @@ class MarketplaceCheckoutIT extends PostgresTestBase {
         assertThat(bal("merchant", merchantA, "pending")).isEqualTo(pendingA);
         assertThat(db.sql("SELECT count(*) FROM ops_item WHERE kind = 'rail_amount_mismatch' AND subject = :s")
                 .param("s", "rail_tx:" + railRef).query(Long.class).single()).isEqualTo(1);
+
+        // A later report with the right amount is not taken on its word, and the reply says so.
+        assertThat(callbackOutcome(railRef, "succeeded", null)).isEqualTo("held:mismatch");
+        assertThat(api.call("GET", "/v1/public/checkouts/" + other + "/status", null, null, null)
+                .body().get("status").asString()).isEqualTo("processing");
+        assertThat(bal("merchant", merchantA, "pending")).isEqualTo(pendingA);
+        assertThat(db.sql("SELECT count(*) FROM ops_item WHERE kind = 'rail_mismatch_followup' AND subject = :s")
+                .param("s", "rail_tx:" + railRef).query(Long.class).single()).isEqualTo(1);
+        assertThat(api.call("GET", "/v1/ops/rails/open", ops, null, null).body().toString()).contains(railRef);
+
+        // An operator recheck asks the rail itself. Still pending there, so the charge stays held.
+        String recheck = "/v1/ops/rails/" + railRef + "/recheck";
+        var stillHeld = api.call("POST", recheck, ops, null, null);
+        assertThat(stillHeld.status()).as(stillHeld.body().toString()).isEqualTo(200);
+        assertThat(stillHeld.body().get("status").asString()).isEqualTo("mismatch");
+        assertThat(api.call("POST", recheck, customerToken, null, null).status()).isEqualTo(403);
+
+        // Once the rail confirms the exact amount, the recheck completes the checkout once.
+        simulated.settle(railRef, true);
+        var settled = api.call("POST", recheck, ops, null, null);
+        assertThat(settled.body().get("status").asString()).isEqualTo("succeeded");
+        assertThat(api.call("GET", "/v1/public/checkouts/" + other + "/status", null, null, null)
+                .body().get("status").asString()).isEqualTo("paid");
+        assertThat(bal("merchant", merchantA, "pending")).isGreaterThan(pendingA);
+        assertThat(api.call("POST", recheck, ops, null, null).status()).isEqualTo(409);
+    }
+
+    @Test
+    void aRailFailureFoundByRecheckReopensAMismatchedCheckout() {
+        String reference = createThreeWayCheckout();
+        api.call("POST", "/v1/public/checkouts/" + reference + "/pay", null, UUID.randomUUID().toString(),
+                Map.of("method", "momo", "phone", "0245550003", "network", "mtn"));
+        String railRef = db.sql("""
+                SELECT t.reference FROM rail_transaction t JOIN payment_attempt p ON p.rail_tx = t.id
+                JOIN checkout c ON c.id = p.checkout_id WHERE c.reference = :r""").param("r", reference)
+                .query(String.class).single();
+        assertThat(callbackOutcome(railRef, "succeeded", 1L)).isEqualTo("held:mismatch");
+        simulated.settle(railRef, false);
+        var failed = api.call("POST", "/v1/ops/rails/" + railRef + "/recheck", ops, null, null);
+        assertThat(failed.body().get("status").asString()).isEqualTo("failed");
+        assertThat(api.call("GET", "/v1/public/checkouts/" + reference + "/status", null, null, null)
+                .body().get("status").asString()).isEqualTo("open");
     }
 
     @Test
@@ -282,14 +332,22 @@ class MarketplaceCheckoutIT extends PostgresTestBase {
         String slug = link.get("slug").asString();
         assertThat(api.call("GET", "/v1/public/links/" + slug, null, null, null).body().get("merchant").asString())
                 .startsWith("Seller A");
-        String ref = api.call("POST", "/v1/public/links/" + slug + "/checkouts", null, null, Map.of()).body()
-                .get("reference").asString();
+        String linkPath = "/v1/public/links/" + slug + "/checkouts";
+        String key = UUID.randomUUID().toString();
+        String ref = api.call("POST", linkPath, null, key, Map.of()).body().get("reference").asString();
+        assertThat(api.call("POST", linkPath, null, key, Map.of()).body().get("reference").asString()).isEqualTo(ref);
         assertThat(api.call("GET", "/v1/public/checkouts/" + ref, null, null, null).body().get("subtotal").asLong())
                 .isEqualTo(500);
         String code = api.call("GET", "/v1/merchants/" + merchantA + "/qr", aOwner, null, null).body()
                 .get("merchantCode").asString();
-        var byCode = api.call("POST", "/v1/public/merchant-codes/" + code + "/checkouts", null, null, Map.of("amount", 1000));
+        String codePath = "/v1/public/merchant-codes/" + code + "/checkouts";
+        var byCode = api.call("POST", codePath, null, key, Map.of("amount", 1000));
         assertThat(byCode.status()).isEqualTo(200);
+        assertThat(byCode.body().get("reference").asString()).isNotEqualTo(ref);
+        assertThat(api.call("POST", codePath, null, key, Map.of("amount", 1000)).body())
+                .isEqualTo(byCode.body());
+        assertThat(api.call("POST", codePath, null, key, Map.of("amount", 1001)).status()).isEqualTo(409);
+        assertThat(api.call("POST", codePath, null, null, Map.of("amount", 1000)).status()).isEqualTo(200);
         assertThat(api.call("GET", "/v1/public/fees/quote?amount=500&method=wallet", null, null, null)
                 .body().get("total").asLong()).isEqualTo(500);
         // Non-marketplaces cannot allocate to other merchants.

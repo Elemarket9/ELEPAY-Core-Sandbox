@@ -1,5 +1,6 @@
 package com.elepay.merchant;
 
+import com.elepay.common.MomoNetworks;
 import static com.elepay.merchant.MerchantAccess.Permission.*;
 
 import com.elepay.common.ApiException;
@@ -23,8 +24,14 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 @RequestMapping("/v1")
 class Merchants {
+    private Set<String> momoNetworks = MomoNetworks.DEFAULTS;
+
+    @org.springframework.beans.factory.annotation.Value(MomoNetworks.PAYOUT)
+    void setMomoNetworks(String csv) {
+        momoNetworks = MomoNetworks.parse(csv);
+    }
+
     private static final List<String> BUCKETS = List.of("pending", "available", "reserved");
-    private static final Set<String> MOMO = Set.of("mtn", "telecel", "airteltigo");
 
     private final org.springframework.context.ApplicationEventPublisher events;
     private final JdbcClient db;
@@ -38,6 +45,8 @@ class Merchants {
     private final com.elepay.outbox.Outbox outbox;
     private final com.elepay.security.DualControl dualControl;
     private final OobDelivery oobDelivery;
+    private final com.elepay.common.SecretCodeHasher codeHasher;
+    static final String OOB_PURPOSE = "destination-oob-code";
 
     @org.springframework.beans.factory.annotation.Value("${elepay.security.destination-cooling-off-hours:24}")
     private volatile int destinationCoolingOffHours = 24;
@@ -66,9 +75,11 @@ class Merchants {
     Merchants(JdbcClient db, MerchantAccess access, Ledger ledger, Audit audit, ApiKeys apiKeys, Webhooks webhooks,
               com.elepay.rails.NameVerifications verifications, tools.jackson.databind.ObjectMapper json,
               com.elepay.outbox.Outbox outbox, com.elepay.security.DualControl dualControl, OobDelivery oobDelivery,
+              com.elepay.common.SecretCodeHasher codeHasher,
               @org.springframework.beans.factory.annotation.Autowired(required = false)
               org.springframework.context.ApplicationEventPublisher events) {
         this.events = events;
+        this.codeHasher = java.util.Objects.requireNonNull(codeHasher, "codeHasher");
         this.outbox = outbox;
         this.dualControl = dualControl;
         this.oobDelivery = oobDelivery;
@@ -136,7 +147,7 @@ class Merchants {
     record Balances(UUID merchantId, String currency, long pending, long available, long reserved) {}
 
     record KeyRequest(@Size(max = 100) String label,
-                      List<@Pattern(regexp = "view|collect|refund|withdraw|payouts") String> scopes,
+                      List<@Pattern(regexp = "view|collect|refund|withdraw|payouts|seller_sync") String> scopes,
                       String keyType,
                       List<String> allowedIps) {
         KeyRequest(String label, List<String> scopes) {
@@ -160,6 +171,13 @@ class Merchants {
     public MerchantView apply(@Valid @RequestBody Application request) {
         Actor actor = Actor.current();
         actor.requireUser();
+        UUID id = provision(request, actor.subject());
+        db.sql("INSERT INTO merchant_member (merchant_id, subject, role) VALUES (:m, :s, 'owner')")
+                .param("m", id).param("s", actor.subject()).update();
+        return view(id, "owner");
+    }
+
+    UUID provision(Application request, String subject) {
         UUID id = UUID.randomUUID();
         String phone = References.msisdn(request.contactPhone());
         for (int attempt = 0; ; attempt++) {
@@ -171,18 +189,17 @@ class Merchants {
                         .param("id", id).param("legal", request.legalName()).param("trading", request.tradingName())
                         .param("kind", request.kind()).param("phone", phone).param("email", request.contactEmail())
                         .param("reg", request.registrationNumber()).param("code", References.digits(6))
-                        .param("by", actor.subject()).update();
+                        .param("by", subject).update();
             if (inserted == 1) break;
             if (attempt > 5) throw ApiException.conflict("retry", "Could not allocate a merchant code; retry");
         }
-        db.sql("INSERT INTO merchant_member (merchant_id, subject, role) VALUES (:m, :s, 'owner')")
-                .param("m", id).param("s", actor.subject()).update();
         for (String bucket : BUCKETS) ledger.open("merchant", id, bucket, Ledger.GHS);
-        audit.record(actor.subject(), "merchant.applied", "merchant:" + id, Map.of("kind", request.kind()));
+        audit.record(subject, "merchant.applied", "merchant:" + id, Map.of("kind", request.kind()));
+        // Every merchant is PEP-screened, whether its owner applied or a marketplace provisioned it.
         if (events != null) {
             events.publishEvent(new com.elepay.common.SubjectOnboarded("merchant", id, request.legalName()));
         }
-        return view(id, "owner");
+        return id;
     }
 
     @GetMapping("/merchants")
@@ -219,7 +236,7 @@ class Merchants {
 
     @GetMapping("/ops/merchants")
     public List<MerchantView> queue(@RequestParam(required = false) String status) {
-        Actor.current().requireOps();
+        Actor.current().require(com.elepay.identity.Duty.VIEW_MERCHANTS);
         if (status == null || status.isBlank() || "all".equalsIgnoreCase(status)) {
             return db.sql("""
                     SELECT id, legal_name, trading_name, kind, status, merchant_code, fee_bps, fee_fixed, settlement_delay_hours
@@ -250,7 +267,8 @@ class Merchants {
         if (!"pending_review".equals(currentStatus)) {
             dualControl.hold("FEE_SCHEDULE_CHANGE", "merchant", id.toString(), id,
                     Map.of("decision", request.decision(), "feeBps", String.valueOf(request.feeBps()),
-                            "feeFixed", String.valueOf(request.feeFixed())),
+                            "feeFixed", String.valueOf(request.feeFixed()),
+                            "settlementDelayHours", String.valueOf(request.settlementDelayHours())),
                     request.note(), actor);
         }
         String status = switch (request.decision()) {
@@ -422,9 +440,13 @@ class Merchants {
     public Destination addDestination(@PathVariable UUID id, @Valid @RequestBody DestinationRequest request) {
         var a = access.require(id, MANAGE);
         a.actor().requireUser();
+        return registerDestination(id, request, a.actor().subject());
+    }
+
+    Destination registerDestination(UUID id, DestinationRequest request, String subject) {
         String account = request.accountNumber();
         if (request.type().equals("momo")) {
-            if (!MOMO.contains(request.network())) throw ApiException.badRequest("invalid_network", "Choose mtn, telecel or airteltigo");
+            if (request.network() == null || !momoNetworks.contains(request.network())) throw ApiException.badRequest("invalid_network", "Choose a network from " + String.join(", ", momoNetworks));
             account = References.msisdn(account);
         } else if (!account.matches("[0-9]{6,34}")) {
             throw ApiException.badRequest("invalid_account", "Enter the full bank account number");
@@ -448,7 +470,7 @@ class Merchants {
         boolean requireOob = destinationOobRequired || Boolean.TRUE.equals(request.requireOob());
         String oobStatus = requireOob ? "pending_oob" : "confirmed";
         String oobToken = References.digits(6);
-        String oobHash = com.elepay.common.Idempotency.sha256(oobToken);
+        String oobHash = codeHasher.hash(OOB_PURPOSE, dest.toString(), oobToken);
         java.time.OffsetDateTime oobExpires = requireOob ? java.time.OffsetDateTime.now().plusMinutes(destinationOobTtlMinutes) : null;
         if (requireOob) {
             String phone = access.contactPhone(id).orElse(null);
@@ -464,7 +486,7 @@ class Merchants {
                 VALUES (:id, 'merchant', :m, :type, :network, :account, :name, :by, :v, :vname, :vby,
                         :cooling, :oobStatus, :oobHash, :oobAt, :oobExp, :score, now())""")
                 .param("id", dest).param("m", id).param("type", request.type()).param("network", request.network())
-                .param("account", account).param("name", request.accountName()).param("by", a.actor().subject())
+                .param("account", account).param("name", request.accountName()).param("by", subject)
                 .param("v", verified ? "verified" : "unverified").param("vname", check.name())
                 .param("vby", verified ? "network:" + check.source() : null)
                 .param("cooling", coolingOffUntil)
@@ -474,7 +496,7 @@ class Merchants {
                 .param("oobExp", oobExpires)
                 .param("score", nameScore)
                 .update();
-        audit.record(a.actor().subject(), "merchant.destination_added", "merchant:" + id,
+        audit.record(subject, "merchant.destination_added", "merchant:" + id,
                 Map.of("destination", dest.toString(), "type", request.type(), "network", request.network(),
                         "accountLast4", account.substring(account.length() - 4),
                         "coolingOffHours", String.valueOf(effectiveCoolingHours),
@@ -492,6 +514,10 @@ class Merchants {
                                           @RequestBody(required = false) OobConfirmRequest request) {
         var a = access.require(id, MANAGE);
         a.actor().requireUser();
+        return confirmDestination(id, destination, request, a.actor().subject());
+    }
+
+    Map<String, Object> confirmDestination(UUID id, UUID destination, OobConfirmRequest request, String subject) {
         var rowOpt = db.sql("""
                 SELECT oob_token_hash, cooling_off_until, COALESCE(oob_attempts, 0), oob_expires_at
                 FROM settlement_destination
@@ -512,9 +538,11 @@ class Merchants {
         if (oobExpires != null && oobExpires.isBefore(java.time.OffsetDateTime.now())) {
             throw ApiException.forbidden("The confirmation code has expired");
         }
-        String presented = com.elepay.common.Idempotency.sha256(request.token().trim());
-        if (!java.security.MessageDigest.isEqual(storedHash.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                presented.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+        String presented = request.token().trim();
+        // Legacy unkeyed hashes are accepted only for codes sent before keyed hashing; they expire within the OOB TTL.
+        String legacy = com.elepay.common.SecretCodeHasher.isKeyedFormat(storedHash)
+                ? null : com.elepay.common.Idempotency.sha256(presented);
+        if (!codeHasher.matches(storedHash, OOB_PURPOSE, destination.toString(), presented, legacy)) {
             db.sql("UPDATE settlement_destination SET oob_attempts = oob_attempts + 1, updated_at = now() WHERE id = :d")
                     .param("d", destination).update();
             throw ApiException.forbidden("Invalid out-of-band confirmation token");
@@ -535,7 +563,7 @@ class Merchants {
                     updated_at = now()
                 WHERE id = :d AND owner_type = 'merchant' AND owner_id = :m""")
                 .param("cooling", coolingOffUntil).param("d", destination).param("m", id).update();
-        audit.record(a.actor().subject(), "merchant.destination_oob_confirmed", "merchant:" + id,
+        audit.record(subject, "merchant.destination_oob_confirmed", "merchant:" + id,
                 Map.of("destination", destination.toString()));
         return Map.of("destinationId", destination, "oobVerificationStatus", "confirmed",
                 "coolingOffUntil", String.valueOf(coolingOffUntil));
@@ -546,6 +574,10 @@ class Merchants {
     public Map<String, Object> resendOob(@PathVariable UUID id, @PathVariable UUID destination) {
         var a = access.require(id, MANAGE);
         a.actor().requireUser();
+        return resendDestination(id, destination, a.actor().subject());
+    }
+
+    Map<String, Object> resendDestination(UUID id, UUID destination, String subject) {
         var rowOpt = db.sql("""
                 SELECT oob_verification_status, COALESCE(oob_attempts, 0), updated_at, COALESCE(oob_resend_count, 0)
                 FROM settlement_destination
@@ -574,7 +606,7 @@ class Merchants {
             throw ApiException.tooManyRequests("Please wait " + destinationOobResendCooldownSeconds + " seconds before requesting another confirmation code");
         }
         String oobToken = References.digits(6);
-        String oobHash = com.elepay.common.Idempotency.sha256(oobToken);
+        String oobHash = codeHasher.hash(OOB_PURPOSE, destination.toString(), oobToken);
         java.time.OffsetDateTime oobExpires = now.plusMinutes(destinationOobTtlMinutes);
         String phone = access.contactPhone(id).orElse(null);
         String email = db.sql("SELECT contact_email FROM merchant WHERE id = :id").param("id", id)
@@ -589,7 +621,7 @@ class Merchants {
                 WHERE id = :d AND owner_type = 'merchant' AND owner_id = :m""")
                 .param("oobHash", oobHash).param("oobExp", oobExpires)
                 .param("d", destination).param("m", id).update();
-        audit.record(a.actor().subject(), "merchant.destination_oob_resent", "merchant:" + id,
+        audit.record(subject, "merchant.destination_oob_resent", "merchant:" + id,
                 Map.of("destination", destination.toString(),
                         "emailSent", String.valueOf(receipt.emailSent()),
                         "smsSent", String.valueOf(receipt.smsSent())));

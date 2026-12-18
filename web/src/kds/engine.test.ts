@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { ApiError } from "../api";
 import {
   applySync, backoff, bump, cancel, DEFAULT_URGENCY, emptyState, groupByCourse, groupByLane,
-  hasAutoReadyAtStation, load, save, settle, stationStatus, statusToLane, urgency, visible,
-  type Item, type KdsState, type SyncResult, type TicketView,
+  hasAutoReadyAtStation, isPermanentActionFailure, load, save, settle, settleAcknowledgedAction, stationStatus, statusToLane, urgency, visible,
+  type BumpResult, type Item, type KdsState, type SyncResult, type TicketView,
 } from "./engine";
 
 const T0 = Date.parse("2026-11-23T12:00:00Z");
@@ -78,6 +79,75 @@ describe("kitchen screen engine", () => {
     expect(s.queue[0].reason).toBe("Customer left");
   });
 
+  it("restores a refused cancellation even when the next sync has no changes", () => {
+    const original = view("a", "PREPARING", 5);
+    let s = applySync(emptyState(), sync(5, [original]), T0).state;
+    s = cancel(s, "a", "Duplicate order", "c1", T0);
+    s = applySync(s, sync(6, []), T0 + 10 * 60_000).state;
+    const restarted = load({ getItem: () => JSON.stringify(s), setItem: () => {} }, "k");
+    const restored = settle(restarted, "c1", null);
+    expect(visible(restored, null)).toEqual([original]);
+    expect(restored.queue).toHaveLength(0);
+    expect(restored.confirmed).toEqual({});
+    expect(restored.cursor).toBe(6);
+  });
+
+  it("restores the latest station snapshot and keeps other pending work", () => {
+    const items = [{ stationId: "bar" }, { stationId: "grill" }];
+    let s = applySync(emptyState(), sync(1, [view("a", "NEW", 1, items)]), T0).state;
+    s = bump(s, "a", "bar", "b1", T0);
+    s = bump(s, "a", "grill", "g1", T0);
+    const newer = view("a", "NEW", 2, items);
+    newer.ticket.notes = "No ice";
+    s = applySync(s, sync(2, [newer]), T0).state;
+    s = settle(s, "b1", null);
+    expect(stationStatus(s.tickets.a, "bar")).toBe("NEW");
+    expect(stationStatus(s.tickets.a, "grill")).toBe("PREPARING");
+    expect(s.queue.map((a) => a.actionId)).toEqual(["g1"]);
+    expect(settle(s, "g1", null).tickets.a).toEqual(newer);
+  });
+
+  it("rolls back only the refused step after an earlier bump succeeds", () => {
+    let s = applySync(emptyState(), sync(1, [view("a", "NEW", 1)]), T0).state;
+    s = bump(s, "a", null, "start", T0);
+    s = bump(s, "a", null, "ready", T0);
+    const started = view("a", "PREPARING", 2);
+    s = settle(s, "start", { view: started, applied: true, reason: null });
+    expect(s.tickets.a.ticket.status).toBe("READY");
+    expect(settle(s, "ready", null).tickets.a).toEqual(started);
+  });
+
+  it("does not offer a bump when all items at a station are cancelled", () => {
+    const mixed = view("a", "PREPARING", 3, [
+      { stationId: "bar", itemStatus: "CANCELLED" }, { stationId: "grill" },
+    ]);
+    const s = applySync(emptyState(), sync(3, [mixed]), T0).state;
+    expect(visible(s, "bar")).toHaveLength(0);
+    expect(bump(s, "a", "bar", "b", T0).queue).toHaveLength(0);
+    expect(visible(s, "grill")).toEqual([mixed]);
+  });
+
+  it("keeps a newer sync when an old response arrives and the last bump is refused", () => {
+    let s = applySync(emptyState(), sync(1, [view("a", "NEW", 1)]), T0).state;
+    s = bump(s, "a", null, "start", T0);
+    s = bump(s, "a", null, "ready", T0);
+    const latest = view("a", "PREPARING", 5);
+    s = applySync(s, sync(5, [latest]), T0).state;
+    s = settle(s, "start", { view: view("a", "PREPARING", 2), applied: true, reason: null });
+    expect(s.tickets.a.ticket.status).toBe("READY");
+    expect(settle(s, "ready", null).tickets.a).toEqual(latest);
+  });
+
+  it("requests a full sync on refusal if a legacy cache lacks a confirmed ticket", () => {
+    const original = view("a", "NEW", 5);
+    let s = applySync(emptyState(), sync(5, [original]), T0).state;
+    s = bump(s, "a", null, "start", T0);
+    delete s.confirmed;
+    s = settle(s, "start", null);
+    expect(s.cursor).toBe(0);
+    expect(applySync(s, sync(5, [original]), T0).state.tickets.a).toEqual(original);
+  });
+
   it("survives a tablet restart through device storage", () => {
     const mem = new Map<string, string>();
     const store = { getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => void mem.set(k, v) };
@@ -151,5 +221,51 @@ describe("kitchen screen engine", () => {
     s = bump(s, "w", "bar", "serve-1", T0 + 1000);
     expect(stationStatus(s.tickets.w, "bar")).toBe("SERVED");
     expect(visible(s, "bar")).toHaveLength(0);
+  });
+});
+
+describe("kitchen update retries and legacy cache recovery", () => {
+  it("retains an action after a request timeout or a temporarily unavailable connection", () => {
+    for (const status of [401, 408, 429, 500, 503]) {
+      expect(isPermanentActionFailure(new ApiError(status, "test_error", "Request interrupted"))).toBe(false);
+    }
+    expect(isPermanentActionFailure(new TypeError("Failed to fetch"))).toBe(false);
+  });
+
+  it("still distinguishes a definitive rejected kitchen action", () => {
+    expect(isPermanentActionFailure(new ApiError(400, "invalid_argument", "Rejected"))).toBe(true);
+    expect(isPermanentActionFailure(new ApiError(404, "not_found", "Ticket not found"))).toBe(true);
+  });
+
+  it("does not leave a phantom order after a legacy-cache action is refused and the full sync has no open ticket", () => {
+    let s = applySync(emptyState(), sync(5, [view("a", "NEW", 5)]), T0).state;
+    s = bump(s, "a", null, "legacy-action", T0);
+    delete s.confirmed;
+    s = settle(s, "legacy-action", null);
+    expect(s.cursor).toBe(0);
+    s = applySync(s, sync(8, []), T0).state;
+    expect(visible(s, null)).toEqual([]);
+    expect(s.queue).toHaveLength(0);
+  });
+});
+
+describe("kitchen action acknowledgement integrity", () => {
+  it("does not settle an action when the response body is empty", () => {
+    let s = applySync(emptyState(), sync(5, [view("a", "NEW", 5)]), T0).state;
+    s = bump(s, "a", null, "action-1", T0);
+    expect(() => settleAcknowledgedAction(s, "action-1", null)).toThrow();
+    expect(s.queue.map((a) => a.actionId)).toEqual(["action-1"]);
+    expect(s.tickets.a.ticket.status).toBe("PREPARING");
+  });
+
+  it("requires a complete acknowledgement before advancing the local queue", () => {
+    let s = applySync(emptyState(), sync(5, [view("a", "NEW", 5)]), T0).state;
+    s = bump(s, "a", null, "action-1", T0);
+    const incomplete = { view: view("a", "PREPARING", 6) } as BumpResult;
+    expect(() => settleAcknowledgedAction(s, "action-1", incomplete)).toThrow();
+    expect(s.queue).toHaveLength(1);
+    const settled = settleAcknowledgedAction(s, "action-1", { view: incomplete.view, applied: true, reason: null });
+    expect(settled.queue).toHaveLength(0);
+    expect(settled.tickets.a.ticket.status).toBe("PREPARING");
   });
 });
