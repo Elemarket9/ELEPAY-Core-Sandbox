@@ -69,7 +69,7 @@ jobs:
         working-directory: web
         run: npm ci --no-fund && npm audit --audit-level=high
       - name: Secret scan (TruffleHog, verified secrets fail the build)
-        uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71 # audited 2026-11-23
+        uses: trufflesecurity/trufflehog@1b6c76a75e7c73c7b84fab503cc15fe4d3b1a821 # audited 2026-11-23
         with:
           version: '3.100.0'
           extra_args: --only-verified
@@ -286,7 +286,7 @@ jobs:
           "${compose[@]}" up --no-build --abort-on-container-exit --exit-code-from elepay-migrate elepay-migrate
 
       - name: Container Build Secret Scan (TruffleHog)
-        uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71 # audited 2026-11-23
+        uses: trufflesecurity/trufflehog@1b6c76a75e7c73c7b84fab503cc15fe4d3b1a821 # audited 2026-11-23
         with:
           version: '3.100.0'
           extra_args: --only-verified
