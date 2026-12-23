@@ -6,14 +6,58 @@ import { sandboxPasswordAccess } from "./auth";
 import "./sandbox-home.css";
 
 const tracks = [
-  { id: "customer", title: "Customer", summary: "Explore the wallet and merchant checkout.", href: "/app", icon: IconWallet,
-    steps: ["Open your sandbox wallet.", "Try checkout with your own demo shop.", "Use only dummy data. Never enter a real card or mobile-money number."] },
-  { id: "merchant", title: "Merchant", summary: "Explore payment links, sales and refunds.", href: "/merchant", icon: IconMonitor,
-    steps: ["Open your pre-created demo shop in Merchant.", "Create a test payment link from a sandbox workspace.", "Check the sale and refund states without moving real funds."] },
-  { id: "restaurant", title: "Restaurant", summary: "Follow an order from POS to the kitchen.", href: "/merchant", icon: IconChefHat,
-    steps: ["Use the demo branch, table and menu in your own sandbox shop.", "Send a dummy order to the kitchen and mark it ready.", "Return to the register and check the order and test receipt."] },
-  { id: "developer", title: "Developer", summary: "Explore the API and test event workflows.", href: "/developer", icon: IconKey,
-    steps: ["Open the API reference to explore available operations.", "Use your own sandbox workspace for test keys and webhooks.", "Avoid real payment data and use an HTTPS endpoint you control."] },
+  {
+    id: "customer",
+    title: "Customer Wallet",
+    shortTitle: "Wallet",
+    summary: "Balances, transfers, statements, and hosted checkout.",
+    href: "/app",
+    icon: IconWallet,
+    highlights: [
+      "Multi-state ledger balances (available, pending, reserved)",
+      "Peer transfers, merchant checkout, and exportable statements",
+      "Instant simulated wallet credit inside your isolated workspace",
+    ],
+  },
+  {
+    id: "merchant",
+    title: "Merchant Console",
+    shortTitle: "Merchant",
+    summary: "Payment links, settlements, refunds, invoices, and accounting.",
+    href: "/merchant",
+    icon: IconMonitor,
+    highlights: [
+      "Pre-provisioned merchant account with hosted payment links",
+      "End-to-end transaction ledger, refunds, disputes, and payouts",
+      "Inventory, invoicing, payroll, and business accounting tools",
+    ],
+  },
+  {
+    id: "restaurant",
+    title: "Restaurant & KDS",
+    shortTitle: "Restaurant",
+    summary: "Floor plan, waiter ordering, POS register, and kitchen display.",
+    href: "/merchant",
+    icon: IconChefHat,
+    highlights: [
+      "Live floor plan, menu catalog, and multi-tender POS register",
+      "Real-time ticket routing between waiter workspace and KDS",
+      "Order receipts, till shifts, and end-of-day reconciliation",
+    ],
+  },
+  {
+    id: "developer",
+    title: "Developer Portal",
+    shortTitle: "Developer",
+    summary: "API explorer, credentials, webhooks, and delivery logs.",
+    href: "/developer",
+    icon: IconKey,
+    highlights: [
+      "Scoped API keys and interactive endpoint explorer",
+      "Signed webhook configuration with delivery logs and replay",
+      "OpenAPI 3 specification for payment and ledger integrations",
+    ],
+  },
 ] as const;
 
 export function SandboxHome() {
@@ -23,7 +67,11 @@ export function SandboxHome() {
   const [busy, setBusy] = useState(false);
   const [workspace, setWorkspace] = useState<{ username: string; merchantCode?: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
+
   const track = tracks.find(item => item.id === selected)!;
+  const destinationHref = requested?.track === selected ? requested.href : track.href;
+  const destinationLabel = requested?.track === selected ? requested.label : track.title;
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
@@ -31,66 +79,218 @@ export function SandboxHome() {
     setError(null);
     const values = new FormData(event.currentTarget);
     try {
-      setWorkspace(await sandboxPasswordAccess(action, String(values.get("username") || ""), String(values.get("password") || "")));
+      setWorkspace(
+        await sandboxPasswordAccess(
+          action,
+          String(values.get("username") || ""),
+          String(values.get("password") || ""),
+        ),
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not sign in. Try again.");
+      setError(err instanceof Error ? err.message : "Unable to authenticate. Please try again.");
     } finally {
       setBusy(false);
     }
   }
 
-  return <div className="sb-wrap">
-    <header className="sb-top"><a href="/" className="sb-brand"><BrandMark size={27} /> ELEPAY <span>CORE</span></a><span className="sb-pill">PUBLIC SANDBOX</span></header>
-    <main className="sb-main">
-      <p className="sb-kicker">A sandbox for customers, businesses and builders</p>
-      <h1>Choose what to test.</h1>
-      <p className="sb-intro">Pick a workflow and create a sandbox account with a username and password. No email, phone number or verification code needed.</p>
-      <fieldset className="sb-grid"><legend className="sb-sr">Choose a workflow</legend>
-        {tracks.map(({ id, title, summary, icon: Icon }) => <label className="sb-tile" key={id}>
-          <input type="radio" name="sandbox-track" checked={selected === id} onChange={() => select(id)} />
-          <span className="sb-icon"><Icon size={22} /></span><strong>{title}</strong><span>{summary}</span>
-        </label>)}
-      </fieldset>
-      <div className="sb-preview">
-        <section className="sb-card" aria-labelledby="sandbox-guide">
-          <p className="sb-kicker">Your test run</p>
-          <h2 id="sandbox-guide">{track.title} sandbox</h2>
-          <ol>{track.steps.map(step => <li key={step}>{step}</li>)}</ol>
-          {selected === "developer" && <>
-            <a href="/v3/api-docs">Open API reference</a>
-            <p>Use the developer workspace to create a test checkout. Never use real payment details in the sandbox.</p>
-          </>}
-          {selected === "restaurant" && <><p><a href="/merchant/waiter">Open waiter workspace</a></p><a href="/kitchen">Open kitchen display</a></>}
-          <p><a href={track.href}>Open workspace if already signed in</a></p>
-        </section>
-        <section className="sb-card" aria-labelledby="sandbox-access">
-          <p className="sb-kicker">Test account</p>
-          {workspace ? <>
-            <h2 id="sandbox-access">Your test workspace is ready</h2>
-            <p>Signed in as <strong>{workspace.username}</strong>.</p>
-            <p><a href={requested?.track === selected ? requested.href : track.href}>Open {requested?.track === selected ? requested.label : track.title}</a></p>
-            {workspace.merchantCode && <p><a href={`/pay/m/${workspace.merchantCode}`}>Open your demo checkout</a></p>}
-          </> : <>
-          <h2 id="sandbox-access">{action === "register" ? "Create your sandbox account" : "Sign in to the sandbox"}</h2>
-          <form onSubmit={submit}>
-            <label>Username<input name="username" autoCapitalize="none" autoComplete="username" minLength={3} maxLength={32} pattern="[A-Za-z0-9][A-Za-z0-9_\-]{2,31}" required /></label>
-            <label>Password<input name="password" type="password" autoComplete={action === "register" ? "new-password" : "current-password"} minLength={12} maxLength={72} required /></label>
-            {error && <p role="alert" className="sb-error">{error}</p>}
-            <button className="sb-cta" type="submit" disabled={busy}>{busy ? "Please wait…" : action === "register" ? `Create account and open ${track.title}` : `Sign in and open ${track.title}`}</button>
-          </form>
-          <button type="button" className="sb-switch" onClick={() => { chooseAction(action === "register" ? "login" : "register"); setError(null); }}>
-            {action === "register" ? "Already have a sandbox account? Sign in" : "New here? Create an account"}
-          </button>
-          </>}
-        </section>
-      </div>
-      <section className="sb-card sb-directory" aria-labelledby="sandbox-directory">
-        <h2 id="sandbox-directory">{track.title} browser tools</h2>
-        <p className="muted">Open a tool on this device. No app installation required.</p>
-        <ul>{sandboxPaths[selected].map(([label,href])=><li key={href}><a href={href}>{label}</a></li>)}</ul>
-        <p className="sb-foot">Airtime, bills, cards, savings, lending and physical hardware tests are not part of this public browser release.</p>
-      </section>
-      <p className="sb-foot"><strong>Test data only.</strong> No live payments. Do not enter real customer, staff or payment details.</p>
-    </main>
-  </div>;
+  return (
+    <div className="sb-wrap">
+      <header className="sb-header">
+        <div className="sb-header-inner">
+          <a href="/" className="sb-brand">
+            <BrandMark size={26} />
+            <span className="sb-brand-name">ELEPAY</span>
+            <span className="sb-brand-tag">Core</span>
+          </a>
+          <div className="sb-header-actions">
+            <a href="/v3/api-docs" className="sb-header-link">API Reference</a>
+            <a href="/help" className="sb-header-link">Documentation</a>
+            <span className="sb-env-badge" title="Isolated environment using simulated settlement rails">
+              Sandbox
+            </span>
+          </div>
+        </div>
+      </header>
+
+      <main className="sb-main">
+        <div className="sb-layout">
+          <div className="sb-content">
+            <p className="sb-eyebrow">ELEPAY Core Platform</p>
+            <h1 className="sb-title">Payments, POS &amp; Operations.</h1>
+            <p className="sb-lead">
+              Provision an isolated workspace to evaluate wallets, merchant checkout, restaurant POS,
+              and payment APIs on simulated settlement rails.
+            </p>
+
+            <fieldset className="sb-tracks">
+              <legend className="sb-sr">Select a workspace</legend>
+              {tracks.map(({ id, title, summary, icon: Icon }) => {
+                const active = selected === id;
+                return (
+                  <label className={`sb-track${active ? " is-active" : ""}`} key={id}>
+                    <input
+                      type="radio"
+                      name="sandbox-track"
+                      checked={active}
+                      onChange={() => select(id)}
+                    />
+                    <span className="sb-track-icon" aria-hidden="true">
+                      <Icon size={20} />
+                    </span>
+                    <span className="sb-track-body">
+                      <strong className="sb-track-title">{title}</strong>
+                      <span className="sb-track-summary">{summary}</span>
+                    </span>
+                  </label>
+                );
+              })}
+            </fieldset>
+
+            <section className="sb-detail" aria-labelledby="workspace-overview">
+              <div className="sb-detail-head">
+                <h2 id="workspace-overview">{track.title}</h2>
+                {selected === "developer" && (
+                  <a href="/v3/api-docs" className="sb-inline-link">OpenAPI Spec →</a>
+                )}
+                {selected === "restaurant" && (
+                  <div className="sb-inline-links">
+                    <a href="/merchant/waiter" className="sb-inline-link">Waiter View</a>
+                    <a href="/kitchen" className="sb-inline-link">Kitchen Display</a>
+                  </div>
+                )}
+              </div>
+              <ul className="sb-highlights">
+                {track.highlights.map(item => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+              <div className="sb-modules" aria-label={`${track.title} modules`}>
+                {sandboxPaths[selected].map(([label, href]) => (
+                  <a key={href} href={href} className="sb-module-link">
+                    {label}
+                  </a>
+                ))}
+              </div>
+            </section>
+          </div>
+
+          <aside className="sb-auth-col" aria-labelledby="workspace-access">
+            <div className="sb-auth-card">
+              {workspace ? (
+                <div className="sb-ready">
+                  <p className="sb-eyebrow">Workspace Provisioned</p>
+                  <h2 id="workspace-access">Ready to launch</h2>
+                  <p className="sb-ready-meta">
+                    Signed in as <strong className="sb-mono">{workspace.username}</strong>
+                  </p>
+                  <div className="sb-ready-actions">
+                    <a href={destinationHref} className="sb-cta sb-cta-link">
+                      Open {destinationLabel}
+                    </a>
+                    {workspace.merchantCode && (
+                      <a href={`/pay/m/${workspace.merchantCode}`} className="sb-secondary-btn">
+                        Open Hosted Checkout
+                      </a>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="sb-tabs" role="tablist" aria-label="Authentication mode">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={action === "register"}
+                      className={`sb-tab${action === "register" ? " is-active" : ""}`}
+                      onClick={() => { chooseAction("register"); setError(null); }}
+                    >
+                      Create Workspace
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={action === "login"}
+                      className={`sb-tab${action === "login" ? " is-active" : ""}`}
+                      onClick={() => { chooseAction("login"); setError(null); }}
+                    >
+                      Sign In
+                    </button>
+                  </div>
+
+                  <div className="sb-auth-head">
+                    <h2 id="workspace-access">
+                      {action === "register" ? "Create a workspace" : "Sign in to workspace"}
+                    </h2>
+                    <p className="sb-auth-sub">
+                      {action === "register"
+                        ? `Instant access to ${track.title} with an isolated ledger.`
+                        : "Enter your workspace credentials to resume."}
+                    </p>
+                  </div>
+
+                  <form className="sb-form" onSubmit={submit}>
+                    <label className="sb-field">
+                      <span>Username</span>
+                      <input
+                        id="sb-username"
+                        name="username"
+                        placeholder="e.g. acme_ops"
+                        autoCapitalize="none"
+                        autoComplete="username"
+                        minLength={3}
+                        maxLength={32}
+                        pattern="[A-Za-z0-9][A-Za-z0-9_\-]{2,31}"
+                        required
+                      />
+                    </label>
+
+                    <label className="sb-field">
+                      <span>Password</span>
+                      <input
+                        id="sb-password"
+                        name="password"
+                        type="password"
+                        placeholder={action === "register" ? "Minimum 12 characters" : "Enter password"}
+                        autoComplete={action === "register" ? "new-password" : "current-password"}
+                        minLength={12}
+                        maxLength={72}
+                        required
+                      />
+                    </label>
+
+                    {error && (
+                      <p role="alert" className="sb-error">
+                        {error}
+                      </p>
+                    )}
+
+                    <button className="sb-cta" type="submit" disabled={busy}>
+                      {busy
+                        ? "Authenticating…"
+                        : action === "register"
+                          ? `Launch ${track.shortTitle}`
+                          : `Sign In to ${track.shortTitle}`}
+                    </button>
+                  </form>
+
+                  <div className="sb-auth-footer">
+                    <a href={track.href} className="sb-resume-link">
+                      Already signed in? Open {track.title} →
+                    </a>
+                  </div>
+                </>
+              )}
+            </div>
+          </aside>
+        </div>
+      </main>
+
+      <footer className="sb-footer">
+        <div className="sb-footer-inner">
+          <span>Sandbox environment · Simulated settlement rails · Do not submit live card or customer credentials.</span>
+          <a href="/v3/api-docs">OpenAPI</a>
+        </div>
+      </footer>
+    </div>
+  );
 }

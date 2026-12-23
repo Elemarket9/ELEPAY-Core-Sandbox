@@ -118,9 +118,15 @@ function SignedIn({
   if (!token) {
     if (sandboxWeb && roles.length === 0) {
       const target = sandboxTarget(window.location.pathname + window.location.search) ?? sandboxTarget(window.location.pathname);
-      return <main className="narrow"><h1>Sign in to Core Sandbox</h1><p>No app, email or OTP needed.</p>
-        <a href={target ? `/?open=${encodeURIComponent(target.href)}` : "/"}>Open sandbox sign-in</a>
-      </main>;
+      return (
+        <div className="auth-shell">
+          <div className="auth-card">
+            <h1>Sign in to ELEPAY Core</h1>
+            <p className="muted">Authenticate with your workspace credentials to access this portal.</p>
+            <a className="btn" href={target ? `/?open=${encodeURIComponent(target.href)}` : "/"}>Continue to sign in</a>
+          </div>
+        </div>
+      );
     }
     return <LoginScreen roles={roles} contextLabel={contextLabel} contextHint={contextHint} onAuthenticated={loadSession} />;
   }

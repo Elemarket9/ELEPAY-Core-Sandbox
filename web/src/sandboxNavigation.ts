@@ -4,22 +4,22 @@ export const sandboxPaths = {
     ["Wallet","/app"],["Statements","/app?view=Export%20Statements"],
   ],
   merchant: [
-    ["Collect a test payment","/merchant?view=Collect"],["Transactions","/merchant?view=Transactions"],
+    ["Collect & Payment Links","/merchant?view=Collect"],["Transactions","/merchant?view=Transactions"],
     ["Refunds","/merchant?view=Refunds"],["Settlements","/merchant?view=Settlements"],
     ["Payouts","/merchant?view=Payouts"],["Disputes","/merchant?view=Disputes"],
-    ["Inventory","/merchant?view=Inventory%20%26%20Stock"],["Invoices","/merchant?view=Invoices%20%26%20Quotes"],
-    ["Customers and loyalty","/merchant?view=Customers%20%26%20Loyalty"],
+    ["Inventory","/merchant?view=Inventory%20%26%20Stock"],["Invoices & Quotes","/merchant?view=Invoices%20%26%20Quotes"],
+    ["Customers & Loyalty","/merchant?view=Customers%20%26%20Loyalty"],
     ["Payroll","/merchant?view=Payroll%20%26%20Employees"],["Accounting","/merchant?view=Business%20Accounting"],
   ],
   restaurant: [
-    ["Waiter workspace","/merchant/waiter"],["POS register","/merchant?view=POS%20Register"],
-    ["Kitchen display","/kitchen"],["Kitchen setup","/merchant?view=Restaurant%20%26%20KDS"],
-    ["Orders and receipts","/merchant?view=Orders%20%26%20Receipts"],["End of day","/merchant?view=End%20of%20Day"],
+    ["Waiter Workspace","/merchant/waiter"],["POS Register","/merchant?view=POS%20Register"],
+    ["Kitchen Display","/kitchen"],["Kitchen Setup","/merchant?view=Restaurant%20%26%20KDS"],
+    ["Orders & Receipts","/merchant?view=Orders%20%26%20Receipts"],["End of Day","/merchant?view=End%20of%20Day"],
   ],
   developer: [
-    ["API explorer","/developer?view=API%20Explorer"],["Test keys","/developer?view=API%20Keys"],
-    ["Webhooks","/developer?view=Webhooks"],["Delivery logs and replay","/developer?view=Delivery%20Logs%20%26%20Replay"],
-    ["API reference","/v3/api-docs"],
+    ["API Explorer","/developer?view=API%20Explorer"],["API Keys","/developer?view=API%20Keys"],
+    ["Webhooks","/developer?view=Webhooks"],["Delivery Logs & Replay","/developer?view=Delivery%20Logs%20%26%20Replay"],
+    ["OpenAPI Spec","/v3/api-docs"],
   ],
 } as const;
 export type SandboxTrack = keyof typeof sandboxPaths;
