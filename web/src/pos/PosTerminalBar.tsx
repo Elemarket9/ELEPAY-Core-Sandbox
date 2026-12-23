@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError } from "../api";
 import { config } from "../config";
 import { formatMoney, parseMoney } from "../money";
+import { useApiQuery } from "../useApiQuery";
 import { TapTagPanel } from "./TapTagPanel";
 import { isFeatureNotEnabled, PosCashier, PosShift, PosTerminal } from "./posHelpers";
 
@@ -19,6 +20,26 @@ export function upsertKnownCashier(list: PosCashier[], cashier: PosCashier): Pos
   return [cashier, ...list.filter((c) => c.id !== cashier.id)];
 }
 
+type RegisterBranch = { id: string; name: string; active: boolean };
+
+export function activeRegisterBranches(branches: RegisterBranch[] | null): RegisterBranch[] {
+  return branches?.filter((branch) => branch.active) ?? [];
+}
+
+export function registerBranchReady(branches: RegisterBranch[] | null, chosen: string): boolean {
+  return branches !== null && (!chosen || activeRegisterBranches(branches).some((branch) => branch.id === chosen));
+}
+
+export function TerminalDirectoryStatus({ loading, error, count, retry }: {
+  loading: boolean; error: string | null; count: number | null; retry: () => void;
+}) {
+  if (loading) return <p role="status" className="small muted">Loading terminals…</p>;
+  if (error) return <p role="alert" className="notice error">Unable to load terminals.{" "}
+    <button type="button" className="secondary small" onClick={retry}>Retry terminal list</button>
+  </p>;
+  return count === 0 ? <p className="small muted">No terminals available.</p> : null;
+}
+
 export function PosTerminalBar({
   merchantId,
   terminalId,
@@ -28,18 +49,14 @@ export function PosTerminalBar({
   onModuleDisabled,
   onActiveShiftChange,
 }: PosTerminalBarProps) {
-  const [branches, setBranches] = useState<{ id: string; name: string; active: boolean }[]>([]);
-  const [terminalBranch, setTerminalBranch] = useState("");
-  useEffect(() => {
-    let active = true;
-    setTerminalBranch("");
-    api<{ id: string; name: string; active: boolean }[]>(`/v1/merchants/${merchantId}/branches`)
-      .then(all => { if (active) setBranches(all.filter(branch => branch.active)); })
-      .catch(() => { if (active) setBranches([]); });
-    return () => { active = false; };
-  }, [merchantId]);
+  const branchQuery = useApiQuery<RegisterBranch[]>(`/v1/merchants/${encodeURIComponent(merchantId)}/branches`);
+  const [branchChoice, setBranchChoice] = useState<{ merchantId: string; id: string } | null>(null);
+  const terminalBranch = branchChoice?.merchantId === merchantId ? branchChoice.id : "";
+  const branches = activeRegisterBranches(branchQuery.data);
+  const branchReady = registerBranchReady(branchQuery.data, terminalBranch);
 
-  const [terminals, setTerminals] = useState<PosTerminal[]>([]);
+  const terminalQuery = useApiQuery<PosTerminal[]>(`/v1/pos/terminals/merchant/${encodeURIComponent(merchantId)}`);
+  const terminals = terminalQuery.data ?? [];
   const [shift, setShift] = useState<PosShift | null>(null);
   const shiftRead = useRef(0);
   useEffect(() => {
@@ -52,14 +69,16 @@ export function PosTerminalBar({
   const [panel, setPanel] = useState<"none" | "register-terminal" | "pair-terminal" | "cashier" | "shift" | "tap-tag">("none");
 
   const [serialNumber, setSerialNumber] = useState("");
-  const [model, setModel] = useState("ELEPAY-T1");
+  const [model, setModel] = useState(`${config.brandName}-T1`);
   const [deviceName, setDeviceName] = useState("");
-  const [city, setCity] = useState("Accra");
+  const [city, setCity] = useState("");
   const [pairingCode, setPairingCode] = useState("");
   const [hardwareFp, setHardwareFp] = useState("");
   const [openingCash, setOpeningCash] = useState("0.00");
   const [closingCash, setClosingCash] = useState("0.00");
   const [shiftNotes, setShiftNotes] = useState("");
+  // The shift's cashier types their own PIN to open or close it; the server checks it (audit 2026-12-20).
+  const [shiftPin, setShiftPin] = useState("");
   const [knownCashiers, setKnownCashiers] = useState<PosCashier[]>([]);
   const [registeredPairing, setRegisteredPairing] = useState<{
     serialNumber: string;
@@ -70,22 +89,13 @@ export function PosTerminalBar({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const loadTerminals = useCallback(async () => {
-    try {
-      const list = await api<PosTerminal[]>(`/v1/pos/terminals/merchant/${merchantId}`);
-      setTerminals(list);
-      if (!terminalId && list.length > 0) {
-        onSelectTerminal(list[0]);
-      }
-      setError(null);
-    } catch (e) {
-      if (isFeatureNotEnabled(e)) {
-        onModuleDisabled();
-        return;
-      }
-      setError(e instanceof ApiError ? e.message : String(e));
-    }
-  }, [merchantId, terminalId, onSelectTerminal, onModuleDisabled]);
+  useEffect(() => {
+    if (terminalQuery.errorCode === "FEATURE_NOT_ENABLED") onModuleDisabled();
+  }, [terminalQuery.errorCode, onModuleDisabled]);
+
+  useEffect(() => {
+    if (!terminalId && terminalQuery.data?.length) onSelectTerminal(terminalQuery.data[0]);
+  }, [terminalId, terminalQuery.data, onSelectTerminal]);
 
   const loadShift = useCallback(async (tid: string | null) => {
     const read = ++shiftRead.current;
@@ -108,16 +118,52 @@ export function PosTerminalBar({
   }, [onModuleDisabled]);
 
   useEffect(() => {
-    void loadTerminals();
-  }, [loadTerminals]);
-
-  useEffect(() => {
     void loadShift(terminalId);
     return () => { shiftRead.current++; };
   }, [terminalId, loadShift]);
 
+  /** New pairing code for an expired or locked code, or to move this till to a replacement device. */
+  async function newPairingCode() {
+    if (!terminalId) return;
+    if (!window.confirm("Issue a new pairing code? If this till is paired now, the current device stops working until it is paired again.")) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const issued = await api<PosTerminal & { pairingCode?: string; pairingCodeExpiresAt?: string | null }>(
+        `/v1/pos/terminals/${encodeURIComponent(terminalId)}/pairing-code`, { method: "POST" });
+      if (issued.pairingCode) {
+        setRegisteredPairing({ serialNumber: issued.serialNumber, pairingCode: issued.pairingCode,
+          expiresAt: issued.pairingCodeExpiresAt ?? null });
+      }
+      setStatusMsg(`New pairing code for ${issued.serialNumber}.`);
+      terminalQuery.reload();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** Retires a lost, broken or replaced till: its device stops working and it takes no more sales. */
+  async function retireTerminal() {
+    if (!terminalId) return;
+    if (!window.confirm("Retire this till? Its device stops working and it can take no more sales.")) return;
+    setError(null);
+    setBusy(true);
+    try {
+      await api(`/v1/pos/terminals/${encodeURIComponent(terminalId)}/retire`, { method: "POST" });
+      setStatusMsg("Till retired.");
+      terminalQuery.reload();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function registerTerminal(e: React.FormEvent) {
     e.preventDefault();
+    if (!branchReady || busy) return;
     setError(null);
     setStatusMsg(null);
     setRegisteredPairing(null);
@@ -128,17 +174,17 @@ export function PosTerminalBar({
           merchantId,
           branchId: terminalBranch || null,
           serialNumber: serialNumber.trim(),
-          model: model.trim() || "ELEPAY-T1",
-          city: city.trim() || "Accra",
-          region: "Greater Accra",
-          country: "GH",
+          model: model.trim() || `${config.brandName}-T1`,
+          city: city.trim() || null,
+          region: null,
+          country: null,
           address: null,
           location: null,
           latitude: null,
           longitude: null,
           connectionType: "NETWORK",
-          manufacturer: "ELEPAY",
-          manufactureYear: 2026,
+          manufacturer: config.brandName,
+          manufactureYear: new Date().getFullYear(),
           deviceName: deviceName.trim() || serialNumber.trim(),
           deviceDescription: "POS Register Terminal",
         },
@@ -156,7 +202,7 @@ export function PosTerminalBar({
       } else {
         setStatusMsg(`Terminal ${created.serialNumber} registered.`);
       }
-      await loadTerminals();
+      terminalQuery.reload();
       onSelectTerminal(created);
     } catch (err) {
       if (isFeatureNotEnabled(err)) { onModuleDisabled(); return; }
@@ -182,7 +228,7 @@ export function PosTerminalBar({
       setPairingCode("");
       setPanel("none");
       setStatusMsg(`Terminal ${res.serialNumber} paired (${res.status}).`);
-      await loadTerminals();
+      terminalQuery.reload();
     } catch (err) {
       if (isFeatureNotEnabled(err)) { onModuleDisabled(); return; }
       setError(err instanceof ApiError ? err.message : String(err));
@@ -277,8 +323,10 @@ export function PosTerminalBar({
           merchantId,
           openingBalancePesewas: pesewas,
           notes: shiftNotes.trim() || null,
+          cashierPin: shiftPin.trim(),
         },
       });
+      setShiftPin("");
       shiftRead.current++;
       setShift(opened);
       setShiftNotes("");
@@ -307,8 +355,10 @@ export function PosTerminalBar({
         body: {
           closingBalancePesewas: pesewas,
           notes: shiftNotes.trim() || null,
+          cashierPin: shiftPin.trim() || null,
         },
       });
+      setShiftPin("");
       shiftRead.current++;
       setShift(null);
       setShiftNotes("");
@@ -332,12 +382,15 @@ export function PosTerminalBar({
             Terminal
             <select
               value={terminalId ?? ""}
+              disabled={terminalQuery.data === null}
               onChange={(e) => {
                 const found = terminals.find((t) => t.id === e.target.value) ?? null;
                 onSelectTerminal(found);
               }}
             >
               <option value="">-- Select terminal --</option>
+              {terminalId && terminalQuery.data === null &&
+                <option value={terminalId}>Current terminal</option>}
               {terminals.map((t) => (
                 <option key={t.id} value={t.id}>
                   {t.serialNumber} ({t.model} · {t.status})
@@ -365,6 +418,16 @@ export function PosTerminalBar({
               Tap tag
             </button>
           )}
+          {terminalId && (
+            <button type="button" className="secondary small" disabled={busy} onClick={() => void newPairingCode()}>
+              New pairing code
+            </button>
+          )}
+          {terminalId && (
+            <button type="button" className="secondary small" disabled={busy} onClick={() => void retireTerminal()}>
+              Retire till
+            </button>
+          )}
           <button type="button" className={panel === "cashier" ? "small" : "secondary small"} onClick={() => setPanel(panel === "cashier" ? "none" : "cashier")}>
             Cashier PIN
           </button>
@@ -374,6 +437,8 @@ export function PosTerminalBar({
         </div>
       </div>
 
+      <TerminalDirectoryStatus loading={terminalQuery.loading} error={terminalQuery.error}
+        count={terminalQuery.data?.length ?? null} retry={terminalQuery.reload} />
       {error && <p className="notice error" style={{ marginTop: "0.65rem", marginBottom: 0 }}>{error}</p>}
       {statusMsg && <p className="notice ok" style={{ marginTop: "0.65rem", marginBottom: 0 }}>{statusMsg}</p>}
       {registeredPairing && (
@@ -419,14 +484,19 @@ export function PosTerminalBar({
             <label>Model<input value={model} onChange={(e) => setModel(e.target.value)} required /></label>
             <label>Device Name<input value={deviceName} onChange={(e) => setDeviceName(e.target.value)} placeholder="Front Counter 1" /></label>
             <label>City<input value={city} onChange={(e) => setCity(e.target.value)} /></label>
-            {branches.length > 0 && <label>Register branch
-              <select value={terminalBranch} onChange={e => setTerminalBranch(e.target.value)}>
+            {branchQuery.loading && <p role="status">Loading register branches…</p>}
+            {branchQuery.error && <p className="notice error" role="alert">Could not load branches.{" "}
+              <button type="button" className="secondary small" onClick={branchQuery.reload}>Retry branches</button>
+            </p>}
+            {branchQuery.data !== null && (branches.length > 0 || terminalBranch) && <label>Register branch
+              <select value={terminalBranch} onChange={e => setBranchChoice({ merchantId, id: e.target.value })}>
+                {!branchReady && <option value={terminalBranch} disabled>Branch no longer listed. Choose again.</option>}
                 <option value="">No branch (counter only)</option>
                 {branches.map(branch => <option key={branch.id} value={branch.id}>{branch.name}</option>)}
               </select>
             </label>}
           </div>
-          <button type="submit" disabled={busy}>{busy ? "Registering…" : "Register Terminal"}</button>
+          <button type="submit" disabled={busy || !branchReady}>{busy ? "Registering…" : "Register Terminal"}</button>
         </form>
       )}
 
@@ -473,6 +543,10 @@ export function PosTerminalBar({
               <label>Opening Float ({config.defaultCurrencySymbol})<input className="mono" inputMode="decimal" value={openingCash} onChange={(e) => setOpeningCash(e.target.value)} required /></label>
             )}
             <label>Notes<input value={shiftNotes} onChange={(e) => setShiftNotes(e.target.value)} placeholder="Optional shift notes" /></label>
+            <label>{shift ? "Cashier PIN (owners and admins can leave this empty)" : "Cashier PIN"}
+              <input type="password" inputMode="numeric" autoComplete="off" value={shiftPin}
+                onChange={(e) => setShiftPin(e.target.value)} required={!shift} placeholder="The cashier's own PIN" />
+            </label>
           </div>
           <button type="submit" disabled={busy}>
             {busy ? "Saving…" : shift ? "Close Active Shift" : "Open Shift"}

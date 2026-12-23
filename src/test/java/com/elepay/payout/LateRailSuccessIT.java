@@ -166,6 +166,44 @@ class LateRailSuccessIT extends PostgresTestBase {
     }
 
     @Test
+    void disputedLatePayoutIsVisibleToFinanceAndRecheckedWithoutReopeningFailure() {
+        var first = pay(declined("disputed", 20_000));
+        String payoutRef = first.body().get("items").get(0).get("reference").asString();
+        RailRef rail = railOf(payoutRef);
+        assertThat(callback(rail.reference(), "succeeded", 2_000L)).isEqualTo(200);
+        assertThat(ledger.balance(available())).isEqualTo(100_000);
+        assertThat(ledger.balance(holding())).isZero();
+        assertThat(rails.find(rail.id()).orElseThrow().lateSuccessNeedsReview()).isTrue();
+        assertThat(api.call("GET", "/v1/ops/rails/open", ops, null, null).body().toString()).contains(rail.reference());
+        var retry = api.call("POST", "/v1/merchants/" + merchant + "/payouts/" + payoutRef + "/retry", owner,
+                UUID.randomUUID().toString(), null);
+        assertThat(retry.status()).isEqualTo(409);
+        assertThat(retry.body().get("code").asString()).isEqualTo("payout_paid_late");
+
+        String recheck = "/v1/ops/rails/" + rail.reference() + "/recheck";
+        assertThat(api.call("POST", recheck, owner, null, null).status()).isEqualTo(403);
+        assertThat(api.call("POST", recheck, ops, null, null).body().get("status").asString())
+                .isEqualTo("late_success_review");
+        assertThat(ledger.balance(holding())).isZero();
+
+        // The simulator's external status changes after the initial decline.
+        db.sql("UPDATE simulated_rail_txn SET status = 'succeeded' WHERE reference = :r")
+                .param("r", rail.reference()).update();
+        var confirmed = api.call("POST", recheck, ops, null, null);
+        assertThat(confirmed.status()).as("%s", confirmed.body()).isEqualTo(200);
+        assertThat(confirmed.body().get("status").asString()).isEqualTo("late_success_confirmed");
+        assertThat(ledger.balance(available())).isEqualTo(80_000);
+        assertThat(ledger.balance(holding())).isEqualTo(20_000);
+        assertThat(rails.find(rail.id()).orElseThrow().status()).isEqualTo("failed");
+        assertThat(rails.find(rail.id()).orElseThrow().lateSuccessNeedsReview()).isFalse();
+        assertThat(api.call("GET", "/v1/ops/rails/open", ops, null, null).body().toString()).doesNotContain(rail.reference());
+        assertThat(api.call("POST", recheck, ops, null, null).status()).isEqualTo(409);
+        callback(rail.reference(), "succeeded", 20_000L);
+        assertThat(ledger.balance(holding())).isEqualTo(20_000);
+        assertThat(ledger.integrity().ok()).isTrue();
+    }
+
+    @Test
     void lateSuccessAfterTheOwnerSpentTheReleasedFundsRecordsTheShortfall() {
         var first = pay(declined("first", 30_000));
         String payoutRef = first.body().get("items").get(0).get("reference").asString();
@@ -211,6 +249,9 @@ class LateRailSuccessIT extends PostgresTestBase {
         long suspenseBefore = ledger.balance(Ledger.SUSPENSE);
         long clearingBefore = ledger.balance(Ledger.clearing("sandbox"));
 
+        rails.apply(rail.id(), succeeded(rail.id(), 750), "callback");
+        assertThat(ledger.balance(Ledger.SUSPENSE)).isEqualTo(suspenseBefore);
+        assertThat(rails.find(rail.id()).orElseThrow().lateSuccessNeedsReview()).isTrue();
         callback(rail.reference(), "succeeded", 7_500L);
 
         assertThat(ledger.balance(Ledger.SUSPENSE) - suspenseBefore).isEqualTo(7_500);
@@ -296,6 +337,35 @@ class LateRailSuccessIT extends PostgresTestBase {
     PaymentRail.Result succeeded(UUID railTx, long amount) {
         return new PaymentRail.Result(PaymentRail.Status.SUCCEEDED, "SIM-" + rails.find(railTx).orElseThrow().reference(),
                 amount, "GHS", 0L, null, null);
+    }
+
+    @Test
+    void lateRefundWithMismatchedEvidenceStaysOnHoldUntilExactConfirmation() {
+        FailedRefund r = failedRailRefund(4_000);
+        long inFlight = ledger.balance(Ledger.REFUNDS_IN_FLIGHT);
+        long clearing = ledger.balance(Ledger.clearing("sandbox"));
+        String ref = rails.find(r.railTx()).orElseThrow().reference();
+        for (var result : List.of(
+                new PaymentRail.Result(PaymentRail.Status.SUCCEEDED, "SIM-" + ref, 1_000L, "GHS", 0L, null, null),
+                new PaymentRail.Result(PaymentRail.Status.SUCCEEDED, "SIM-" + ref, 4_000L, "USD", 0L, null, null),
+                new PaymentRail.Result(PaymentRail.Status.SUCCEEDED, null, 4_000L, "GHS", 0L, null, null),
+                new PaymentRail.Result(PaymentRail.Status.SUCCEEDED, "SIM-" + ref, 4_000L, "GHS", -1L, null, null))) {
+            rails.apply(r.railTx(), result, "callback");
+            assertThat(refundStatus(r.refundId())).as("unverified success: %s", result).isEqualTo("failed");
+            assertThat(ledger.balance(Ledger.REFUNDS_IN_FLIGHT)).isEqualTo(inFlight);
+            assertThat(ledger.balance(Ledger.clearing("sandbox"))).isEqualTo(clearing);
+        }
+        var retry = api.call("POST", "/v1/merchants/" + merchant + "/refunds/" + r.refundId() + "/retry", owner,
+                UUID.randomUUID().toString(), Map.of());
+        assertThat(retry.status()).isEqualTo(409);
+        assertThat(retry.body().get("code").asString()).isEqualTo("refund_paid_late");
+        assertThat(opsItems("late_rail_success_unverified", "rail_tx:" + ref)).isEqualTo(1);
+
+        rails.apply(r.railTx(), succeeded(r.railTx(), 4_000), "query");
+        rails.apply(r.railTx(), succeeded(r.railTx(), 4_000), "callback");
+        assertThat(refundStatus(r.refundId())).isEqualTo("completed");
+        assertThat(inFlight - ledger.balance(Ledger.REFUNDS_IN_FLIGHT)).isEqualTo(4_000);
+        assertThat(ledger.integrity().ok()).isTrue();
     }
 
     @Test

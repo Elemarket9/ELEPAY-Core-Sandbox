@@ -79,6 +79,7 @@ public class EnvelopeEncryption {
         if (plaintext == null) {
             return null;
         }
+        byte[] dekBytes = null;
         try {
             // 1. Generate unique DEK
             SecretKey dek = generateDek();
@@ -100,7 +101,8 @@ public class EnvelopeEncryption {
             Cipher kekCipher = Cipher.getInstance(AES_GCM_ALGORITHM);
             kekCipher.init(Cipher.ENCRYPT_MODE, kek, new GCMParameterSpec(GCM_TAG_LENGTH_BITS, dekIv));
             kekCipher.updateAAD(keyId.getBytes(StandardCharsets.UTF_8));
-            byte[] wrappedDekPayload = kekCipher.doFinal(dek.getEncoded());
+            dekBytes = dek.getEncoded();
+            byte[] wrappedDekPayload = kekCipher.doFinal(dekBytes);
 
             // Combine dekIv + wrappedDekPayload for storage
             byte[] combinedWrappedDek = new byte[IV_LENGTH_BYTES + wrappedDekPayload.length];
@@ -117,6 +119,10 @@ public class EnvelopeEncryption {
             );
         } catch (Exception e) {
             throw new IllegalStateException("Failed to perform envelope encryption", e);
+        } finally {
+            if (dekBytes != null) {
+                java.util.Arrays.fill(dekBytes, (byte) 0);
+            }
         }
     }
 
@@ -124,9 +130,14 @@ public class EnvelopeEncryption {
         if (field == null) {
             return null;
         }
+        byte[] rawDek = null;
         try {
             // 1. Unwrap DEK using KEK
             byte[] combinedWrappedDek = Base64.getDecoder().decode(field.wrappedDekBase64());
+            int minWrappedLength = IV_LENGTH_BYTES + (GCM_TAG_LENGTH_BITS / 8);
+            if (combinedWrappedDek.length < minWrappedLength) {
+                throw new IllegalArgumentException("Wrapped DEK payload is truncated");
+            }
             byte[] dekIv = new byte[IV_LENGTH_BYTES];
             System.arraycopy(combinedWrappedDek, 0, dekIv, 0, IV_LENGTH_BYTES);
             byte[] wrappedDekPayload = new byte[combinedWrappedDek.length - IV_LENGTH_BYTES];
@@ -135,11 +146,14 @@ public class EnvelopeEncryption {
             Cipher kekCipher = Cipher.getInstance(AES_GCM_ALGORITHM);
             kekCipher.init(Cipher.DECRYPT_MODE, kek, new GCMParameterSpec(GCM_TAG_LENGTH_BITS, dekIv));
             kekCipher.updateAAD(field.keyId().getBytes(StandardCharsets.UTF_8));
-            byte[] rawDek = kekCipher.doFinal(wrappedDekPayload);
+            rawDek = kekCipher.doFinal(wrappedDekPayload);
             SecretKey dek = new SecretKeySpec(rawDek, "AES");
 
             // 2. Decrypt ciphertext using DEK
             byte[] iv = Base64.getDecoder().decode(field.ivBase64());
+            if (iv.length != IV_LENGTH_BYTES) {
+                throw new IllegalArgumentException("Invalid IV length");
+            }
             byte[] ciphertext = Base64.getDecoder().decode(field.ciphertextBase64());
             Cipher dataCipher = Cipher.getInstance(AES_GCM_ALGORITHM);
             dataCipher.init(Cipher.DECRYPT_MODE, dek, new GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv));
@@ -150,6 +164,10 @@ public class EnvelopeEncryption {
             return new String(plaintextBytes, StandardCharsets.UTF_8);
         } catch (Exception e) {
             throw ApiException.badRequest("decryption_failed", "Failed to decrypt envelope ciphertext");
+        } finally {
+            if (rawDek != null) {
+                java.util.Arrays.fill(rawDek, (byte) 0);
+            }
         }
     }
 }

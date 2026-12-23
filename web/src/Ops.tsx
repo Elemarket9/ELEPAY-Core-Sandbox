@@ -1,16 +1,21 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import { api, newKey } from "./api";
+import { confirmedPilotDecision, confirmedPilotReviewStatus, uncertainPilotReview } from "./pilotReviewRecovery";
+import { RESTAURANT_APPLY_PATH, restaurantSetupPath } from "./restaurantManagerRoutes";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { KybReviewPanel } from "./Kyb";
+import { ApiError, api, newKey } from "./api";
 import { useApiQuery } from "./useApiQuery";
 import { config as appConfig } from "./config";
 import { AuditIntegrityPanel } from "./AuditIntegrityPanel";
 import { SecurityKeysPanel } from "./SecurityKeysPanel";
 import { PlatformSettings } from "./PlatformSettings";
 import { PaymentRoutes, describeRoute } from "./PaymentRoutes";
+import { BankLinks } from "./BankLinks";
 import { CustomerSupport } from "./CustomerSupport";
 import { StaffRoles } from "./StaffRoles";
 import { Complaints } from "./Complaints";
 import { HelpEditor } from "./HelpCentre";
 import { Fraud } from "./Fraud";
+import { Reconciliation } from "./ReconciliationHistory";
 import { PaymentStops } from "./PaymentStops";
 import { formatMoney, parseMoney } from "./money";
 import { DeploymentCustodyBanner, MerchantCustodyPanel, TractionReportView } from "./pos/LaunchViews";
@@ -34,7 +39,7 @@ import {
 } from "./ui/Icons";
 
 interface Item { id: string; kind: string; severity: string; subject: string; details: string; createdAt: string }
-interface MerchantView { feeBps?: number; id: string; legalName: string; tradingName: string; kind: string; status: string }
+interface MerchantView { feeBps?: number; id: string; legalName: string; tradingName: string; kind: string; status: string; restaurantPilot?: boolean; restaurantPilotFirstShiftCheckedAt?: string | null }
 interface Integrity { accountsWithDrift: number; netByCurrency: Record<string, number>; unbalancedTransactions: number }
 
 export interface OpsPermissions {
@@ -128,12 +133,13 @@ export function visibleTabsFor(duties: Duty[] | null): OpsTab[] {
 }
 
 /** Operations console: role-scoped controls, merchant overrides, maker-checker, kill switches, custodian trust, and reconciliation. */
-export function OpsConsole() {
-  const [tab, setTab] = useState<OpsTab>("Overview");
+export function OpsConsole({ pilotOnly = false }: { pilotOnly?: boolean } = {}) {
+  const [tab, setTab] = useState<OpsTab>(pilotOnly ? "Onboarding" : "Overview");
   const [me, setMe] = useState<OpsMe | null>(null);
   const [meLoading, setMeLoading] = useState<boolean>(true);
   const [meError, setMeError] = useState<string | null>(null);
-  const switches = useApiQuery<KillSwitchStatus>("/v1/ops/kill-switch/status");
+  const [meReloadKey, setMeReloadKey] = useState(0);
+  const switches = useApiQuery<KillSwitchStatus>(!pilotOnly && me ? "/v1/ops/kill-switch/status" : null);
   const globalFrozen = switches.data?.globalFrozen;
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
   const [promptReq, setPromptReq] = useState<PromptRequest | null>(null);
@@ -147,13 +153,15 @@ export function OpsConsole() {
   const [freezingGlobal, setFreezingGlobal] = useState<boolean>(false);
 
   useEffect(() => {
+    let active = true;
     setMeLoading(true);
     setMeError(null);
     api<OpsMe>("/v1/ops/me")
-      .then((res) => { setMe(res); setMeError(null); })
-      .catch((e) => { setMe(null); setMeError(e instanceof Error ? e.message : String(e)); })
-      .finally(() => setMeLoading(false));
-  }, []);
+      .then((res) => { if (active) { setMe(res); setMeError(null); } })
+      .catch((e) => { if (active) { setMe(null); setMeError(e instanceof Error ? e.message : String(e)); } })
+      .finally(() => { if (active) setMeLoading(false); });
+    return () => { active = false; };
+  }, [meReloadKey]);
 
   function refreshSwitches() {
     setBannerMsg(null);
@@ -192,12 +200,29 @@ export function OpsConsole() {
       <main className="workspace-main">
         {meLoading && (
           <div className="panel" style={{ maxWidth: "480px", margin: "2rem auto", textAlign: "center" }}>
-            <p className="muted" style={{ margin: 0 }}>Loading operator permissions…</p>
+            <p className="muted" role="status" style={{ margin: 0 }}>Loading operator permissions…</p>
           </div>
         )}
-        {meError && <p className="notice error" role="alert">Failed to load operator permissions: {meError}</p>}
+        {meError && (
+          <p className="notice error" role="alert">
+            Failed to load operator permissions: {meError}{" "}
+            <button type="button" className="secondary small" onClick={() => setMeReloadKey((n) => n + 1)}>Retry</button>
+          </p>
+        )}
 
-        {!meLoading && !meError && me && (
+        {!meLoading && !meError && me && pilotOnly && (
+          <section className="workspace-content">
+            <div className="page-header">
+              <div>
+                <span className="tag warn" style={{ marginBottom: "0.35rem" }}>Pilot Onboarding</span>
+                <h1 style={{ marginBottom: "0.15rem" }}>Restaurant pilot onboarding</h1>
+              </div>
+            </div>
+            {can("ONBOARD") ? <Onboarding pilot /> : <p role="alert" className="notice error">You need merchant onboarding access.</p>}
+          </section>
+        )}
+
+        {!meLoading && !meError && me && !pilotOnly && (
           <div className="workspace-shell">
             <aside className="workspace-sidebar" aria-label="Operations navigation">
               <div className="sidebar-context">
@@ -301,11 +326,14 @@ export function OpsConsole() {
                   )}
                   {tab === "Reconciliation" && <Reconciliation />}
                   {tab === "Payment Routes" && (
-                    <PaymentRoutes
-                      canPropose={can("CHANGE_ROUTES")}
-                      canApprove={me.permissions.canApproveMakerChecker ?? false}
-                      me={me.subject}
-                    />
+                    <>
+                      <PaymentRoutes
+                        canPropose={can("CHANGE_ROUTES")}
+                        canApprove={me.permissions.canApproveMakerChecker ?? false}
+                        me={me.subject}
+                      />
+                      <BankLinks />
+                    </>
                   )}
                   {tab === "Settings" && (
                     <PlatformSettings
@@ -405,6 +433,7 @@ function SystemHealth() {
         </button>
       </div>
       {error && <p className="notice error" role="alert">{error}</p>}
+      {loading && rails.length === 0 && <p className="muted" role="status">Loading payment rail health…</p>}
       {!loading && !error && rails.length === 0 && <p>No payment rails registered or recorded.</p>}
       <div className="table-wrap" style={{ margin: 0 }}>
         <table className="grid">
@@ -454,6 +483,7 @@ interface OpenRailTx {
   status: string;
   railReference: string | null;
   failureReason: string | null;
+  lateSuccessNeedsReview?: boolean;
   createdAt: string;
 }
 
@@ -589,10 +619,10 @@ export function Overview({ canManageFinance, canViewTechnical }: { canManageFina
                   <td className="mono small">{tx.reference}</td>
                   <td className="mono small">{tx.msisdn ?? "—"}</td>
                   <td className="num mono">{formatMoney(tx.amount, tx.currency)}</td>
-                  <td><span className={`tag ${tx.status === "unknown" || tx.status === "mismatch" ? "failed" : "pending"}`}>{tx.status}</span></td>
+                  <td><span className={`tag ${tx.status === "unknown" || tx.status === "mismatch" || tx.lateSuccessNeedsReview ? "failed" : "pending"}`}>{tx.lateSuccessNeedsReview ? "Late success review" : tx.status}</span></td>
                   <td className="small muted">
-                    {tx.failureReason ?? "Awaiting customer approval / rail confirmation"}
-                    {tx.status === "mismatch" && canManageFinance && (
+                    {tx.lateSuccessNeedsReview ? "Conflicting late success; do not retry" : tx.failureReason ?? "Awaiting customer approval / rail confirmation"}
+                    {(tx.status === "mismatch" || tx.lateSuccessNeedsReview) && canManageFinance && (
                       <>
                         {" "}
                         <button type="button" className="secondary small" disabled={busy}
@@ -699,32 +729,74 @@ function Exceptions() {
 // -------------------------------------------------------------------------------------------------
 // Onboarding
 // -------------------------------------------------------------------------------------------------
-function Onboarding() {
+export type OnboardingTrack = "all" | "standard" | "pilot";
+
+export function filterOnboardingByTrack<T extends { restaurantPilot?: boolean }>(
+  merchants: T[],
+  track: OnboardingTrack,
+): T[] {
+  if (track === "pilot") return merchants.filter((m) => Boolean(m.restaurantPilot));
+  if (track === "standard") return merchants.filter((m) => !m.restaurantPilot);
+  return merchants;
+}
+
+export function merchantOnboardingPath(status: string, restaurantPilot: boolean): string {
+  const query = new URLSearchParams();
+  if (status !== "all") query.set("status", status);
+  if (restaurantPilot) query.set("restaurantPilot", "true");
+  return `/v1/ops/merchants${query.size ? `?${query}` : ""}`;
+}
+
+function Onboarding({ pilot = false }: { pilot?: boolean }) {
   const askPrompt = useOpsPrompt();
-  const [merchants, setMerchants] = useState<MerchantView[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [filter, setFilter] = useState(pilot ? "pending_review" : "all");
+  const [track, setTrack] = useState<OnboardingTrack>(pilot ? "pilot" : "all");
+  const [kybFor, setKybFor] = useState<string | null>(null);
+  const { data, loading, error: loadError, reload } = useApiQuery<MerchantView[]>(
+    merchantOnboardingPath(filter, pilot || track === "pilot"),
+  );
+  const merchants = filterOnboardingByTrack(data ?? [], pilot ? "pilot" : track);
   const [error, setError] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  const [handoff, setHandoff] = useState<MerchantView | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [unconfirmed, setUnconfirmed] = useState<{ merchant: MerchantView; decision: "approve" | "reject" } | null>(null);
 
-  const load = async () => {
-    setLoading(true);
+  async function confirmSavedReview(attempt: { merchant: MerchantView; decision: "approve" | "reject" }) {
     try {
-      const res = await api<MerchantView[]>("/v1/ops/merchants");
-      setMerchants(res);
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
+      const row = await api<MerchantView>(`/v1/merchants/${attempt.merchant.id}`);
+      if (confirmedPilotReviewStatus(row, attempt.merchant.id)) {
+        setUnconfirmed(null);
+        setError(null);
+        setMsg(confirmedPilotDecision(row, attempt.merchant.id, attempt.decision)
+          ? `Current status for ${row.tradingName}: ${row.status}.`
+          : `The saved status for ${row.tradingName} is ${row.status}, not the decision you requested. No second review was submitted.`);
+        if (row.status === "active") setHandoff(row);
+        reload();
+      } else {
+        setError("The requested decision has not been confirmed. Check the saved status again before taking another action.");
+      }
+    } catch {
+      setError("The saved decision could not be checked. Check the status again; no second review was submitted.");
     }
-  };
+  }
 
-  useEffect(() => { void load(); }, []);
+  async function recheckSavedReview() {
+    if (!unconfirmed || busyId !== null) return;
+    setBusyId(unconfirmed.merchant.id);
+    try { await confirmSavedReview(unconfirmed); } finally { setBusyId(null); }
+  }
 
   async function review(m: MerchantView, decision: "approve" | "reject") {
+    if (unconfirmed || busyId !== null) return;
     let feeBps: number | undefined;
-    if (decision === "approve") {
+    let note = "Reviewed in console";
+    if (m.restaurantPilot) {
+      const reason = await askPrompt(decision === "approve" ? "Review note for restaurant pilot approval" : "Reason for rejecting this restaurant");
+      if (reason === null) return;
+      note = reason.trim();
+      if (!note || note.length > 1000) { setError("Enter a review note of 1 to 1,000 characters."); return; }
+    } else if (decision === "approve") {
       const rawFee = await askPrompt("Agreed fee in basis points (100 = 1%)", m.feeBps == null ? "" : String(m.feeBps));
       if (rawFee === null) return;
       const trimmed = rawFee.trim();
@@ -740,13 +812,40 @@ function Onboarding() {
     }
     setBusyId(m.id);
     setMsg(null);
+    setHandoff(null);
     setError(null);
     try {
       const res = await api<Record<string, unknown>>(`/v1/ops/merchants/${m.id}/review`, {
-        body: { decision, feeBps, note: "Reviewed in console" },
+        body: { decision, feeBps, note },
       });
       setMsg(formatDualControlOutcome(res, `${m.tradingName}: ${decision}`));
-      await load();
+      if (m.restaurantPilot && decision === "approve" && res.status === "active" && res.id === m.id) setHandoff(m);
+      reload();
+    } catch (e) {
+      if (m.restaurantPilot && uncertainPilotReview(e)) {
+        const attempt = { merchant: m, decision };
+        setUnconfirmed(attempt);
+        await confirmSavedReview(attempt);
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function recordFirstShift(m: MerchantView) {
+    const raw = await askPrompt("After checking a waiter order, kitchen ticket, cashier receipt and closeout, enter a short test-shift note.");
+    if (raw === null) return;
+    const note = raw.trim();
+    if (!note || note.length > 1000) { setError("Enter a test-shift note of 1 to 1,000 characters."); return; }
+    setBusyId(m.id);
+    setError(null);
+    setMsg(null);
+    try {
+      const saved = await api<MerchantView>(`/v1/ops/merchants/${m.id}/restaurant-pilot/first-shift`, { body: { note } });
+      if (saved.id === m.id && saved.restaurantPilotFirstShiftCheckedAt) setMsg(`First test shift checked for ${m.tradingName}.`);
+      reload();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -756,31 +855,84 @@ function Onboarding() {
 
   return (
     <>
+      {!pilot && (
+        <p className="small muted">
+          Standard merchants require an accepted KYB file and agreed fee schedule. Restaurant pilot applications use direct pay (no ELEPAY custody) and track a first test shift.{" "}
+          <a href="/ops/restaurant-pilot">Open dedicated restaurant pilot queue</a>
+        </p>
+      )}
+      {pilot && <div className="panel">
+        <label>Restaurant application link
+          <input readOnly value={new URL(RESTAURANT_APPLY_PATH, window.location.origin).href} onFocus={(e) => e.target.select()} />
+        </label>
+        <p>Send this link to the restaurant owner. The owner signs in and submits the application. Approving the application does not enable ELEPAY-held payments.</p>
+      </div>}
+      <div className="flex-row" style={{ flexWrap: "wrap", gap: "0.75rem", alignItems: "end" }}>
+        {!pilot && (
+          <label>Onboarding track
+            <select value={track} disabled={busyId !== null} onChange={(e) => { setTrack(e.target.value as OnboardingTrack); setError(null); setMsg(null); setHandoff(null); }}>
+              <option value="all">All tracks</option>
+              <option value="standard">Standard merchants (KYB)</option>
+              <option value="pilot">Restaurant pilot (direct pay)</option>
+            </select>
+          </label>
+        )}
+        <label>Application status
+          <select value={filter} disabled={busyId !== null} onChange={(e) => { setFilter(e.target.value); setError(null); setMsg(null); setHandoff(null); }}>
+            <option value="pending_review">Pending review</option>
+            {pilot && <option value="active">Approved</option>}
+            <option value="all">Recent merchants, all statuses</option>
+          </select>
+        </label>
+        <button type="button" className="secondary small" disabled={loading || busyId !== null} onClick={reload}>Refresh applications</button>
+      </div>
+      {loadError && <p className="notice error" role="alert">Could not load applications. {loadError}</p>}
+      {handoff && <div className="panel"><p>{handoff.tradingName} is approved. Share this link with the owner to finish setup.</p>
+        <label>Owner setup link<input readOnly value={new URL(restaurantSetupPath(handoff.id), window.location.origin).href}
+          onFocus={(e) => e.target.select()} /></label></div>}
       {error && <p className="notice error" role="alert">{error}</p>}
+      {unconfirmed && <p role="status">
+        Review status is unconfirmed for {unconfirmed.merchant.tradingName}.{" "}
+        <button type="button" className="small secondary" disabled={busyId !== null} onClick={() => void recheckSavedReview()}>Check saved review</button>
+      </p>}
       {msg && <p className="notice ok">{msg}</p>}
-      {loading && merchants.length === 0 && <p className="muted">Loading merchants…</p>}
+      {loading && merchants.length === 0 && <p className="muted" role="status">Loading merchants…</p>}
+      {kybFor && <KybReviewPanel key={kybFor} merchantId={kybFor} onClose={() => setKybFor(null)} />}
       <div className="table-wrap">
         <table className="grid">
-          <thead><tr><th>Trading name</th><th>Legal name</th><th>Type</th><th>Status</th><th /></tr></thead>
+          <thead><tr><th>Trading name</th><th>Legal name</th><th>Track</th><th>Status</th><th /></tr></thead>
           <tbody>
             {merchants.map((m) => {
-              const canReview = m.status === "pending_review";
+              const canReview = m.status === "pending_review" && !unconfirmed;
               const busy = busyId === m.id;
               return (
                 <tr key={m.id}>
                   <td><strong>{m.tradingName}</strong></td>
                   <td className="muted">{m.legalName}</td>
-                  <td>{m.kind}</td>
+                  <td>
+                    {m.restaurantPilot
+                      ? <span className="tag info">Restaurant pilot</span>
+                      : <span className="tag">{m.kind === "marketplace" ? "Marketplace · KYB" : `Standard · ${m.kind}`}</span>}
+                  </td>
                   <td><span className={`tag ${m.status === "active" ? "active" : m.status === "pending_review" ? "pending" : "failed"}`}>{m.status}</span></td>
                   <td className="num" style={{ whiteSpace: "nowrap" }}>
-                    <button className="small" disabled={!canReview || busy} onClick={() => void review(m, "approve")}>Approve</button>
-                    <button className="small secondary" disabled={!canReview || busy} onClick={() => void review(m, "reject")}>Reject</button>
+                    {m.restaurantPilot && m.status === "active" && <>
+                      <button type="button" className="small secondary" onClick={() => setHandoff(m)}>Show owner setup link</button>{" "}
+                      {m.restaurantPilotFirstShiftCheckedAt
+                        ? <span className="tag active">First test shift checked</span>
+                        : <button type="button" className="small secondary" disabled={busyId !== null}
+                            onClick={() => void recordFirstShift(m)}>Record first test shift</button>}
+                    </>}
+                    {m.status === "pending_review" && <button type="button" className="small secondary"
+                      onClick={() => setKybFor(kybFor === m.id ? null : m.id)}>{kybFor === m.id ? "Hide KYB" : "KYB file"}</button>}{" "}
+                    <button className="small" disabled={!canReview || busy || busyId !== null} onClick={() => void review(m, "approve")}>Approve</button>
+                    <button className="small secondary" disabled={!canReview || busy || busyId !== null} onClick={() => void review(m, "reject")}>Reject</button>
                   </td>
                 </tr>
               );
             })}
-            {!loading && !error && merchants.length === 0 && (
-              <tr><td colSpan={5} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>No merchants found for onboarding review.</td></tr>
+            {!loading && !loadError && merchants.length === 0 && (
+              <tr><td colSpan={5} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>No applications match this view.</td></tr>
             )}
           </tbody>
         </table>
@@ -889,113 +1041,149 @@ export function formatDualControlOutcome(res: unknown, completedMessage: string)
 // -------------------------------------------------------------------------------------------------
 // Disputes
 // -------------------------------------------------------------------------------------------------
-function Disputes({ canOpen, canResolve }: { canOpen: boolean; canResolve: boolean }) {
-  const [rows, setRows] = useState<Record<string, string | number>[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+type DisputeOutcome = "merchant_won" | "customer_won";
+
+export async function submitDisputeDecision(id: string, outcome: DisputeOutcome, refresh: () => void) {
+  try {
+    const result = await api<{ id?: string; status?: string; code?: string }>(`/v1/ops/disputes/${id}/resolve`, {
+      body: { outcome, note: "Resolved in console" },
+    });
+    if (result?.code !== "pending_approval" && (result?.id !== id || result.status !== outcome)) {
+      throw new Error("The server did not confirm the selected outcome.");
+    }
+    return formatDualControlOutcome(result, "Dispute resolved");
+  } finally {
+    // A lost response may follow a committed decision or approval proposal. Refresh before another decision.
+    refresh();
+  }
+}
+
+export function Disputes({ canOpen, canResolve }: { canOpen: boolean; canResolve: boolean }) {
+  const { data, loading, error: listError, reload } = useApiQuery<Record<string, string | number>[]>("/v1/ops/disputes");
+  const rows = data ?? [];
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [resolving, setResolving] = useState(false);
+  const resolutionInFlight = useRef(false);
   const [opening, setOpening] = useState<boolean>(false);
   const [submittingOpen, setSubmittingOpen] = useState<boolean>(false);
+  const openInFlight = useRef(false);
+  const [pendingOpen, setPendingOpen] = useState<{
+    key: string;
+    body: { checkout: string; line: number; amount: number; reason: string; caseReference: string | null };
+  } | null>(null);
   const [form, setForm] = useState({ checkout: "", line: "0", amount: "", reason: "", caseReference: "" });
-
-  const load = async () => {
-    setLoading(true);
-    try {
-      const res = await api<Record<string, string | number>[]>("/v1/ops/disputes");
-      setRows(res);
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => { void load(); }, []);
 
   async function openDispute(e: React.FormEvent) {
     e.preventDefault();
+    if (openInFlight.current) return;
     setMsg(null);
     setError(null);
     const amount = parseMoney(form.amount);
     const line = Number(form.line);
-    if (!form.checkout.trim() || !amount || amount <= 0 || !/^\d+$/.test(form.line.trim()) || line > 2147483647 || !form.reason.trim()) {
+    if (!pendingOpen && (!form.checkout.trim() || !amount || amount <= 0 || !/^\d+$/.test(form.line.trim()) || line > 2147483647 || !form.reason.trim())) {
       setError(`Enter a checkout reference, non-negative allocation line, valid ${appConfig.defaultCurrencySymbol} amount, and reason.`);
       return;
     }
+    const submission = pendingOpen ?? {
+      key: newKey(),
+      body: {
+        checkout: form.checkout.trim(),
+        line,
+        amount: amount!,
+        reason: form.reason.trim(),
+        caseReference: form.caseReference.trim() || null,
+      },
+    };
+    openInFlight.current = true;
+    setPendingOpen(submission);
     setSubmittingOpen(true);
     try {
-      await api("/v1/ops/disputes", {
-        body: {
-          checkout: form.checkout.trim(),
-          line,
-          amount,
-          reason: form.reason.trim(),
-          caseReference: form.caseReference.trim() || null,
-        },
+      const dispute = await api<{ id?: string; status?: string }>("/v1/ops/disputes", {
+        body: submission.body,
+        idempotencyKey: submission.key,
       });
+      if (!dispute?.id || !dispute.status) throw new Error("The server did not confirm the dispute.");
+      setPendingOpen(null);
       setForm({ checkout: "", line: "0", amount: "", reason: "", caseReference: "" });
       setOpening(false);
-      setMsg("Dispute opened and merchant reserve held.");
-      await load();
+      setMsg(dispute.status === "open"
+        ? "Dispute opened and merchant reserve held."
+        : "Dispute submission confirmed. This case is no longer open.");
+      reload();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      if (err instanceof ApiError && (
+        (err.status === 400 && err.code === "validation_failed")
+        || (err.status === 404 && err.code === "not_found")
+        || (err.status === 409 && ["not_paid", "dispute_exceeds_allocation", "dispute_already_open", "insufficient_funds"].includes(err.code))
+      )) {
+        setPendingOpen(null);
+        setError(message);
+      } else {
+        setError(`Dispute submission not confirmed. Retry this submission in the open form; do not open a new case for it. ${message}`);
+        reload();
+      }
     } finally {
+      openInFlight.current = false;
       setSubmittingOpen(false);
     }
   }
 
-  async function resolve(id: string, outcome: string) {
-    setBusyId(id);
+  async function resolve(id: string, outcome: DisputeOutcome) {
+    if (resolutionInFlight.current || loading || listError) return;
+    resolutionInFlight.current = true;
+    setResolving(true);
     setMsg(null);
     setError(null);
     try {
-      const res = await api<Record<string, unknown>>(`/v1/ops/disputes/${id}/resolve`, {
-        body: { outcome, note: "Resolved in console" },
-      });
-      setMsg(formatDualControlOutcome(res, "Dispute resolved"));
-      await load();
+      setMsg(await submitDisputeDecision(id, outcome, reload));
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(`Decision not confirmed. Check the refreshed queue and Maker-Checker before retrying. ${e instanceof Error ? e.message : String(e)}`);
     } finally {
-      setBusyId(null);
+      resolutionInFlight.current = false;
+      setResolving(false);
     }
   }
 
   return (
     <>
       <div className="flex-between" style={{ marginBottom: "0.75rem" }}>
-        <span className="small muted">{!loading && !error ? `${rows.length} open dispute${rows.length === 1 ? "" : "s"}` : "Disputes"}</span>
-        {canOpen && (
-          <button type="button" className="small" onClick={() => setOpening(!opening)}>
-            {opening ? "Close Form" : "+ Open Dispute"}
-          </button>
-        )}
+        <span className="small muted">{!loading && !listError ? `${rows.length} open dispute${rows.length === 1 ? "" : "s"} shown` : "Disputes"}</span>
+        <div className="btn-row">
+          <button type="button" className="small secondary" disabled={loading || submittingOpen || resolving} onClick={reload}>Refresh disputes</button>
+          {canOpen && (
+            <button type="button" className="small" disabled={pendingOpen !== null} onClick={() => setOpening(!opening)}>
+              {opening ? "Close Form" : "+ Open Dispute"}
+            </button>
+          )}
+        </div>
       </div>
       {canOpen && opening && (
         <form className="panel" style={{ marginBottom: "1rem" }} onSubmit={(e) => void openDispute(e)}>
           <h4 style={{ marginTop: 0 }}>Open Chargeback / Dispute</h4>
-          <div className="grid-2">
-            <label>Checkout Reference<input className="mono" value={form.checkout} onChange={(e) => setForm({ ...form, checkout: e.target.value })} placeholder="chk_..." required /></label>
-            <label>Allocation Line #<input inputMode="numeric" value={form.line} onChange={(e) => setForm({ ...form, line: e.target.value })} required /></label>
-            <label>Disputed Amount ({appConfig.defaultCurrencySymbol})<input className="mono" inputMode="decimal" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} placeholder="50.00" required /></label>
-            <label>Provider Case Ref (optional)<input className="mono" value={form.caseReference} maxLength={100} onChange={(e) => setForm({ ...form, caseReference: e.target.value })} placeholder="CASE-001" /></label>
-          </div>
-          <label>Reason<input value={form.reason} maxLength={500} onChange={(e) => setForm({ ...form, reason: e.target.value })} placeholder="Customer reported unauthorized debit or non-delivery" required /></label>
-          <button type="submit" disabled={submittingOpen}>{submittingOpen ? "Opening…" : "Open Dispute"}</button>
+          <fieldset disabled={pendingOpen !== null} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+            <div className="grid-2">
+              <label>Checkout Reference<input className="mono" value={form.checkout} onChange={(e) => setForm({ ...form, checkout: e.target.value })} placeholder="chk_..." required /></label>
+              <label>Allocation Line #<input inputMode="numeric" value={form.line} onChange={(e) => setForm({ ...form, line: e.target.value })} required /></label>
+              <label>Disputed Amount ({appConfig.defaultCurrencySymbol})<input className="mono" inputMode="decimal" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} placeholder="50.00" required /></label>
+              <label>Provider Case Ref (optional)<input className="mono" value={form.caseReference} maxLength={100} onChange={(e) => setForm({ ...form, caseReference: e.target.value })} placeholder="CASE-001" /></label>
+            </div>
+            <label>Reason<input value={form.reason} maxLength={500} onChange={(e) => setForm({ ...form, reason: e.target.value })} placeholder="Customer reported unauthorized debit or non-delivery" required /></label>
+          </fieldset>
+          <button type="submit" disabled={submittingOpen}>{submittingOpen ? "Submitting…" : pendingOpen ? "Retry same dispute" : "Open Dispute"}</button>
         </form>
       )}
       {error && <p className="notice error" role="alert">{error}</p>}
       {msg && <p className="notice ok">{msg}</p>}
-      {loading && rows.length === 0 && <p className="muted">Loading disputes…</p>}
+      {listError && <p className="notice error" role="alert">Dispute queue unavailable: {listError}</p>}
+      {loading && <p className="muted" role="status">Loading disputes…</p>}
       <div className="table-wrap">
         <table className="grid">
           <thead><tr><th>Checkout</th><th>Merchant</th><th className="num">Amount</th><th>Reason</th><th /></tr></thead>
           <tbody>
             {rows.map((d) => {
               const id = String(d.id);
-              const busy = busyId === id;
               return (
                 <tr key={id}>
                   <td className="mono small">{d.checkout} #{d.line}</td>
@@ -1005,8 +1193,8 @@ function Disputes({ canOpen, canResolve }: { canOpen: boolean; canResolve: boole
                   <td className="num" style={{ whiteSpace: "nowrap" }}>
                     {canResolve ? (
                       <>
-                        <button className="small" disabled={busy} onClick={() => void resolve(id, "merchant_won")}>Merchant won</button>
-                        <button className="small secondary" disabled={busy} onClick={() => void resolve(id, "customer_won")}>Customer won</button>
+                        <button className="small" disabled={resolving} onClick={() => void resolve(id, "merchant_won")}>Merchant won</button>
+                        <button className="small secondary" disabled={resolving} onClick={() => void resolve(id, "customer_won")}>Customer won</button>
                       </>
                     ) : (
                       <span className="small muted">Finance required</span>
@@ -1015,51 +1203,8 @@ function Disputes({ canOpen, canResolve }: { canOpen: boolean; canResolve: boole
                 </tr>
               );
             })}
-            {!loading && !error && rows.length === 0 && (
+            {!loading && !listError && rows.length === 0 && (
               <tr><td colSpan={5} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>No open disputes.</td></tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-    </>
-  );
-}
-
-// -------------------------------------------------------------------------------------------------
-// Reconciliation
-// -------------------------------------------------------------------------------------------------
-function Reconciliation() {
-  const [runs, setRuns] = useState<Record<string, string>[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    setLoading(true);
-    api<Record<string, string>[]>("/v1/ops/reconciliation/runs")
-      .then((res) => { setRuns(res); setError(null); })
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)))
-      .finally(() => setLoading(false));
-  }, []);
-
-  return (
-    <>
-      {error && <p className="notice error" role="alert">{error}</p>}
-      {loading && runs.length === 0 && <p className="muted">Loading reconciliation runs…</p>}
-      <div className="table-wrap">
-        <table className="grid">
-          <thead><tr><th>Source</th><th>Period</th><th>Summary</th><th>By</th><th>When</th></tr></thead>
-          <tbody>
-            {runs.map((r) => (
-              <tr key={r.id}>
-                <td><strong>{r.rail}</strong></td>
-                <td className="mono small">{r.period}</td>
-                <td className="mono small">{r.summary}</td>
-                <td>{r.imported_by}</td>
-                <td className="small muted">{new Date(r.created_at).toLocaleString()}</td>
-              </tr>
-            ))}
-            {!loading && !error && runs.length === 0 && (
-              <tr><td colSpan={5} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>No reconciliation runs found.</td></tr>
             )}
           </tbody>
         </table>
@@ -1103,6 +1248,8 @@ export const ACTION_LABELS: Record<string, string> = {
   VELOCITY_CEILING_CHANGE: "Velocity Ceiling Change",
   PHONE_CHANGE: "Phone Number Change or PIN Reset",
   REVENUE_SWEEP: "Platform Earned-Revenue Sweep",
+  REVENUE_SWEEP_RECONCILE: "Revenue Sweep Mismatch Resolution",
+  CUSTOMER_UNFREEZE: "Customer Wallet Unfreeze or Reopen",
   OPERATING_ACCOUNT_REGISTER: "Operating Bank Account Registration",
   KYC_TIER_CHANGE: "Customer KYC Tier Change",
   PLATFORM_SETTING_CHANGE: "Business Setting Change",
@@ -1148,18 +1295,20 @@ function MakerChecker({ canApprove, canApproveSupport, onReviewed }: { canApprov
   return (
     <div>
       <div className="panel" style={{ padding: "0.85rem 1rem", marginBottom: "0.85rem" }}>
-        <div className="flex-between">
+        <div className="flex-between" style={{ flexWrap: "wrap", gap: "0.65rem" }}>
           <div>
             <strong style={{ fontSize: "0.92rem" }}>Dual-Control Approval Queue</strong>
             <div className="small muted">Sensitive actions require a second independent ops_admin approval.</div>
           </div>
-          <button className="small secondary" type="button" disabled={queue.loading || busyId !== null} onClick={queue.reload}>Refresh</button>
-          <select aria-label="Filter proposal status" value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setError(null); setMsg(null); }} style={{ width: "auto", margin: 0 }}>
-            <option value="PENDING">Pending</option>
-            <option value="APPROVED">Approved</option>
-            <option value="REJECTED">Rejected</option>
-            <option value="ALL">All</option>
-          </select>
+          <div className="flex-row" style={{ gap: "0.5rem", alignItems: "center" }}>
+            <button className="small secondary" type="button" disabled={queue.loading || busyId !== null} onClick={queue.reload}>Refresh</button>
+            <select aria-label="Filter proposal status" value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setError(null); setMsg(null); }} style={{ width: "auto", margin: 0 }}>
+              <option value="PENDING">Pending</option>
+              <option value="APPROVED">Approved</option>
+              <option value="REJECTED">Rejected</option>
+              <option value="ALL">All</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -1187,7 +1336,7 @@ function MakerChecker({ canApprove, canApproveSupport, onReviewed }: { canApprov
                 <td className="mono small">
                   {p.resourceType}:{p.resourceId}
                   {p.actionType === "PHONE_CHANGE" && p.payload && (
-                    <div><strong>{p.payload.resetUssdPin ? "Reset USSD PIN" : `New number ${String(p.payload.phone)}`}</strong></div>
+                    <div><strong>{p.payload.resetUssdPin === true ? "Reset USSD PIN" : `New number ${String(p.payload.phone)}`}</strong></div>
                   )}
                   {p.actionType === "PAYMENT_ROUTE_CHANGE" && p.payload && <div><strong>{describeRoute(p.payload)}</strong></div>}
                 </td>
@@ -1468,8 +1617,8 @@ function KillSwitches({ status, loading, refresh }: {
             <section className="panel" style={{ marginTop: "1rem" }}>
               <h4>Not in this launch</h4>
               <p className="small muted">
-                These are not part of the launch build, so they cannot be turned on here. Bringing them in needs a
-                release with ELEPAY_DORMANT_MODULES_ENABLED=true and, for lending, a Bank of Ghana digital credit licence.
+                These are not enabled in this deployment, so they cannot be turned on here. Enabling them requires a
+                new deployment configured for optional modules and, for lending, a Bank of Ghana digital credit licence.
               </p>
               <ul className="small">
                 {grouped.notInBuild.map((row) => <li key={row.key}><strong>{row.label}</strong> — {row.description}</li>)}
@@ -1657,11 +1806,13 @@ function PlatformRevenueSweepPanel({ canManageFinance, onSwept }: { canManageFin
   const [accountId, setAccountId] = useState("");
   const [amount, setAmount] = useState("");
   const [reason, setReason] = useState("ELEPAY earned revenue sweep");
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
   const load = async () => {
+    setLoading(true);
     try {
       const [p, a, s] = await Promise.all([
         api<RevenueSweepPreview>(`/v1/ops/revenue-sweeps/preview?currency=${encodeURIComponent(appConfig.defaultCurrency)}`),
@@ -1680,6 +1831,8 @@ function PlatformRevenueSweepPanel({ canManageFinance, onSwept }: { canManageFin
       setAccountId("");
       setSweeps([]);
       setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -1725,9 +1878,15 @@ function PlatformRevenueSweepPanel({ canManageFinance, onSwept }: { canManageFin
 
   return (
     <section className="panel" style={{ marginTop: "1rem" }}>
-      <h3>Platform Earned-Revenue Sweep (Custodian &rarr; Operating Bank)</h3>
+      <div className="flex-between">
+        <h3 style={{ margin: 0 }}>Platform Earned-Revenue Sweep (Custodian &rarr; Operating Bank)</h3>
+        <button type="button" className="secondary small" disabled={loading || busy} onClick={() => void load()}>
+          {loading ? "Loading…" : "Refresh"}
+        </button>
+      </div>
       {msg && <p className="notice ok">{msg}</p>}
       {err && <p className="notice error" role="alert">{err}</p>}
+      {loading && !preview && !err && <p className="muted" role="status">Loading revenue sweep preview…</p>}
       {preview && (
         <dl className="ops-dl-grid">
           <div className="ops-dl-item">
@@ -2200,7 +2359,10 @@ function MerchantControls({ perms, canSeeMoney = false, isOpsAdmin = false, isMa
             <div>
               <h3 style={{ margin: 0 }}>{selected.merchant.trading_name}</h3>
               <p className="small muted" style={{ margin: "0.15rem 0 0" }}>
-                {selected.merchant.legal_name} · Status: <strong>{selected.merchant.status}</strong>
+                {selected.merchant.legal_name} · Status: <strong>{selected.merchant.status}</strong> ·{" "}
+                <span className={`tag ${selected.merchant.kind === "marketplace" ? "info" : ""}`}>
+                  {selected.merchant.kind === "marketplace" ? "Marketplace" : `Standard · ${selected.merchant.kind ?? "merchant"}`}
+                </span>
               </p>
             </div>
             <div className="flex-row">

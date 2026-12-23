@@ -46,8 +46,10 @@ public class LoanPrudentialStagingService {
 
         public static PrudentialStage fromDpd(int dpd) {
             if (dpd <= 30) return STAGE_1_PERFORMING;
-            if (dpd <= 90) return STAGE_2_UNDERPERFORMING;
-            return STAGE_3_NON_PERFORMING;
+            if (dpd <= 60) return STAGE_2_OLEM;
+            if (dpd <= 90) return STAGE_3_SUBSTANDARD;
+            if (dpd <= 180) return STAGE_3_DOUBTFUL;
+            return STAGE_3_LOSS;
         }
     }
 

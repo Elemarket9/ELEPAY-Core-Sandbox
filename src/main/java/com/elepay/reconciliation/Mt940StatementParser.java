@@ -29,9 +29,9 @@ public class Mt940StatementParser {
             .appendPattern("MMdd").toFormatter(Locale.ROOT)
             .withResolverStyle(java.time.format.ResolverStyle.STRICT);
 
-    // Pattern for Field 61: :61:YYMMDD[MMDD]D/C[funds_code]AmountN[trans_type]Reference[//BankReference]
+    // Pattern for Field 61: :61:YYMMDD[MMDD]D/C[funds_code]Amount(N|F|S)[trans_type]Reference[//BankReference]
     private static final Pattern FIELD_61_PATTERN = Pattern.compile(
-            "^(\\d{6})(\\d{4})?(C|D|RC|RD)([A-Z])?([0-9,.]+)(?:N|F)([A-Z0-9]{3})([^/\\n\\r]+)?(?://([\\S]+))?",
+            "^(\\d{6})(\\d{4})?(C|D|RC|RD)([A-Z])?([0-9,.]+)(?:N|F|S)([A-Z0-9]{3})([^/\\n\\r]+)?(?://([\\S]+))?",
             Pattern.CASE_INSENSITIVE
     );
 
@@ -234,6 +234,15 @@ public class Mt940StatementParser {
         );
     }
 
+    private static boolean isBlank(String v) { return v == null || v.isBlank(); }
+
+    /** Credit adds and debit subtracts; a reversal of a credit (RC) subtracts and a reversal of a debit (RD) adds. */
+    static long signed(StatementLine line) {
+        String mark = line.debitCreditMark() == null ? "" : line.debitCreditMark().toUpperCase();
+        boolean credit = mark.startsWith("RD") || (!mark.startsWith("RC") && mark.startsWith("C"));
+        return credit ? line.amountPesewas() : -line.amountPesewas();
+    }
+
     @Transactional
     public BatchIngestionResult ingestStatement(String bankCode, String mt940Content) {
         ParsedStatement parsed = parse(mt940Content);
@@ -245,6 +254,22 @@ public class Mt940StatementParser {
                 throw ApiException.badRequest("malformed_statement_line",
                         "Malformed :61: statement line at line " + line.lineNumber());
             }
+        }
+
+        // A statement is only evidence if it is complete and balances: reference, account, opening and closing balance
+        // tags, and opening + credits - debits = closing. Without this, any text would be stored as an ingested batch.
+        if (isBlank(parsed.transactionReference()) || isBlank(parsed.accountNumber()) || isBlank(parsed.currency())
+                || parsed.statementDate() == null
+                || !(mt940Content.contains(":60F:") || mt940Content.contains(":60M:"))
+                || !(mt940Content.contains(":62F:") || mt940Content.contains(":62M:"))) {
+            throw ApiException.badRequest("incomplete_statement",
+                    "The statement needs :20: reference, :25: account, :60F: opening and :62F: closing balance fields");
+        }
+        long running = parsed.openingBalancePesewas();
+        for (StatementLine line : parsed.lines()) running = Math.addExact(running, signed(line));
+        if (running != parsed.closingBalancePesewas()) {
+            throw ApiException.badRequest("statement_does_not_balance",
+                    "Opening balance plus the statement lines does not equal the closing balance");
         }
 
         // Duplicate statement ingestion protection (SHA-256 or natural statement key)

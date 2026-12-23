@@ -1,10 +1,13 @@
 package com.elepay.merchanttools.pos;
 
 import com.elepay.common.ApiException;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.elepay.common.Idempotency;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -17,11 +20,14 @@ public class PosOfflineSyncService {
     private final JdbcClient db;
     private final PosOrderService orderService;
     private final PosVoidDiscountService voidDiscountService;
+    private final com.elepay.common.OpsQueue ops;
 
-    public PosOfflineSyncService(JdbcClient db, PosOrderService orderService, PosVoidDiscountService voidDiscountService) {
+    public PosOfflineSyncService(JdbcClient db, PosOrderService orderService, PosVoidDiscountService voidDiscountService,
+                                 com.elepay.common.OpsQueue ops) {
         this.db = db;
         this.orderService = orderService;
         this.voidDiscountService = voidDiscountService;
+        this.ops = ops;
     }
 
     public record OfflineSyncLog(
@@ -54,8 +60,19 @@ public class PosOfflineSyncService {
             String conflictStrategy, // ACCEPT_LOCAL_FORCE, SERVER_ADJUSTED, REJECT_FLAGGED
             String discountReason,
             String managerBadgeNumber,
-            String managerPin
+            String managerPin,
+            @JsonProperty(access = JsonProperty.Access.WRITE_ONLY) Long tillSaleEpochMillis
     ) {
+        public OfflineOrderPayload(String offlineTxId, String idempotencyKey, UUID merchantId, UUID branchId,
+                UUID terminalId, UUID cashierId, UUID customerId, List<PosOrderService.OrderItemInput> items,
+                long discountPesewas, long taxPesewas, long tipPesewas, long totalPesewas,
+                List<OfflinePayment> payments, String conflictStrategy, String discountReason,
+                String managerBadgeNumber, String managerPin) {
+            this(offlineTxId, idempotencyKey, merchantId, branchId, terminalId, cashierId, customerId, items,
+                    discountPesewas, taxPesewas, tipPesewas, totalPesewas, payments, conflictStrategy,
+                    discountReason, managerBadgeNumber, managerPin, null);
+        }
+
         public OfflineOrderPayload(
                 String offlineTxId,
                 String idempotencyKey,
@@ -118,7 +135,14 @@ public class PosOfflineSyncService {
     }
 
     static String computePayloadHash(OfflineOrderPayload payload) {
+        // Receipt metadata must not change the identity of an already-queued or posted sale.
+        // The write-only receipt field is excluded from canonical serialization.
         return Idempotency.hash(payload);
+    }
+
+    static OffsetDateTime receiptSaleTime(Long epochMillis, Instant now) {
+        if (epochMillis == null || epochMillis <= 0 || epochMillis > now.toEpochMilli()) return null;
+        return Instant.ofEpochMilli(epochMillis).atOffset(ZoneOffset.UTC);
     }
 
     @Transactional
@@ -255,7 +279,9 @@ public class PosOfflineSyncService {
                 || payload.items().stream().anyMatch(i -> i.discountPesewas() > 0);
         if (hasDiscount) {
             String actor = "offline-sync:" + payload.terminalId();
-            voidDiscountService.validateAndLogInitialDiscounts(
+            // The cash has already changed hands: record the sale and ask a manager to review the discount,
+            // instead of rejecting it and leaving money in the drawer that no sale explains.
+            String discountProblem = voidDiscountService.logOfflineDiscounts(
                     order,
                     payload.discountPesewas(),
                     payload.items(),
@@ -264,6 +290,23 @@ public class PosOfflineSyncService {
                     payload.managerPin(),
                     actor
             );
+            if (discountProblem != null) {
+                String note = "Offline discount needs manager review (" + discountProblem + ")";
+                conflictReason = conflictReason == null ? note : conflictReason + ". " + note;
+                syncStatus = "CONFLICT_RESOLVED";
+                if ("NONE".equals(resolutionApplied)) resolutionApplied = "DISCOUNT_REVIEW";
+                ops.raise("pos_offline_discount_review", "medium", "pos_order:" + order.id(), java.util.Map.of(
+                        "merchantId", payload.merchantId().toString(), "terminalId", String.valueOf(payload.terminalId()),
+                        "offlineTxId", payload.offlineTxId(), "problem", discountProblem));
+            }
+        }
+
+        // Save only on the initial accepted sale, before automatic receipt generation.
+        // This clock value is display metadata, never the ledger or business-day timestamp.
+        OffsetDateTime tillSaleAt = receiptSaleTime(payload.tillSaleEpochMillis(), Instant.now());
+        if (tillSaleAt != null) {
+            db.sql("UPDATE pos_order SET offline_till_sale_at = :at WHERE id = :id")
+                    .param("at", tillSaleAt).param("id", order.id()).update();
         }
 
         // 4. Apply payments (offline sync is strictly CASH-only; external tenders cannot fabricate OFFLINE: refs).

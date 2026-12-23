@@ -1,4 +1,5 @@
 import { ApiError, type ElepayClient } from "./api";
+import { getMobileConfig } from "./config";
 
 /** Whether ELEPAY may collect and hold this merchant's funds (licensed) or only records its sales. */
 export type CustodyMode = "NON_CUSTODIAL" | "CUSTODIAL";
@@ -14,19 +15,37 @@ export async function fetchCustodyMode(client: ElepayClient, merchantId: string)
     );
     return o.custodyMode === "CUSTODIAL" ? "CUSTODIAL" : "NON_CUSTODIAL";
   } catch (error) {
-    return error instanceof ApiError && error.status === 404 ? "CUSTODIAL" : "NON_CUSTODIAL";
+    if (error instanceof ApiError && error.status === 404) return "CUSTODIAL";
+    throw error;
   }
 }
 
-/** Today's business date in Africa/Accra (UTC+0, no daylight saving) as YYYY-MM-DD. */
-export function accraToday(now: Date = new Date()): string {
-  return now.toISOString().slice(0, 10);
+function formatBusinessDate(date: Date): string {
+  const timeZone = getMobileConfig().timeZone;
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
 }
 
+/** Today's business date in the configured time zone (default Africa/Accra) as YYYY-MM-DD. */
+export function accraToday(now: Date = new Date()): string {
+  return formatBusinessDate(now);
+}
+
+/** Returns the YYYY-MM-DD business date N days before `now` in the configured time zone. */
 export function accraDaysAgo(days: number, now: Date = new Date()): string {
-  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-  d.setUTCDate(d.getUTCDate() - days);
-  return d.toISOString().slice(0, 10);
+  const today = accraToday(now);
+  const [y, m, d] = today.split("-").map(Number);
+  const shifted = new Date(Date.UTC(y, m - 1, d));
+  shifted.setUTCDate(shifted.getUTCDate() - days);
+  return shifted.toISOString().slice(0, 10);
 }
 
 export const TENDER_LABELS: Record<string, string> = {
@@ -65,6 +84,8 @@ export interface ReconciliationLine {
   referencedCount: number;
   declaredPesewas: number;
   variancePesewas: number;
+  /** What the till records show for this payment type now. */
+  recordedNowPesewas: number;
 }
 
 export interface Reconciliation {
@@ -80,6 +101,74 @@ export interface Reconciliation {
   notes: string | null;
   submittedBy: string;
   lines: ReconciliationLine[];
+  recordedNowTotalPesewas: number;
+  /** A sale, void, refund or synced offline sale for this day landed after it was signed off. */
+  changedSinceSignOff: boolean;
+}
+
+export interface ReconciliationPreviewTender {
+  tenderType: string;
+  settlementChannel: string;
+  recordedPesewas: number;
+  recordedCount: number;
+  referencedCount: number;
+}
+
+export interface ReconciliationPreview {
+  merchantId: string;
+  branchId: string | null;
+  businessDate: string;
+  tenders: ReconciliationPreviewTender[];
+  recordedTotalPesewas: number;
+}
+
+export type RecordedTenderMap = Record<string, { amount: number; count: number }>;
+
+export function recordedFromReconciliationPreview(
+  preview: Pick<ReconciliationPreview, "tenders">,
+): RecordedTenderMap {
+  const next: RecordedTenderMap = {};
+  for (const t of preview.tenders) {
+    next[t.tenderType] = { amount: t.recordedPesewas, count: t.recordedCount };
+  }
+  return next;
+}
+
+export function resolveReconciliationPreviewLoad(
+  outcome: { ok: true; preview: Pick<ReconciliationPreview, "tenders"> } | { ok: false },
+): RecordedTenderMap | null {
+  return outcome.ok ? recordedFromReconciliationPreview(outcome.preview) : null;
+}
+
+export function canSaveReconciliation(
+  recorded: RecordedTenderMap | null,
+  busy: boolean,
+  refreshing: boolean,
+): boolean {
+  return recorded !== null && !busy && !refreshing;
+}
+
+export function visibleDeclarableTenders(
+  recorded: RecordedTenderMap | null,
+  declared: Record<string, string>,
+): DeclarableTender[] {
+  return DECLARABLE_TENDERS.filter(
+    (t) =>
+      t === "CASH" ||
+      t === "EXTERNAL_MOMO" ||
+      (recorded?.[t]?.amount ?? 0) !== 0 ||
+      (recorded?.[t]?.count ?? 0) > 0 ||
+      (declared[t] ?? "") !== "",
+  );
+}
+
+export function formatRecordedPreviewMeta(
+  recorded: RecordedTenderMap | null,
+  tender: DeclarableTender,
+  formatAmount: (pesewas: number) => string,
+): string {
+  if (recorded === null) return "· recorded amount unavailable";
+  return `· recorded ${formatAmount(recorded[tender]?.amount ?? 0)} (${recorded[tender]?.count ?? 0})`;
 }
 
 export interface TractionSummary {

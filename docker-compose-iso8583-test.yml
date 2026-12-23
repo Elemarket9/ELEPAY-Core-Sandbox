@@ -1,0 +1,15 @@
+# Standalone lab only; does not enable any payment rail in Core.
+services:
+  iso8583-lab:
+    build:
+      context: .
+      dockerfile: deploy/iso8583-test/Dockerfile
+    ports:
+      - "127.0.0.1:9583:9583"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    networks: [lab]
+networks:
+  lab:
+    internal: true

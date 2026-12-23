@@ -17,16 +17,24 @@ import { config } from "./config";
 import { SecurityKeysPanel } from "./SecurityKeysPanel";
 import { BrandMark, IconKey, IconLock } from "./ui/Icons";
 import { getAssertion } from "./webauthn";
+import { verificationCodeSubmission } from "./verificationCodes";
 
 type Mode = "login" | "register" | "verify" | "securityKey" | "keySetup" | "forgot" | "reset";
 
 export function LoginScreen({
   roles = [],
+  contextLabel,
+  contextHint,
+  onBeforeOidcRedirect,
   onAuthenticated,
 }: {
   roles?: string[];
+  contextLabel?: string;
+  contextHint?: string;
+  onBeforeOidcRedirect?: () => void;
   onAuthenticated: () => void;
 }) {
+  const isOpsLogin = roles.includes("ops");
   const [mode, setMode] = useState<Mode>("login");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -40,6 +48,7 @@ export function LoginScreen({
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   // Dual Email + SMS Verification state
   const [challenge, setChallenge] = useState<AuthChallenge | null>(null);
@@ -77,9 +86,18 @@ export function LoginScreen({
     e.preventDefault();
     setError(null);
     setNotice(null);
+    const trimmed = identifier.trim();
+    if (!trimmed) {
+      setError("Enter your email or phone number.");
+      return;
+    }
+    if (!password) {
+      setError("Enter your password.");
+      return;
+    }
     setBusy(true);
     try {
-      const ch = await loginWithPassword(identifier.trim(), password);
+      const ch = await loginWithPassword(trimmed, password);
       openChallenge(ch, "verify");
       setNotice("Verification codes sent to both your email and phone.");
     } catch (err) {
@@ -93,6 +111,23 @@ export function LoginScreen({
     e.preventDefault();
     setError(null);
     setNotice(null);
+    if (isOpsLogin) {
+      setError("Staff accounts are created by an Operations Administrator.");
+      return;
+    }
+    if (!fullName.trim()) {
+      setError("Enter your full name.");
+      return;
+    }
+    const cleanEmail = email.trim();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError("Enter a valid email address.");
+      return;
+    }
+    if (!phone.trim()) {
+      setError("Enter your phone number for SMS verification.");
+      return;
+    }
     if (password.length < 8) {
       setError("Password must be at least 8 characters long.");
       return;
@@ -105,7 +140,7 @@ export function LoginScreen({
     try {
       const ch = await registerAccount({
         fullName: fullName.trim(),
-        email: email.trim(),
+        email: cleanEmail,
         phone: phone.trim(),
         password,
       });
@@ -123,17 +158,14 @@ export function LoginScreen({
     if (!challenge) return;
     setError(null);
     setNotice(null);
-    if (!emailVerified && emailCode.trim().length !== 6) {
-      setError("Enter the 6-digit code sent to your email.");
-      return;
-    }
-    if (!smsVerified && smsCode.trim().length !== 6) {
-      setError("Enter the 6-digit code sent via SMS.");
+    const codes = verificationCodeSubmission(emailCode, smsCode, emailVerified, smsVerified);
+    if ("error" in codes) {
+      setError(codes.error);
       return;
     }
     setBusy(true);
     try {
-      const res = await verifyEmailAndSms(challenge.challengeId, emailCode, smsCode);
+      const res = await verifyEmailAndSms(challenge.challengeId, codes.email, codes.sms);
       setEmailVerified(res.emailVerified);
       setSmsVerified(res.smsVerified);
       if (res.securityKeyRequired) {
@@ -225,9 +257,14 @@ export function LoginScreen({
     e.preventDefault();
     setError(null);
     setNotice(null);
+    const trimmed = identifier.trim();
+    if (!trimmed) {
+      setError("Enter your registered email or phone number.");
+      return;
+    }
     setBusy(true);
     try {
-      const ch = await requestPasswordReset(identifier.trim());
+      const ch = await requestPasswordReset(trimmed);
       setPassword("");
       setConfirmPassword("");
       openChallenge(ch, "reset");
@@ -244,6 +281,16 @@ export function LoginScreen({
     if (!challenge) return;
     setError(null);
     setNotice(null);
+    const cleanEmailCode = emailCode.trim();
+    const cleanSmsCode = smsCode.trim();
+    if (!/^\d{6}$/.test(cleanEmailCode)) {
+      setError("Enter the 6-digit reset code sent to your email.");
+      return;
+    }
+    if (!/^\d{6}$/.test(cleanSmsCode)) {
+      setError("Enter the 6-digit reset code sent via SMS.");
+      return;
+    }
     if (password.length < 8) {
       setError("New password must be at least 8 characters long.");
       return;
@@ -256,13 +303,15 @@ export function LoginScreen({
     try {
       await resetPassword({
         challengeId: challenge.challengeId,
-        emailCode: emailCode.trim(),
-        smsCode: smsCode.trim(),
+        emailCode: cleanEmailCode,
+        smsCode: cleanSmsCode,
         newPassword: password,
       });
       setMode("login");
       setPassword("");
       setConfirmPassword("");
+      setEmailCode("");
+      setSmsCode("");
       setChallenge(null);
       setNotice("Password updated. Sign in with your new password.");
     } catch (err) {
@@ -276,8 +325,8 @@ export function LoginScreen({
   const secs = String(secondsLeft % 60).padStart(2, "0");
 
   return (
-    <div className="auth-shell">
-      <div className="auth-card" style={{ maxWidth: 440 }}>
+    <main className="auth-shell">
+      <div className="auth-card">
         <div className="auth-brand-row">
           <BrandMark size={30} />
           <div>
@@ -295,26 +344,34 @@ export function LoginScreen({
                     : "Sign in to ELEPAY"}
             </h1>
             <p className="small muted" style={{ margin: 0 }}>
-              {roles.includes("ops") ? "Operations & Risk Command Center" : "Merchant, POS & Wallet Portal"}
+              {contextLabel ?? (isOpsLogin ? "Operations & Risk Console" : "Your ELEPAY account")}
             </p>
           </div>
         </div>
 
-        {(mode === "login" || mode === "register") && (
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.4rem", margin: "0.75rem 0" }}>
+        {contextHint && (mode === "login" || mode === "register") && (
+          <p className="small muted auth-hint">{contextHint}</p>
+        )}
+
+        {!isOpsLogin && (mode === "login" || mode === "register") && (
+          <div className="auth-tabs" role="tablist" aria-label="Account access">
             <button
               type="button"
+              role="tab"
+              aria-selected={mode === "login"}
               className={mode === "login" ? "" : "secondary"}
               onClick={() => { setMode("login"); setError(null); setNotice(null); }}
             >
-              Sign In
+              Sign in
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={mode === "register"}
               className={mode === "register" ? "" : "secondary"}
               onClick={() => { setMode("register"); setError(null); setNotice(null); }}
             >
-              Create Account
+              Create account
             </button>
           </div>
         )}
@@ -323,7 +380,7 @@ export function LoginScreen({
         {notice && <p className="notice ok" role="status">{notice}</p>}
 
         {mode === "login" && (
-          <form onSubmit={(e) => void handleLogin(e)}>
+          <form onSubmit={(e) => void handleLogin(e)} noValidate>
             <label>
               Email or Phone Number
               <input
@@ -337,14 +394,13 @@ export function LoginScreen({
             </label>
             <label>
               Password
-              <div style={{ display: "flex", gap: "0.4rem" }}>
+              <div className="auth-password-row">
                 <input
                   type={showPassword ? "text" : "password"}
                   autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Enter your password"
-                  style={{ flex: 1 }}
                   required
                 />
                 <button
@@ -352,7 +408,6 @@ export function LoginScreen({
                   className="secondary"
                   aria-label={showPassword ? "Hide password" : "Show password"}
                   onClick={() => setShowPassword((v) => !v)}
-                  style={{ whiteSpace: "nowrap" }}
                 >
                   {showPassword ? "Hide" : "Show"}
                 </button>
@@ -369,13 +424,13 @@ export function LoginScreen({
             </div>
             <button type="submit" className="large full-width" disabled={busy}>
               <IconLock size={16} />
-              {busy ? "Sending verification codes…" : "Continue with Email & SMS Code"}
+              {busy ? "Sending code…" : "Continue with code"}
             </button>
           </form>
         )}
 
         {mode === "register" && (
-          <form onSubmit={(e) => void handleRegister(e)}>
+          <form onSubmit={(e) => void handleRegister(e)} noValidate>
             <label>
               Full Name
               <input
@@ -410,17 +465,16 @@ export function LoginScreen({
               />
             </label>
             <label>
-              Password (min. 8 characters)
-              <div style={{ display: "flex", gap: "0.4rem" }}>
+              Password
+              <div className="auth-password-row">
                 <input
                   type={showPassword ? "text" : "password"}
                   autoComplete="new-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Create a strong password"
+                  placeholder="At least 8 characters"
                   aria-describedby="registration-password-hint"
                   minLength={8}
-                  style={{ flex: 1 }}
                   required
                 />
                 <button
@@ -428,28 +482,39 @@ export function LoginScreen({
                   className="secondary"
                   aria-label={showPassword ? "Hide password" : "Show password"}
                   onClick={() => setShowPassword((v) => !v)}
-                  style={{ whiteSpace: "nowrap" }}
                 >
                   {showPassword ? "Hide" : "Show"}
                 </button>
               </div>
             </label>
-            <p id="registration-password-hint" className="small muted">Use at least 8 characters and a password you don’t use elsewhere.</p>
+            <p id="registration-password-hint" className="small muted" style={{ marginTop: "-0.25rem", marginBottom: "0.5rem" }}>
+              Use at least 8 characters and a password you don’t use elsewhere.
+            </p>
             <label>
               Confirm Password
-              <input
-                type={showPassword ? "text" : "password"}
-                autoComplete="new-password"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="Re-enter password"
-                minLength={8}
-                required
-              />
+              <div className="auth-password-row">
+                <input
+                  type={showConfirmPassword ? "text" : "password"}
+                  autoComplete="new-password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Re-enter password"
+                  minLength={8}
+                  required
+                />
+                <button
+                  type="button"
+                  className="secondary"
+                  aria-label={showConfirmPassword ? "Hide confirm password" : "Show confirm password"}
+                  onClick={() => setShowConfirmPassword((v) => !v)}
+                >
+                  {showConfirmPassword ? "Hide" : "Show"}
+                </button>
+              </div>
             </label>
-            <button type="submit" className="large full-width" disabled={busy} style={{ marginTop: "0.5rem" }}>
+            <button type="submit" className="large full-width auth-submit" disabled={busy}>
               <IconLock size={16} />
-              {busy ? "Creating account…" : "Create Account & Send Codes"}
+              {busy ? "Creating account…" : "Create account"}
             </button>
           </form>
         )}
@@ -457,7 +522,7 @@ export function LoginScreen({
         {mode === "verify" && challenge && (
           <form onSubmit={(e) => void handleVerify(e)}>
             <p className="small muted" style={{ marginTop: 0 }}>
-              For your security, ELEPAY requires both your <strong>email</strong> and <strong>SMS</strong> verification codes.
+              Sign-in requires both your <strong>email</strong> and <strong>SMS</strong> codes. You can verify them one at a time.
               {secondsLeft > 0 ? ` Expires in ${mins}:${secs}.` : " Codes expired — request new ones."}
             </p>
             <label>
@@ -468,13 +533,13 @@ export function LoginScreen({
               <input
                 className="mono"
                 inputMode="numeric"
+                autoComplete="one-time-code"
                 maxLength={6}
                 pattern="\d{6}"
                 value={emailCode}
                 disabled={emailVerified || busy}
                 onChange={(e) => setEmailCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
                 placeholder="6-digit email code"
-                required={!emailVerified}
               />
             </label>
             <label>
@@ -485,17 +550,17 @@ export function LoginScreen({
               <input
                 className="mono"
                 inputMode="numeric"
+                autoComplete="one-time-code"
                 maxLength={6}
                 pattern="\d{6}"
                 value={smsCode}
                 disabled={smsVerified || busy}
                 onChange={(e) => setSmsCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
                 placeholder="6-digit SMS code"
-                required={!smsVerified}
               />
             </label>
             <button type="submit" className="large full-width" disabled={busy} style={{ marginTop: "0.5rem" }}>
-              {busy ? "Verifying…" : "Verify & Sign In"}
+              {busy ? "Verifying…" : "Verify codes"}
             </button>
             <div style={{ display: "flex", justifyContent: "space-between", marginTop: "0.75rem" }}>
               <button type="button" className="link small" disabled={busy} onClick={() => void handleResend()}>
@@ -613,7 +678,9 @@ export function LoginScreen({
               <input
                 className="mono"
                 inputMode="numeric"
+                autoComplete="one-time-code"
                 maxLength={6}
+                pattern="\d{6}"
                 value={emailCode}
                 onChange={(e) => setEmailCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
                 placeholder="6-digit email code"
@@ -625,7 +692,9 @@ export function LoginScreen({
               <input
                 className="mono"
                 inputMode="numeric"
+                autoComplete="one-time-code"
                 maxLength={6}
+                pattern="\d{6}"
                 value={smsCode}
                 onChange={(e) => setSmsCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
                 placeholder="6-digit SMS code"
@@ -634,30 +703,52 @@ export function LoginScreen({
             </label>
             <label>
               New Password
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                minLength={8}
-                placeholder="At least 8 characters"
-                required
-              />
+              <div className="auth-password-row">
+                <input
+                  type={showPassword ? "text" : "password"}
+                  autoComplete="new-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  minLength={8}
+                  placeholder="At least 8 characters"
+                  required
+                />
+                <button
+                  type="button"
+                  className="secondary"
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  onClick={() => setShowPassword((v) => !v)}
+                >
+                  {showPassword ? "Hide" : "Show"}
+                </button>
+              </div>
             </label>
             <label>
               Confirm New Password
-              <input
-                type="password"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                minLength={8}
-                placeholder="Re-enter new password"
-                required
-              />
+              <div className="auth-password-row">
+                <input
+                  type={showConfirmPassword ? "text" : "password"}
+                  autoComplete="new-password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  minLength={8}
+                  placeholder="Re-enter new password"
+                  required
+                />
+                <button
+                  type="button"
+                  className="secondary"
+                  aria-label={showConfirmPassword ? "Hide confirm password" : "Show confirm password"}
+                  onClick={() => setShowConfirmPassword((v) => !v)}
+                >
+                  {showConfirmPassword ? "Hide" : "Show"}
+                </button>
+              </div>
             </label>
-            <button type="submit" className="large full-width" disabled={busy} style={{ marginTop: "0.5rem" }}>
+            <button type="submit" className="large full-width auth-submit" disabled={busy}>
               {busy ? "Updating password…" : "Update Password"}
             </button>
-            <div style={{ display: "flex", justifyContent: "space-between", marginTop: "0.75rem" }}>
+            <div className="auth-links-row">
               <button type="button" className="link small" disabled={busy} onClick={() => void handleResend()}>
                 Resend Email &amp; SMS codes
               </button>
@@ -665,7 +756,7 @@ export function LoginScreen({
                 type="button"
                 className="link small"
                 disabled={busy}
-                onClick={() => { setMode("login"); setChallenge(null); setError(null); setNotice(null); }}
+                onClick={() => { setMode("login"); setChallenge(null); setEmailCode(""); setSmsCode(""); setError(null); setNotice(null); }}
               >
                 Back to sign in
               </button>
@@ -682,6 +773,7 @@ export function LoginScreen({
               onClick={() => {
                 setError(null);
                 setBusy(true);
+                onBeforeOidcRedirect?.();
                 void signInOidc()
                   .catch((e) => setError(e instanceof Error ? e.message : String(e)))
                   .finally(() => setBusy(false));
@@ -703,9 +795,14 @@ export function LoginScreen({
               onSubmit={async (e) => {
                 e.preventDefault();
                 setError(null);
+                const subject = devSubject.trim();
+                if (!subject) {
+                  setError("Enter a subject identifier.");
+                  return;
+                }
                 setBusy(true);
                 try {
-                  await signIn(devSubject, roles);
+                  await signIn(subject, roles);
                   onAuthenticated();
                 } catch (err) {
                   setError(err instanceof Error ? err.message : String(err));
@@ -719,17 +816,23 @@ export function LoginScreen({
                 <input
                   value={devSubject}
                   onChange={(e) => setDevSubject(e.target.value)}
-                  placeholder={roles.includes("ops") ? "ops-admin" : "merchant-owner"}
+                  placeholder={isOpsLogin ? "ops-admin" : "merchant-owner"}
                   required
                 />
               </label>
-              <button type="submit" className="secondary full-width" disabled={busy}>
+              <button type="submit" className="secondary full-width auth-submit" disabled={busy}>
                 {busy ? "Signing in…" : "Dev Token Sign-in"}
               </button>
             </form>
           </details>
         )}
+
+        <div className="auth-footer">
+          <a className="auth-back-link" href="/">← Back to home</a>
+          <span aria-hidden="true">·</span>
+          <a className="auth-back-link" href="/help">Help centre</a>
+        </div>
       </div>
-    </div>
+    </main>
   );
 }

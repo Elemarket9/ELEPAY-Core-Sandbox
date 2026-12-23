@@ -49,6 +49,21 @@ describe("offline cash sales", () => {
     expect(result.waiting).toEqual([second]);
   });
 
+  it("keeps the till time when an offline sale syncs after midnight and is retried", async () => {
+    const beforeMidnight = Date.parse("2026-12-19T23:57:00Z");
+    const sale = newOfflineSale(base, beforeMidnight);
+    const store = memory(sale);
+    const sent: OfflineSale["payload"][] = [];
+    const send = async (payload: OfflineSale["payload"]) => {
+      sent.push(payload);
+      if (sent.length === 1) throw new TypeError("Connection dropped");
+      return { status: "SYNCED", message: "" };
+    };
+    expect((await sendOfflineSales(store, "m", send)).waiting).toEqual([sale]);
+    expect((await sendOfflineSales(store, "m", send)).sent).toBe(1);
+    expect(sent).toEqual(Array(2).fill({ ...sale.payload, tillSaleEpochMillis: beforeMidnight }));
+  });
+
   it("sets a refused sale aside for a person and still sends the rest", async () => {
     const bad = newOfflineSale(base, 1);
     const good = newOfflineSale(base, 2);

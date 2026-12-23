@@ -1,4 +1,5 @@
 import { useState, type FormEvent, type ReactNode } from "react";
+import { config } from "./config";
 import { formatMoney } from "./money";
 import { useApiQuery } from "./useApiQuery";
 
@@ -15,11 +16,12 @@ export interface Allocation {
 }
 export interface CollectedCheckout {
   reference: string; status: string; subtotal: number; totalPaid: number | null;
-  method: string | null; createdAt: string; lines: Allocation[];
+  method: string | null; createdAt: string; lines: Allocation[]; currency?: string | null;
 }
-interface Settlement { reference: string; amount: number; lines: number; createdAt: string }
+interface Settlement { reference: string; amount: number; currency?: string | null; lines: number; createdAt: string }
+// Payouts are paid from the cedi payout balance only (Payouts.bucket uses GHS), so cedis are correct here.
 interface Payout { reference: string; amount: number; status: string; createdAt: string }
-interface Refund { reference: string; checkout: string; line: number; amount: number; status: string }
+interface Refund { reference: string; checkout: string; line: number; amount: number; currency?: string | null; status: string }
 
 export function marketplaceFinanceScope(id: string) {
   const base = `/v1/merchants/${encodeURIComponent(id)}`;
@@ -27,10 +29,10 @@ export function marketplaceFinanceScope(id: string) {
     balances: `${base}/balances`,
     sellers: `${base}/sellers`,
     seller: (externalId: string) => `${base}/seller-directory/${encodeURIComponent(externalId)}`,
-    checkouts: `${base}/checkouts?limit=50`,
+    checkouts: `${base}/checkouts?limit=${config.marketplaceCheckoutsLimit}`,
     checkout: (reference: string) => `${base}/checkouts/${encodeURIComponent(reference)}`,
     settlements: `${base}/settlements`,
-    payouts: `${base}/payouts?limit=100`,
+    payouts: `${base}/payouts?limit=${config.marketplacePayoutsLimit}`,
     refunds: `${base}/refunds`,
   };
 }
@@ -57,9 +59,9 @@ export function filterSubaccounts(sellers: Seller[], filter: string): Seller[] {
 function label(value: string) { return value.replace(/[_-]/g, " "); }
 function date(value: string) {
   const parsed = new Date(value);
-  return Number.isNaN(parsed.valueOf()) ? "—" : parsed.toLocaleString("en-GH", { timeZone: "Africa/Accra" });
+  return Number.isNaN(parsed.valueOf()) ? "—" : parsed.toLocaleString(config.defaultLocale, { timeZone: config.defaultTimezone });
 }
-const money = (value: number) => formatMoney(value, "GHS");
+const money = (value: number) => formatMoney(value, config.defaultCurrency);
 
 function State({ query }: { query: { loading: boolean; error: string | null; reload: () => void } }) {
   if (query.loading) return <p role="status">Loading…</p>;
@@ -138,6 +140,8 @@ function Checkouts({ scope, checks = false }: { scope: ReturnType<typeof marketp
   const q = useApiQuery<CollectedCheckout[]>(scope.checkouts);
   const [open, setOpen] = useState<string | null>(null);
   const detail = useApiQuery<CollectedCheckout>(open ? scope.checkout(open) : null);
+  const shown = detail.data;
+  const amount = (minor: number) => formatRecordedAmount(minor, shown?.currency);
   return <section className="panel">
     <h2>{checks ? "Checkout allocation checks" : "Split transactions"}</h2>
     <p className="muted">{checks
@@ -148,22 +152,22 @@ function Checkouts({ scope, checks = false }: { scope: ReturnType<typeof marketp
       count={q.data.length} empty="No checkouts collected yet.">
       {q.data.map(row => <tr key={row.reference}>
         <td><button type="button" className="link" onClick={() => setOpen(row.reference)} aria-expanded={open === row.reference}>{row.reference}</button></td>
-        <td>{label(row.status)}</td><td>{money(row.subtotal)}</td>
+        <td>{label(row.status)}</td><td>{formatRecordedAmount(row.subtotal, row.currency)}</td>
         <td>{checks ? ({matches: "Matches subtotal", review: "Review difference", unavailable: "Unavailable"} as const)[allocationCheck(row)]
-          : row.totalPaid == null ? "—" : money(row.totalPaid)}</td>
+          : row.totalPaid == null ? "—" : formatRecordedAmount(row.totalPaid, row.currency)}</td>
         <td>{date(row.createdAt)}</td>
       </tr>)}
     </Table>}
     <State query={detail} />
-    {detail.data && <>
-      <h3>Allocations: {detail.data.reference}</h3>
+    {shown && <>
+      <h3>Allocations: {shown.reference}</h3>
       <p className="small muted">Amounts are scoped to this checkout. Net at allocation is not a seller’s current balance.</p>
       <Table columns={["Line", "Gross", "ELEPAY fee", "Commission", "Processing fee", "Net at allocation", "Refunded", "Pending", "Settled", "Status"]}
-        count={detail.data.lines.length} empty="No allocation lines returned.">
-        {detail.data.lines.map(line => <tr key={line.line}>
-          <td>{line.line + 1}. {line.description || label(line.kind)}</td><td>{money(line.amount)}</td>
-          <td>{money(line.fee)}</td><td>{money(line.commission)}</td><td>{money(line.processingFee)}</td>
-          <td>{money(line.net)}</td><td>{money(line.refunded)}</td><td>{money(line.pending)}</td><td>{money(line.settled)}</td>
+        count={shown.lines.length} empty="No allocation lines returned.">
+        {shown.lines.map(line => <tr key={line.line}>
+          <td>{line.line + 1}. {line.description || label(line.kind)}</td><td>{amount(line.amount)}</td>
+          <td>{amount(line.fee)}</td><td>{amount(line.commission)}</td><td>{amount(line.processingFee)}</td>
+          <td>{amount(line.net)}</td><td>{amount(line.refunded)}</td><td>{amount(line.pending)}</td><td>{amount(line.settled)}</td>
           <td>{label(line.status)}</td>
         </tr>)}
       </Table>
@@ -171,13 +175,21 @@ function Checkouts({ scope, checks = false }: { scope: ReturnType<typeof marketp
   </section>;
 }
 
-function Settlements({ path }: { path: string }) {
+export function formatRecordedAmount(amount: number, currency?: string | null): string {
+  return currency && /^[A-Z]{3}$/.test(currency) && Number.isSafeInteger(amount)
+    ? formatMoney(amount, currency) : "Currency unavailable";
+}
+
+export function Settlements({ path, marketplace = false }: { path: string; marketplace?: boolean }) {
   const q = useApiQuery<Settlement[]>(path);
-  return <section className="panel"><h2>Marketplace settlements</h2>
-    <p className="muted">Settlement batches for this marketplace account only. Seller settlement status for individual allocations is under Split transactions.</p>
+  return <section className="panel"><h2>{marketplace ? "Marketplace settlements" : "Settlements"}</h2>
+    <p className="muted">{marketplace
+      ? "Settlement batches for this marketplace account only. Seller allocation status is under Split transactions."
+      : "Settlement moves funds to your available ELEPAY balance. It does not send a payout to your bank or mobile money account."}</p>
     <State query={q} />
-    {q.data && <Table columns={["Batch", "Amount", "Allocations", "Created"]} count={q.data.length} empty="No marketplace settlement batches yet.">
-      {q.data.map(row => <tr key={row.reference}><td>{row.reference}</td><td>{money(row.amount)}</td><td>{row.lines}</td><td>{date(row.createdAt)}</td></tr>)}
+    {q.data && <Table columns={["Batch", "Amount", "Entries", "Created"]} count={q.data.length} empty="No settlement batches yet.">
+      {q.data.map(row => <tr key={row.reference}><td>{row.reference}</td><td>{formatRecordedAmount(row.amount, row.currency)}</td>
+        <td>{row.lines}</td><td>{date(row.createdAt)}</td></tr>)}
     </Table>}
   </section>;
 }
@@ -200,7 +212,7 @@ function Refunds({ path }: { path: string }) {
     <State query={q} />
     {q.data && <Table columns={["Refund", "Checkout", "Line", "Amount", "Status"]} count={q.data.length} empty="No refunds yet.">
       {q.data.map(row => <tr key={row.reference}><td>{row.reference}</td><td>{row.checkout}</td><td>{row.line + 1}</td>
-        <td>{money(row.amount)}</td><td>{label(row.status)}</td></tr>)}
+        <td>{formatRecordedAmount(row.amount, row.currency)}</td><td>{label(row.status)}</td></tr>)}
     </Table>}
   </section>;
 }
@@ -233,11 +245,11 @@ export function MarketplaceFinance({ marketplace, workspaces, onSwitch, onOpenPa
         </div></div>
         {tab === "Overview" && <Overview scope={scope} />}
         {tab === "Subaccounts" && <Subaccounts scope={scope} />}
-        {tab === "Split transactions" && <Checkouts key={tab} scope={scope} />}
-        {tab === "Settlements" && <Settlements path={scope.settlements} />}
+        {tab === "Split transactions" && <Checkouts key={`${marketplace.id}:${tab}`} scope={scope} />}
+        {tab === "Settlements" && <Settlements path={scope.settlements} marketplace />}
         {tab === "Payouts" && <Payouts path={scope.payouts} />}
         {tab === "Refunds" && <Refunds path={scope.refunds} />}
-        {tab === "Reconciliation" && <Checkouts key={tab} scope={scope} checks />}
+        {tab === "Reconciliation" && <Checkouts key={`${marketplace.id}:${tab}`} scope={scope} checks />}
       </section>
     </div>
   </main>;

@@ -16,7 +16,7 @@ import java.util.UUID;
 @Service
 public class ChargebackPredictionService {
 
-    private static final Map<String, Long> CURRENCY_DISPUTE_FEES = Map.of(
+    private static final Map<String, Long> DEFAULT_DISPUTE_FEES = Map.of(
             "GHS", 1_500L,       // 15.00 GHS in pesewas
             "USD", 1_500L,       // 15.00 USD in cents
             "EUR", 1_500L,       // 15.00 EUR in cents
@@ -25,13 +25,55 @@ public class ChargebackPredictionService {
             "KES", 150_000L,     // 1,500.00 KES in cents
             "ZAR", 25_000L       // 250.00 ZAR in cents
     );
+    private static final Map<String, Long> DEFAULT_HIGH_AMOUNT_THRESHOLDS = Map.of(
+            "GHS", 500_000L,     // 5,000.00 GHS
+            "USD", 35_000L,      // $350.00
+            "EUR", 35_000L,      // €350.00
+            "GBP", 30_000L,      // £300.00
+            "NGN", 50_000_000L,  // 500,000.00 NGN
+            "KES", 5_000_000L,   // 50,000.00 KES
+            "ZAR", 600_000L      // 6,000.00 ZAR
+    );
+
+    private volatile Map<String, Long> disputeFees = DEFAULT_DISPUTE_FEES;
+    private volatile Map<String, Long> highAmountThresholds = DEFAULT_HIGH_AMOUNT_THRESHOLDS;
+    private volatile long defaultDisputeFeeMinorUnits = 1_500L;
+    private volatile long defaultHighAmountMinorUnits = 500_000L;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setDisputeFeesCsv(@org.springframework.beans.factory.annotation.Value("${elepay.risk.chargeback.dispute-fees:}") String csv) {
+        if (csv != null && !csv.isBlank()) {
+            this.disputeFees = parseCurrencyAmounts(csv, DEFAULT_DISPUTE_FEES);
+        }
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setHighAmountThresholdsCsv(@org.springframework.beans.factory.annotation.Value("${elepay.risk.chargeback.high-amount-thresholds:}") String csv) {
+        if (csv != null && !csv.isBlank()) {
+            this.highAmountThresholds = parseCurrencyAmounts(csv, DEFAULT_HIGH_AMOUNT_THRESHOLDS);
+        }
+    }
+
+    public static Map<String, Long> parseCurrencyAmounts(String csv, Map<String, Long> defaults) {
+        var parsed = new java.util.HashMap<>(defaults);
+        for (String pair : csv.split(",")) {
+            String trimmed = pair.trim();
+            if (trimmed.isEmpty()) continue;
+            int eq = trimmed.indexOf('=');
+            if (eq <= 0 || eq == trimmed.length() - 1) continue;
+            String cur = trimmed.substring(0, eq).trim().toUpperCase(java.util.Locale.ROOT);
+            long amount = Long.parseLong(trimmed.substring(eq + 1).trim());
+            if (amount > 0) parsed.put(cur, amount);
+        }
+        return Map.copyOf(parsed);
+    }
 
     public long getDisputeFeeForCurrency(String currency) {
         if (currency == null || currency.isBlank()) {
-            return 1_500L;
+            return defaultDisputeFeeMinorUnits;
         }
-        String cur = currency.toUpperCase().trim();
-        Long fee = CURRENCY_DISPUTE_FEES.get(cur);
+        String cur = currency.toUpperCase(java.util.Locale.ROOT).trim();
+        Long fee = disputeFees.get(cur);
         if (fee != null) {
             return fee;
         }
@@ -46,29 +88,23 @@ public class ChargebackPredictionService {
                     .optional()
                     .orElse(null);
             if (rate != null && rate > 0) {
-                return Math.round(1_500L * rate);
+                return Math.round(defaultDisputeFeeMinorUnits * rate);
             }
         } catch (Exception e) {
             // Rate table missing or unreadable: use the GHS default, but say so.
             org.slf4j.LoggerFactory.getLogger(ChargebackPredictionService.class)
                     .warn("FX rate lookup for chargeback threshold failed; using default: {}", e.getMessage());
         }
-        return 1_500L;
+        return defaultDisputeFeeMinorUnits;
     }
 
     public long getHighAmountThresholdMinorUnits(String currency) {
-        if (currency == null || currency.isBlank() || "GHS".equalsIgnoreCase(currency)) {
-            return 500_000L; // 5,000 GHS
+        if (currency == null || currency.isBlank()) {
+            return defaultHighAmountMinorUnits;
         }
-        String cur = currency.toUpperCase().trim();
-        return switch (cur) {
-            case "USD", "EUR" -> 35_000L; // $350.00 in cents
-            case "GBP" -> 30_000L;        // £300.00 in pence
-            case "NGN" -> 50_000_000L;    // 500,000 NGN in kobo
-            case "KES" -> 5_000_000L;     // 50,000 KES in cents
-            case "ZAR" -> 600_000L;       // 6,000 ZAR in cents
-            default -> 500_000L;
-        };
+        String cur = currency.toUpperCase(java.util.Locale.ROOT).trim();
+        Long threshold = highAmountThresholds.get(cur);
+        return threshold != null ? threshold : defaultHighAmountMinorUnits;
     }
 
     private final JdbcClient db;

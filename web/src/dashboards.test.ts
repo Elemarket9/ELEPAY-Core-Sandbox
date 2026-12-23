@@ -123,7 +123,7 @@ describe("merchant account status notice", () => {
   it("explains pending, suspended and rejected accounts and stays silent when active", async () => {
     const { merchantStatusNotice } = await import("./Merchant");
     expect(merchantStatusNotice("active")).toBeNull();
-    expect(merchantStatusNotice("pending_review")).toContain("being reviewed");
+    expect(merchantStatusNotice("pending_review")).toContain("not verified yet");
     expect(merchantStatusNotice("suspended")).toContain("suspended");
     expect(merchantStatusNotice("rejected")).toContain("not approved");
   });

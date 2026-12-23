@@ -1,4 +1,5 @@
 """Base test case class, test discovery, and execution runner for ELEPAY E2E suites."""
+import base64
 import json
 import os
 import re
@@ -91,6 +92,21 @@ class OpaqueTestCase(unittest.TestCase):
             "token": token,
         }
 
+    @staticmethod
+    def _ghana_card_check_digit(digits: str) -> int:
+        """Compute Luhn check digit matching GhanaCardVerificationService.calculateLuhnCheckDigit."""
+        total = 0
+        alternate = True
+        for ch in reversed(digits):
+            n = int(ch)
+            if alternate:
+                n *= 2
+                if n > 9:
+                    n = (n % 10) + 1
+            total += n
+            alternate = not alternate
+        return (total * 9) % 10
+
     def create_merchant(
         self,
         name: str = "Test Merchant",
@@ -100,7 +116,7 @@ class OpaqueTestCase(unittest.TestCase):
         settlement_delay_hours: int = 24,
         owner_subject: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Create and approve a merchant, returning its details and owner token."""
+        """Create, complete KYB, and approve a merchant, returning its details and owner token."""
         sub = owner_subject or f"mowner-{self.run_id}-{unique_id()}"
         owner_token = self.mint_token(sub)
         trading_name = f"{name} {unique_id()}"
@@ -119,10 +135,84 @@ class OpaqueTestCase(unittest.TestCase):
         m_data = created.body
         merchant_id = m_data.get("id")
 
+        # Complete KYB submission and ops document review before approving merchant
+        kyb_base = f"/v1/merchants/{merchant_id}/kyb"
+        ops_base = f"/v1/ops/merchants/{merchant_id}"
+        current_kyb = self.client.call("GET", kyb_base, token=owner_token, expected_status=200)
+        digits = f"{uuid.UUID(merchant_id).int % 10**9:09d}"
+        check_digit = self._ghana_card_check_digit(digits)
+
+        self.client.call(
+            "PUT",
+            f"{kyb_base}/profile",
+            token=owner_token,
+            body={
+                "businessType": "LIMITED_COMPANY",
+                "registrationNumber": f"CS{digits}",
+                "tin": f"C0{digits}",
+                "industry": "GENERAL_RETAIL",
+                "description": "Isolated E2E test fixture",
+                "digitalAddress": "GA-183-8164",
+                "city": "Accra",
+                "region": "Greater Accra",
+                "expectedMonthlyVolumePesewas": 500_000,
+                "averageTicketPesewas": 5_000,
+                "sellsOnline": False,
+            },
+            expected_status=200,
+        )
+        person_res = self.client.call(
+            "POST",
+            f"{kyb_base}/people",
+            token=owner_token,
+            body={
+                "fullName": "E2E Testperson",
+                "director": True,
+                "ownershipBps": 10_000,
+                "dateOfBirth": "1985-04-12",
+                "nationality": "GH",
+                "idNumber": f"GHA-{digits}-{check_digit}",
+                "pep": False,
+            },
+            expected_status=200,
+        )
+        person_id = person_res.body["people"][0]["id"]
+        pdf = base64.b64encode(b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF").decode()
+        for doc_type in ("CERTIFICATE_OF_INCORPORATION", "COMPANY_EXTRACT", "PERSON_ID"):
+            upload = {
+                "documentType": doc_type,
+                "fileName": f"{doc_type.lower()}.pdf",
+                "contentBase64": pdf,
+            }
+            if doc_type == "PERSON_ID":
+                upload["personId"] = person_id
+            self.client.call("POST", f"{kyb_base}/documents", token=owner_token, body=upload, expected_status=200)
+
+        submitted = self.client.call(
+            "POST",
+            f"{kyb_base}/submission",
+            token=owner_token,
+            body={
+                "termsVersion": current_kyb.body["termsVersion"],
+                "acceptTerms": True,
+                "confirmAllOwnersListed": True,
+                "confirmInformationTrue": True,
+            },
+            expected_status=200,
+        )
+        for doc in submitted.body["documents"]:
+            self.client.call(
+                "POST",
+                f"{ops_base}/kyb/documents/{doc['id']}/review",
+                token=self.ops_token,
+                body={"decision": "accept"},
+                expected_status=200,
+            )
+
         # Ops review and approve
         self.client.call(
             "POST",
-            f"/v1/ops/merchants/{merchant_id}/review",
+            f"{ops_base}/review",
             token=self.ops_token,
             body={
                 "decision": "approve",

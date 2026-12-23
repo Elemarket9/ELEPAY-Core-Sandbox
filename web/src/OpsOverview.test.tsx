@@ -5,7 +5,7 @@ import { useApiQuery } from "./useApiQuery";
 
 vi.mock("./useApiQuery", () => ({ useApiQuery: vi.fn() }));
 
-function renderOverview(railData: object[] | null, railError: string | null, ledgerError: string | null = null) {
+function renderOverview(railData: object[] | null, railError: string | null, ledgerError: string | null = null, canManageFinance = false) {
   vi.mocked(useApiQuery).mockImplementation((path) => {
     const rails = path === "/v1/ops/rails/open";
     const ledger = path === "/v1/ops/ledger/integrity";
@@ -15,7 +15,7 @@ function renderOverview(railData: object[] | null, railError: string | null, led
       : { paid_24h: 12345, checkouts_24h: 1 };
     return { data: error ? null : data, error, loading: !error && data === null, reload: vi.fn() };
   });
-  return renderToStaticMarkup(<Overview canManageFinance={false} canViewTechnical />);
+  return renderToStaticMarkup(<Overview canManageFinance={canManageFinance} canViewTechnical />);
 }
 
 describe("operations overview", () => {
@@ -38,6 +38,18 @@ describe("operations overview", () => {
     expect(html).toContain("pending-123");
     expect(html).toContain("Ledger integrity unavailable");
     expect(html).not.toContain("Ledger Integrity Verified");
+  });
+
+  it("shows disputed late success and allows only finance to recheck it", () => {
+    const disputed = [{
+      id: "tx", rail: "mtn", amount: 500, currency: "GHS",
+      reference: "late-123", status: "failed", lateSuccessNeedsReview: true,
+    }];
+    const finance = renderOverview(disputed, null, null, true);
+    expect(finance).toContain("Late success review");
+    expect(finance).toContain("do not retry");
+    expect(finance).toContain("Recheck with rail");
+    expect(renderOverview(disputed, null)).not.toContain("Recheck with rail");
   });
 
   it("limits the operating account choices to active accounts in the selected currency", () => {

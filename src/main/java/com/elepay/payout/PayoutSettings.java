@@ -24,12 +24,16 @@ public class PayoutSettings implements SettingDefinitions {
     public static final SettingDefinition LARGE_PAYOUT = SettingDefinition.amount("payouts.large_payout_threshold", AREA,
             "Large payout approval", "Payouts at or above this amount need a second administrator's approval.", 5_000_000,
             1, 100_000_000_000_000L);
+    public static final SettingDefinition LARGE_PAYOUT_WINDOW_HOURS = SettingDefinition.whole(
+            "payouts.large_payout_window_hours", AREA, "Large payout window",
+            "Hours of a merchant's earlier payouts that count toward the large payout approval, so splitting a payout "
+                    + "into smaller ones still needs a second administrator.", "hours", 24, 1, 168);
     public static final SettingDefinition MAX_HOLD_DAYS = SettingDefinition.whole("settlement.max_hold_days", AREA,
             "Settlement overdue after", "Days settled merchant money may wait before an overdue alert; match the merchant SLA.",
             "days", 3, 1, 365);
 
     @Override
     public List<SettingDefinition> settings() {
-        return List.of(VELOCITY_HOURLY, VELOCITY_DAILY, VELOCITY_MAX_SINGLE, VELOCITY_AUTO_FREEZE, LARGE_PAYOUT, MAX_HOLD_DAYS);
+        return List.of(VELOCITY_HOURLY, VELOCITY_DAILY, VELOCITY_MAX_SINGLE, VELOCITY_AUTO_FREEZE, LARGE_PAYOUT, LARGE_PAYOUT_WINDOW_HOURS, MAX_HOLD_DAYS);
     }
 }

@@ -1,19 +1,29 @@
-import { sandboxView } from "./sandboxNavigation";
+import { AccountNamePreview } from "./AccountNamePreview";
+import { OwnerIdentity } from "./OwnerIdentity";
+import { canViewUssdBinding, UssdBindingCard } from "./UssdBindingCard";
+import { BusinessSignup, KybWizard } from "./Kyb";
+import { createOrderPageReadScope } from "./pos/orderPageReadScope";
+import { readOrderReceipt } from "./pos/orderReceiptRead";
+import { beginOrderDetail } from "./pos/orderDetailSelection";
 import { RestaurantSetup } from "./RestaurantSetup";
-import { MarketplaceFinance } from "./MarketplaceFinance";
+import { MerchantDisputes } from "./MerchantDisputes";
+import { formatRecordedAmount, MarketplaceFinance, Settlements } from "./MarketplaceFinance";
 import { kitchenPairingLink } from "./restaurantSetupLinks";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import QRCode from "qrcode";
 import { api, newKey } from "./api";
 import { safeRedirectUrl } from "./Checkout";
 import { config } from "./config";
 import { useApiQuery } from "./useApiQuery";
-import { formatMoney, parseMoney } from "./money";
+import { selectedWithdrawalDestination, withdrawalDestinationStatus } from "./withdrawalDestination";
+import { canRequestRefund, canRetryRefund, refundRequestNotice, refundRetryNotice, type RefundState } from "./refundWorkflow";
+import { formatMoney, normalizeGhanaPhone, parseMoney } from "./money";
 import { BusinessAccounting, type CatalogRow, CustomersAndLoyalty, FloorPlanView, InventoryAndStock, InvoicesAndQuotes, PayrollAndEmployees, PosRegister } from "./MerchantTools";
 import {
   buildDailyReportCsvFilename,
   filterLiveOrdersLocally,
   formatDailyReportCsv,
+  dailyReportMatches,
   formatDurationSeconds,
   formatOrderAge,
   formatOrderTypeLabel,
@@ -58,13 +68,13 @@ import {
   IconX,
 } from "./ui/Icons";
 
-interface MerchantView { id: string; tradingName: string; kind: string; status: string; merchantCode: string; role: string }
+interface MerchantView { id: string; tradingName: string; kind: string; status: string; merchantCode: string; role: string; restaurantPilot?: boolean }
 interface Balances { pending: number; available: number; reserved: number }
 interface Line {
   reference: string; line: number; kind: string; description: string | null; amount: number; fee: number; net: number;
   refunded: number; disputed: number; pending: number; settled: number; status: string; paidAt: string | null; collector: string;
 }
-interface Payout { reference: string; amount: number; status: string; clientReference: string; createdAt: string; failureReason: string | null }
+interface Payout { reference: string; amount: number; status: string; clientReference: string; createdAt: string; failureReason: string | null; delivery?: string | null }
 interface Destination {
   id: string;
   type: string;
@@ -74,13 +84,6 @@ interface Destination {
   verification: string;
   coolingOffUntil?: string | null;
   oobVerificationStatus?: string | null;
-}
-
-function isDestinationReady(d: Destination): boolean {
-  if (d.verification !== "verified") return false;
-  if (d.coolingOffUntil && new Date(d.coolingOffUntil).getTime() > Date.now()) return false;
-  if (d.oobVerificationStatus && d.oobVerificationStatus !== "confirmed") return false;
-  return true;
 }
 
 const TABS = [
@@ -139,32 +142,93 @@ const CUSTODIAL_TABS: ReadonlySet<MerchantTab> = new Set<MerchantTab>([
   "Collect", "Transactions", "Settlements", "Payouts", "Refunds", "Disputes",
 ]);
 
+export function restaurantModeStorageKey(merchantId: string): string {
+  return `elepay.merchant.restaurantMode.${merchantId}`;
+}
+
+function readStoredRestaurantMode(merchantId: string): boolean {
+  try { return window.localStorage.getItem(restaurantModeStorageKey(merchantId)) === "1"; } catch { return false; }
+}
+
 /** Merchant BackOffice & Business Management Dashboard */
-export function MerchantDashboard({ onMarketplaceWorkspace }: { onMarketplaceWorkspace?: (active: boolean) => void } = {}) {
+export function MerchantDashboard({ callerSubject, onMarketplaceWorkspace }: { callerSubject?: string; onMarketplaceWorkspace?: (active: boolean) => void } = {}) {
   const [merchants, setMerchants] = useState<MerchantView[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [current, setCurrent] = useState<string | null>(null);
   const [marketplacePaymentTools, setMarketplacePaymentTools] = useState(false);
-  const [tab, setTab] = useState<MerchantTab>(() => sandboxView(TABS, "Overview"));
+  const [initialView] = useState(() => new URLSearchParams(window.location.search).get("view"));
+  const [tab, setTab] = useState<MerchantTab>(() => TABS.find(candidate => candidate === initialView) ?? "Overview");
+  const [restaurantEnabledIds, setRestaurantEnabledIds] = useState<Record<string, boolean>>({});
   const [copiedCode, setCopiedCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
+    let active = true;
+    setLoaded(false);
+    setError(null);
     api<MerchantView[]>("/v1/merchants")
-      .then((m) => { setMerchants(m); setCurrent(m[0]?.id ?? null); })
-      .catch((e) => setError(String(e.message ?? e)))
-      .finally(() => setLoaded(true));
-  }, []);
+      .then((m) => {
+        if (!active) return;
+        setMerchants(m);
+        setCurrent((prev) => m.some((row) => row.id === prev) ? prev : m[0]?.id ?? null);
+      })
+      .catch((e) => { if (active) setError(String(e.message ?? e)); })
+      .finally(() => { if (active) setLoaded(true); });
+    return () => { active = false; };
+  }, [reloadKey]);
 
   const merchant = merchants.find((m) => m.id === current);
   const isMarketplace = merchant?.kind === "marketplace" && merchant.role !== "waiter";
   useEffect(() => {
     onMarketplaceWorkspace?.(isMarketplace);
+    return () => { onMarketplaceWorkspace?.(false); };
   }, [isMarketplace, onMarketplaceWorkspace]);
+
+  const merchantIdForMode = merchant && !isMarketplace && merchant.role !== "waiter" ? merchant.id : null;
+  useEffect(() => {
+    if (!merchantIdForMode || merchant?.restaurantPilot) return;
+    if (readStoredRestaurantMode(merchantIdForMode) || initialView === "Restaurant & KDS") {
+      setRestaurantEnabledIds((prev) => prev[merchantIdForMode] ? prev : { ...prev, [merchantIdForMode]: true });
+      return;
+    }
+    let active = true;
+    Promise.all([
+      api<unknown[]>(`/v1/restaurant/tables/merchant/${encodeURIComponent(merchantIdForMode)}`).catch(() => []),
+      api<unknown[]>(`/v1/restaurant/kds/stations/merchant/${encodeURIComponent(merchantIdForMode)}`).catch(() => []),
+    ]).then(([tables, stations]) => {
+      if (active && (tables.length > 0 || stations.length > 0)) {
+        setRestaurantEnabledIds((prev) => prev[merchantIdForMode] ? prev : { ...prev, [merchantIdForMode]: true });
+      }
+    });
+    return () => { active = false; };
+  }, [merchantIdForMode, merchant?.restaurantPilot, initialView]);
+
+  const restaurantMode = Boolean(
+    merchant && !isMarketplace && (merchant.restaurantPilot || restaurantEnabledIds[merchant.id] || readStoredRestaurantMode(merchant.id) || tab === "Restaurant & KDS"),
+  );
+
+  function toggleRestaurantMode(next: boolean) {
+    if (!merchant) return;
+    try {
+      if (next) window.localStorage.setItem(restaurantModeStorageKey(merchant.id), "1");
+      else window.localStorage.removeItem(restaurantModeStorageKey(merchant.id));
+    } catch { /* ignore storage errors */ }
+    setRestaurantEnabledIds((prev) => ({ ...prev, [merchant.id]: next }));
+    if (!next && tab === "Restaurant & KDS") setTab("Overview");
+  }
+
   const custodyMode = useCustodyMode(isMarketplace && !marketplacePaymentTools ? null : (merchant?.id ?? null));
   const custodial = custodyMode === "CUSTODIAL";
   const navGroups = NAV_GROUPS
-    .map((g) => ({ ...g, items: g.items.filter((i) => isMarketplace ? custodial && CUSTODIAL_TABS.has(i.tab) : custodial || !CUSTODIAL_TABS.has(i.tab)) }))
+    .map((g) => ({
+      ...g,
+      items: g.items.filter((i) => {
+        if (isMarketplace) return custodial && CUSTODIAL_TABS.has(i.tab);
+        if (i.tab === "Restaurant & KDS" && !restaurantMode) return false;
+        return custodial || !CUSTODIAL_TABS.has(i.tab);
+      }),
+    }))
     .filter((g) => g.items.length > 0);
 
   useEffect(() => {
@@ -200,24 +264,32 @@ export function MerchantDashboard({ onMarketplaceWorkspace }: { onMarketplaceWor
 
   return (
     <main className="workspace-main">
-      {error && <p className="notice error" role="alert">{error}</p>}
+      {error && (
+        <p className="notice error" role="alert">
+          Could not load your merchant workspaces. {error}{" "}
+          <button type="button" className="secondary small" onClick={() => setReloadKey((n) => n + 1)}>Retry</button>
+        </p>
+      )}
       {!loaded && !error && (
         <div className="panel" style={{ maxWidth: "480px", margin: "2rem auto", textAlign: "center" }}>
-          <p className="muted" style={{ margin: 0 }}>Loading merchant workspace…</p>
+          <p className="muted" role="status" style={{ margin: 0 }}>Loading merchant workspace…</p>
         </div>
       )}
       {loaded && !merchant && !error && (
-        <div className="panel" style={{ maxWidth: "480px", margin: "2rem auto", textAlign: "center" }}>
-          <h3 style={{ marginTop: 0 }}>No merchant workspace</h3>
-          <p className="muted" style={{ marginBottom: 0 }}>
-            No merchant accounts are linked to your profile yet. Ask your business owner to add you, or complete merchant onboarding.
-          </p>
-        </div>
+        <BusinessSignup onCreated={(m) => {
+          const created = m as unknown as MerchantView;
+          setMerchants([created]);
+          setCurrent(created.id);
+          setTab("Overview");
+        }} />
       )}
       {merchant && (
         <div className="workspace-shell">
           <aside className="workspace-sidebar" aria-label={isMarketplace ? "Marketplace payment tools navigation" : "Merchant navigation"}>
             <div className="sidebar-context">
+              <div className="small muted" style={{ fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: "0.2rem" }}>
+                {isMarketplace ? "Marketplace Tools" : restaurantMode ? "Restaurant & POS Portal" : "Store & POS Portal"}
+              </div>
               <div className="sidebar-context-title">{merchant.tradingName}</div>
               <div className="sidebar-context-meta">
                 <span className={`tag ${merchant.status === "active" ? "active" : "pending"}`}>{merchant.status}</span>
@@ -264,9 +336,31 @@ export function MerchantDashboard({ onMarketplaceWorkspace }: { onMarketplaceWor
                 </nav>
               </div>
             ))}
+            {!isMarketplace && !merchant.restaurantPilot && (
+              <div className="sidebar-group" style={{ marginTop: "0.5rem" }}>
+                <button
+                  type="button"
+                  className="sidebar-btn small muted"
+                  onClick={() => toggleRestaurantMode(!restaurantMode)}
+                >
+                  <IconUtensils size={14} />
+                  <span>{restaurantMode ? "Hide table & KDS tools" : "Enable restaurant tools"}</span>
+                </button>
+              </div>
+            )}
           </aside>
 
           <section className="workspace-content">
+            {merchant.status === "pending_review" && (merchant.role === "owner" || merchant.role === "admin") && (
+              tab === "Overview"
+                ? <KybWizard key={merchant.id} merchantId={merchant.id} role={merchant.role} />
+                : (
+                  <p className="notice warn" role="status">
+                    Business verification (KYB) is pending.{" "}
+                    <button type="button" className="link" onClick={() => setTab("Overview")}>Continue verification on Overview</button>
+                  </p>
+                )
+            )}
             {merchantStatusNotice(merchant.status) && (
               <p className={`notice ${merchant.status === "suspended" || merchant.status === "rejected" ? "error" : ""}`} role="status">
                 {merchantStatusNotice(merchant.status)}
@@ -293,28 +387,38 @@ export function MerchantDashboard({ onMarketplaceWorkspace }: { onMarketplaceWor
               </div>
             </div>
 
-            {tab === "Overview" && <Overview id={merchant.id} custodial={custodial} onNavigate={setTab} />}
+            {tab === "Overview" && (
+              <Overview
+                id={merchant.id}
+                merchant={merchant}
+                custodial={custodial}
+                isMarketplace={isMarketplace}
+                restaurantMode={restaurantMode}
+                onNavigate={setTab}
+              />
+            )}
             {tab === "POS Register" && <PosRegister key={merchant.id} merchant={merchant} />}
-            {tab === "Orders & Receipts" && <OrdersAndReceipts merchantId={merchant.id} />}
+            {tab === "Orders & Receipts" && <OrdersAndReceipts key={merchant.id} merchantId={merchant.id} />}
             {tab === "End of Day" && <EndOfDayReconciliation key={merchant.id} merchantId={merchant.id} />}
             {tab === "Traction" && <TractionReportView merchantId={merchant.id} />}
-            {tab === "Inventory & Stock" && <InventoryAndStock merchantId={merchant.id} />}
+            {tab === "Inventory & Stock" && <InventoryAndStock key={merchant.id} merchantId={merchant.id} />}
             {tab === "Restaurant & KDS" && <RestaurantAndKds key={merchant.id} merchantId={merchant.id}
               canManage={merchant.role === "owner" || merchant.role === "admin"} openRegister={() => setTab("POS Register")} />}
-            {tab === "Invoices & Quotes" && <InvoicesAndQuotes key={merchant.id} merchantId={merchant.id} />}
-            {tab === "Payroll & Employees" && <PayrollAndEmployees merchantId={merchant.id} />}
-            {tab === "Customers & Loyalty" && <CustomersAndLoyalty merchantId={merchant.id} />}
-            {tab === "Business Accounting" && <BusinessAccounting merchantId={merchant.id} />}
+            {tab === "Invoices & Quotes" && <InvoicesAndQuotes key={JSON.stringify([merchant.id, callerSubject])} merchantId={merchant.id} callerSubject={callerSubject} />}
+            {tab === "Payroll & Employees" && <PayrollAndEmployees key={merchant.id} merchantId={merchant.id} />}
+            {tab === "Customers & Loyalty" && <CustomersAndLoyalty key={merchant.id} merchantId={merchant.id} />}
+            {tab === "Business Accounting" && <BusinessAccounting key={merchant.id} merchantId={merchant.id}
+              openTransactions={custodial ? () => setTab("Transactions") : undefined} />}
             {custodyMode === "UNAVAILABLE" && CUSTODIAL_TABS.has(tab) &&
               <p role="alert">Merchant payment settings could not load. Refresh to try again.</p>}
             {custodyMode === null && CUSTODIAL_TABS.has(tab) && <p role="status">Checking merchant payment settings…</p>}
             {isMarketplace && custodyMode === "NON_CUSTODIAL" && <p className="notice">Payment tools are unavailable in this custody mode.</p>}
             {custodial && tab === "Transactions" && <Transactions id={merchant.id} />}
-            {custodial && tab === "Settlements" && <Rows id={merchant.id} path="settlements" columns={["reference", "amount", "lines", "createdAt"]} />}
+            {custodial && tab === "Settlements" && <Settlements path={`/v1/merchants/${encodeURIComponent(merchant.id)}/settlements`} />}
             {custodial && tab === "Refunds" && <MerchantRefunds id={merchant.id} />}
-            {custodial && tab === "Disputes" && <Rows id={merchant.id} path="disputes" columns={["checkout", "line", "amount", "reason", "status"]} />}
-            {custodial && tab === "Payouts" && <Payouts key={merchant.id} id={merchant.id} canManage={merchant.role === "owner" || merchant.role === "admin"} />}
-            {custodial && tab === "Collect" && <Collect merchant={merchant} />}
+            {custodial && tab === "Disputes" && <MerchantDisputes key={merchant.id} merchantId={merchant.id} />}
+            {custodial && tab === "Payouts" && <Payouts key={merchant.id} id={merchant.id} canManage={merchant.role === "owner" || merchant.role === "admin"} isOwner={merchant.role === "owner"} role={merchant.role} />}
+            {custodial && tab === "Collect" && <Collect key={merchant.id} merchant={merchant} />}
           </section>
         </div>
       )}
@@ -327,6 +431,7 @@ export function MerchantDashboard({ onMarketplaceWorkspace }: { onMarketplaceWor
 // -------------------------------------------------------------------------------------------------
 interface PosOrderItemDetail {
   id: string;
+  orderId: string;
   itemName: string;
   quantity: number;
   unitPricePesewas: number;
@@ -346,7 +451,7 @@ interface PosReceiptDetail {
   createdAt: string;
 }
 
-function OrdersAndReceipts({ merchantId }: { merchantId: string }) {
+export function OrdersAndReceipts({ merchantId }: { merchantId: string }) {
   const [branches, setBranches] = useState<BranchView[]>([]);
   const [branchId, setBranchId] = useState("");
   const [filterStatus, setFilterStatus] = useState("ALL");
@@ -354,21 +459,33 @@ function OrdersAndReceipts({ merchantId }: { merchantId: string }) {
   const [searchQuery, setSearchQuery] = useState("");
   const [autoRefresh, setAutoRefresh] = useState(true);
 
-  const [orders, setOrders] = useState<LiveOrderSummary[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const [hasMore, setHasMore] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [fetchedAtMs, setFetchedAtMs] = useState(() => Date.now());
+  const listScope = useMemo(createOrderPageReadScope, [merchantId, branchId, filterStatus, filterType]);
+  const [list, setList] = useState<{
+    scope: typeof listScope;
+    page: LiveOrderPage | null;
+    pending: "first" | "more" | "poll" | null;
+    error: string | null;
+    fetchedAtMs: number;
+  } | null>(null);
+  const activeList = list?.scope === listScope ? list : null;
+  const orders = activeList?.page?.orders ?? [];
+  const nextCursor = activeList?.page?.nextCursor ?? null;
+  const hasMore = activeList?.page?.hasMore ?? false;
+  const loading = !activeList || activeList.pending === "first";
+  const loadingMore = activeList?.pending === "more";
+  const reading = loading || loadingMore || activeList?.pending === "poll";
+  const loadError = activeList?.error;
+  const fetchedAtMs = activeList?.fetchedAtMs;
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [selectedOrder, setSelectedOrder] = useState<LiveOrderSummary | null>(null);
   const [orderItems, setOrderItems] = useState<PosOrderItemDetail[]>([]);
   const [orderReceipt, setOrderReceipt] = useState<PosReceiptDetail | null>(null);
+  const [receiptRead, setReceiptRead] = useState<"loading" | "found" | "missing" | "unavailable" | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [generatingReceipt, setGeneratingReceipt] = useState(false);
+  const detailScope = useRef(0);
 
   useEffect(() => {
     api<BranchView[]>(`/v1/merchants/${merchantId}/branches`)
@@ -379,8 +496,12 @@ function OrdersAndReceipts({ merchantId }: { merchantId: string }) {
   const loadOrders = useCallback(
     async (opts: { silent?: boolean; cursor?: string | null } = {}) => {
       const { silent = false, cursor = null } = opts;
-      if (cursor) setLoadingMore(true);
-      else if (!silent) setLoading(true);
+      const read = listScope.begin();
+      if (!read) return;
+      const pending = cursor ? "more" : silent ? "poll" : "first";
+      setList((prev) => prev?.scope === listScope
+        ? { ...prev, pending }
+        : { scope: listScope, pending, page: null, error: null, fetchedAtMs: Date.now() });
 
       const params = new URLSearchParams({ merchantId, limit: String(config.merchantOrdersPageSize) });
       if (branchId) params.set("branchId", branchId);
@@ -390,29 +511,31 @@ function OrdersAndReceipts({ merchantId }: { merchantId: string }) {
 
       try {
         const page = await api<LiveOrderPage>(`/v1/pos/orders?${params.toString()}`);
-        setOrders((prev) => {
-          if (!cursor) return page.orders;
-          const seen = new Set(prev.map((o) => o.id));
-          return [...prev, ...page.orders.filter((o) => !seen.has(o.id))];
+        if (!read.isCurrent()) return;
+        const receivedAt = Date.now();
+        setList((prev) => {
+          const prior = cursor && prev?.scope === listScope ? prev.page?.orders ?? [] : [];
+          const seen = new Set(prior.map((o) => o.id));
+          const merged = prior.length ? { ...page, orders: [...prior, ...page.orders.filter((o) => !seen.has(o.id))] } : page;
+          return { scope: listScope, page: merged, pending: null, error: null, fetchedAtMs: receivedAt };
         });
-        setNextCursor(page.nextCursor);
-        setHasMore(page.hasMore);
-        setFetchedAtMs(Date.now());
-        setLoadError(null);
       } catch (e) {
-        if (!cursor) setOrders([]);
-        setLoadError(e instanceof Error ? e.message : String(e));
+        if (!read.isCurrent()) return;
+        setList((prev) => prev?.scope === listScope ? {
+          ...prev, page: cursor ? prev.page : null, pending: null,
+          error: e instanceof Error ? e.message : String(e),
+        } : prev);
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        read.finish();
       }
     },
-    [merchantId, branchId, filterStatus, filterType],
+    [listScope, merchantId, branchId, filterStatus, filterType],
   );
 
   useEffect(() => {
     void loadOrders();
-  }, [loadOrders]);
+    return () => listScope.invalidate();
+  }, [listScope, loadOrders]);
 
   useEffect(() => {
     if (!autoRefresh) return;
@@ -427,46 +550,63 @@ function OrdersAndReceipts({ merchantId }: { merchantId: string }) {
     return () => window.clearInterval(tick);
   }, []);
 
+  function closeOrderDetail() {
+    ++detailScope.current;
+    setSelectedOrder(null);
+  }
+
   async function openOrderDetail(order: LiveOrderSummary) {
+    const current = beginOrderDetail(detailScope);
     setSelectedOrder(order);
     setOrderItems([]);
     setOrderReceipt(null);
+    setReceiptRead(null);
     setDetailError(null);
     setDetailLoading(true);
+    setGeneratingReceipt(false);
     try {
       const items = await api<PosOrderItemDetail[]>(`/v1/pos/orders/${order.id}/items`);
+      if (!current()) return;
+      if (items.some((item) => item.orderId !== order.id)) throw new Error("Order items don’t match this order.");
       setOrderItems(items);
-      if (order.paymentStatus === "PAID") {
-        try {
-          const rec = await api<PosReceiptDetail>(`/v1/pos/orders/${order.id}/receipt`);
-          setOrderReceipt(rec);
-        } catch {
-          setOrderReceipt(null);
-        }
-      }
     } catch (e) {
-      setDetailError(e instanceof Error ? e.message : String(e));
+      if (current()) setDetailError(e instanceof Error ? e.message : String(e));
     } finally {
-      setDetailLoading(false);
+      if (current()) setDetailLoading(false);
     }
+    if (current() && order.paymentStatus === "PAID") await refreshOrderReceipt(order.id);
+  }
+
+  async function refreshOrderReceipt(orderId: string) {
+    const selection = detailScope.current;
+    setReceiptRead("loading");
+    const result = await readOrderReceipt(orderId, () => api<PosReceiptDetail>(`/v1/pos/orders/${orderId}/receipt`));
+    if (detailScope.current !== selection) return;
+    if (result.state === "found") setOrderReceipt(result.receipt);
+    setReceiptRead(result.state);
   }
 
   async function generateReceipt(orderId: string) {
+    const selection = detailScope.current;
+    const current = () => detailScope.current === selection;
     setGeneratingReceipt(true);
     setDetailError(null);
     try {
       const rec = await api<PosReceiptDetail>(`/v1/pos/orders/${orderId}/receipt`, { method: "POST" });
+      if (!current()) return;
+      if (rec.orderId !== orderId) throw new Error("Receipt doesn’t match this order.");
       setOrderReceipt(rec);
+      setReceiptRead("found");
     } catch (e) {
-      setDetailError(e instanceof Error ? e.message : String(e));
+      if (current()) setDetailError(e instanceof Error ? e.message : String(e));
     } finally {
-      setGeneratingReceipt(false);
+      if (current()) setGeneratingReceipt(false);
     }
   }
 
   const branchNameById = new Map(branches.map((b) => [b.id, b.name]));
   const filtered = filterLiveOrdersLocally(orders, searchQuery);
-  const elapsedSec = Math.max(0, Math.floor((nowMs - fetchedAtMs) / 1000));
+  const elapsedSec = Math.max(0, Math.floor((nowMs - (fetchedAtMs ?? nowMs)) / 1000));
 
   return (
     <div>
@@ -533,7 +673,7 @@ function OrdersAndReceipts({ merchantId }: { merchantId: string }) {
             <button
               type="button"
               className="small secondary"
-              disabled={loading}
+              disabled={reading}
               onClick={() => void loadOrders()}
             >
               <IconRefresh size={13} /> {loading ? "Loading…" : "Refresh"}
@@ -588,7 +728,7 @@ function OrdersAndReceipts({ merchantId }: { merchantId: string }) {
                 </td>
               </tr>
             ))}
-            {filtered.length === 0 && !loading && (
+            {filtered.length === 0 && !loading && !loadError && (
               <tr>
                 <td colSpan={11} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>
                   No live orders match the current filter.
@@ -604,7 +744,7 @@ function OrdersAndReceipts({ merchantId }: { merchantId: string }) {
           <button
             type="button"
             className="secondary"
-            disabled={loadingMore}
+            disabled={reading}
             onClick={() => void loadOrders({ cursor: nextCursor })}
           >
             {loadingMore ? "Loading more…" : "Load more orders"}
@@ -627,7 +767,7 @@ function OrdersAndReceipts({ merchantId }: { merchantId: string }) {
                   {selectedOrder.serverName ? ` · ${selectedOrder.serverName}` : ""}
                 </p>
               </div>
-              <button type="button" className="small ghost" aria-label="Close" onClick={() => setSelectedOrder(null)}>
+              <button type="button" className="small ghost" aria-label="Close" onClick={closeOrderDetail}>
                 <IconX size={16} />
               </button>
             </div>
@@ -701,6 +841,13 @@ function OrdersAndReceipts({ merchantId }: { merchantId: string }) {
               </table>
             </div>
 
+            {receiptRead === "loading" && <p role="status" className="small muted">Checking for a saved receipt…</p>}
+            {receiptRead === "unavailable" && <p role="alert" className="notice error">
+              Could not check for a saved receipt.{" "}
+              <button type="button" className="secondary small" onClick={() => void refreshOrderReceipt(selectedOrder.id)}>
+                Retry receipt lookup
+              </button>
+            </p>}
             {orderReceipt && (
               <div style={{ marginTop: "0.75rem" }}>
                 <div className="small muted" style={{ marginBottom: "0.35rem" }}>
@@ -724,8 +871,8 @@ function OrdersAndReceipts({ merchantId }: { merchantId: string }) {
             )}
 
             <div className="flex-row" style={{ justifyContent: "flex-end", marginTop: "0.9rem", gap: "0.5rem" }}>
-              <button type="button" className="secondary" onClick={() => setSelectedOrder(null)}>Close</button>
-              {selectedOrder.paymentStatus === "PAID" && !orderReceipt && (
+              <button type="button" className="secondary" onClick={closeOrderDetail}>Close</button>
+              {selectedOrder.paymentStatus === "PAID" && receiptRead === "missing" && !orderReceipt && (
                 <button
                   type="button"
                   className="secondary"
@@ -781,21 +928,45 @@ function RestaurantAndKds({ merchantId, canManage, openRegister }: { merchantId:
 }
 
 interface KitchenStation {
-  id: string; name: string; isDefault: boolean; output: "SCREEN" | "PRINTER" | "BOTH";
+  id: string; name: string; branchId: string | null; isDefault: boolean; output: "SCREEN" | "PRINTER" | "BOTH";
   printerAddress: string | null; paperWidth: number; lastSeenAt: string | null;
+}
+
+export function kitchenStationLabel(station: Pick<KitchenStation, "name" | "branchId">, branches: BranchView[]) {
+  return station.name + " · " + (station.branchId ? branches.find(b=>b.id===station.branchId)?.name ?? "Unknown branch" : "All branches (shared)");
 }
 
 interface KitchenDevice { id: string; label: string; prefix: string; createdAt: string; revokedAt: string | null }
 
+export function KitchenDeviceListStatus({ loading, error, empty, reload }: {
+  loading: boolean; error: string | null; empty: boolean; reload: () => void;
+}) {
+  if (loading) return <tr><td colSpan={3} className="muted small" role="status">Loading paired devices…</td></tr>;
+  if (error) return <tr><td colSpan={3} className="small" role="alert">
+    Could not load paired devices. {error}{" "}
+    <button type="button" className="secondary small" onClick={reload}>Retry devices</button>
+  </td></tr>;
+  return empty ? <tr><td colSpan={3} className="muted small">No paired devices yet.</td></tr> : null;
+}
+
 /** Kitchen stations and printers. The live kitchen screen itself runs full-screen at /kitchen on a tablet. */
-function KitchenSetup({ merchantId, canManage }: { merchantId: string; canManage: boolean }) {
+export function KitchenSetup({ merchantId, canManage }: { merchantId: string; canManage: boolean }) {
   const stationQuery = useApiQuery<KitchenStation[]>(`/v1/restaurant/kds/stations/merchant/${merchantId}`);
   const stations = stationQuery.data ?? [];
+  const branchQuery = useApiQuery<BranchView[]>(`/v1/merchants/${merchantId}/branches`);
+  const branches = branchQuery.data ?? [];
+  const activeBranches = branches.filter(b=>b.active);
+  const [stationBranch, setStationBranch] = useState("");
+  const selectedBranchValid = stationBranch === "shared" || activeBranches.some(b=>b.id===stationBranch);
+  const [adding, setAdding] = useState(false);
+  const addInFlight = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [form, setForm] = useState({ name: "", output: "SCREEN" as KitchenStation["output"], printerAddress: "", paperWidth: 42, isDefault: false });
-  const [devices, setDevices] = useState<KitchenDevice[]>([]);
+  const devicesQuery = useApiQuery<KitchenDevice[]>(`/v1/restaurant/kds/devices/merchant/${encodeURIComponent(merchantId)}`);
+  const devices = devicesQuery.data ?? [];
   const [pairing, setPairing] = useState<{ code: string; merchantCode: string; expiresAt: string } | null>(null);
   const [pairStation, setPairStation] = useState("");
+  const pairingValid = pairStation === "shared" || stations.some(s=>s.id===pairStation && (!s.branchId || activeBranches.some(b=>b.id===s.branchId)));
   const [pairingBusy, setPairingBusy] = useState(false);
   const pairingInFlight = useRef(false);
   const [pairingQr, setPairingQr] = useState("");
@@ -808,33 +979,35 @@ function KitchenSetup({ merchantId, canManage }: { merchantId: string; canManage
       Math.max(0,Date.parse(pairing.expiresAt)-Date.now()));
     return()=>{live=false;window.clearTimeout(timer);};
   },[pairing]);
-  const loadDevices = () => api<KitchenDevice[]>(`/v1/restaurant/kds/devices/merchant/${merchantId}`).then(setDevices).catch(() => setDevices([]));
-  useEffect(() => { void loadDevices(); }, [merchantId]);
 
   async function newPairingCode() {
-    if(pairingInFlight.current)return;
+    if(pairingInFlight.current || !canManage || !pairingValid || !branchQuery.data || !stationQuery.data)return;
     pairingInFlight.current=true;setPairingBusy(true);setError(null);setPairing(null);setPairingQr("");
     try {
-      setPairing(await api("/v1/restaurant/kds/devices/pairing-codes", { body: { merchantId, stationId: pairStation || null } }));
+      setPairing(await api("/v1/restaurant/kds/devices/pairing-codes", { body: { merchantId, stationId: pairStation === "shared" ? null : pairStation } }));
     } catch (err) { setError(String((err as Error).message ?? err)); }
     finally{pairingInFlight.current=false;setPairingBusy(false);}
   }
 
   async function revokeDevice(id: string) {
-    try { await api(`/v1/restaurant/kds/devices/${id}/revoke?merchantId=${merchantId}`, { method: "POST" }); await loadDevices(); }
+    try { await api(`/v1/restaurant/kds/devices/${id}/revoke?merchantId=${merchantId}`, { method: "POST" }); devicesQuery.reload(); }
     catch (err) { setError(String((err as Error).message ?? err)); }
   }
   const load = stationQuery.reload;
 
   async function add(e: React.FormEvent) {
     e.preventDefault();
+    if (!canManage || !branchQuery.data || !selectedBranchValid || addInFlight.current) return;
+    addInFlight.current = true;
+    setAdding(true);
     setError(null);
     try {
-      await api("/v1/restaurant/kds/stations", { body: { merchantId, name: form.name, output: form.output, isDefault: form.isDefault,
+      await api("/v1/restaurant/kds/stations", { body: { merchantId, name: form.name, branchId: stationBranch === "shared" ? null : stationBranch, output: form.output, isDefault: form.isDefault,
         printerAddress: form.output === "SCREEN" && !form.printerAddress ? null : form.printerAddress, paperWidth: form.paperWidth } });
       setForm({ ...form, name: "", printerAddress: "" });
       await load();
     } catch (err) { setError(String((err as Error).message ?? err)); }
+    finally { addInFlight.current = false; setAdding(false); }
   }
 
   async function remove(id: string) {
@@ -867,17 +1040,21 @@ function KitchenSetup({ merchantId, canManage }: { merchantId: string; canManage
       </div>
 
       {error && <p className="notice error" role="alert">{error}</p>}
+      {branchQuery.loading && <p role="status">Loading branches…</p>}
+      {branchQuery.error && <p role="alert">Could not load branches. <button type="button" onClick={branchQuery.reload}>Retry branches</button></p>}
 
       <div className="panel" style={{ marginTop: "1rem" }}>
         <h3>Paired Kitchen Devices</h3>
         <p className="muted small">Pair a tablet or printer phone once; it stays signed in to the kitchen display after restarts.</p>
         <div className="flex-row" style={{ marginBottom: "0.75rem" }}>
-          <select value={pairStation} onChange={(e) => setPairStation(e.target.value)} style={{ maxWidth: "18rem", margin: 0 }}>
-            <option value="">Station: choose on the device</option>
-            {stations.map((s) => <option key={s.id} value={s.id}>Station: {s.name}</option>)}
+          <select aria-label="Station to pair" value={pairStation} disabled={!canManage || !branchQuery.data || !stationQuery.data || pairingBusy} onChange={(e) => {setPairStation(e.target.value);setPairing(null);setPairingQr("");}} style={{ maxWidth: "22rem", margin: 0 }}>
+            <option value="">Choose a station and branch</option>
+            {stations.filter(s=>!s.branchId||activeBranches.some(b=>b.id===s.branchId)).map((s) => <option key={s.id} value={s.id}>{kitchenStationLabel(s,branches)}</option>)}
+            <option value="shared">All branches (choose station on device)</option>
           </select>
-          <button type="button" style={{ margin: 0 }} onClick={() => void newPairingCode()} disabled={pairingBusy}>{pairingBusy?"Creating code…":"Pair a kitchen device"}</button>
+          <button type="button" style={{ margin: 0 }} onClick={() => void newPairingCode()} disabled={pairingBusy || !canManage || !pairingValid || !branchQuery.data || !stationQuery.data}>{pairingBusy?"Creating code…":"Pair a kitchen device"}</button>
         </div>
+        {(pairStation === "shared" || stations.some(s=>s.id===pairStation&&!s.branchId)) && <p className="small muted">This device can access all branches. Select a branch station for an isolated kitchen.</p>}
         {pairing && (
           <div className="kitchen-pair-codes">
             {pairingQr && <><p>Scan this QR code with the kitchen tablet, then confirm pairing on the tablet.</p><img src={pairingQr} width={220} height={220} alt="One-time kitchen device pairing QR code" /></>}
@@ -899,11 +1076,12 @@ function KitchenSetup({ merchantId, canManage }: { merchantId: string; canManage
                   <td className="small muted">{new Date(d.createdAt).toLocaleDateString(config.defaultLocale)}</td>
                   <td className="num">
                     {d.revokedAt ? <span className="tag failed">removed</span>
-                      : <button className="secondary small" onClick={() => void revokeDevice(d.id)}>Remove</button>}
+                      : canManage ? <button type="button" className="secondary small" onClick={() => void revokeDevice(d.id)}>Remove</button> : null}
                   </td>
                 </tr>
               ))}
-              {devices.length === 0 && <tr><td colSpan={3} className="muted small">No paired devices yet.</td></tr>}
+              <KitchenDeviceListStatus loading={devicesQuery.loading} error={devicesQuery.error}
+                empty={devicesQuery.data?.length === 0} reload={devicesQuery.reload} />
             </tbody>
           </table>
         </div>
@@ -919,11 +1097,11 @@ function KitchenSetup({ merchantId, canManage }: { merchantId: string; canManage
                 const st = screenState(s);
                 return (
                   <tr key={s.id}>
-                    <td><strong>{s.name}</strong>{s.isDefault && <span className="tag info" style={{ marginLeft: "0.45rem" }}>default</span>}</td>
+                    <td><strong>{kitchenStationLabel(s,branches)}</strong>{s.isDefault && <span className="tag info" style={{ marginLeft: "0.45rem" }}>default</span>}</td>
                     <td>{s.output === "BOTH" ? "Screen + printer" : s.output === "PRINTER" ? "Printer" : "Screen"}</td>
                     <td className="small mono">{s.printerAddress ?? "—"}{s.printerAddress && ` · ${s.paperWidth} cols`}</td>
                     <td><span className={`tag ${st.tone}`}>{st.label}</span></td>
-                    <td className="num"><button className="secondary small" onClick={() => void remove(s.id)}>Remove</button></td>
+                    <td className="num">{canManage && <button type="button" className="secondary small" onClick={() => void remove(s.id)}>Remove</button>}</td>
                   </tr>
                 );
               })}
@@ -935,12 +1113,20 @@ function KitchenSetup({ merchantId, canManage }: { merchantId: string; canManage
         </div>
       </div>
 
-      {canManage && stations.length > 0 && <StationRoutes merchantId={merchantId} stations={stations} />}
+      {canManage && stations.length > 0 && <StationRoutes merchantId={merchantId} stations={stations} branches={branches} />}
 
-      <form onSubmit={add} className="panel" style={{ marginTop: "1rem" }}>
+      {canManage && <form onSubmit={add} className="panel" style={{ marginTop: "1rem" }}>
         <h3>Add a station</h3>
+        <p className="small muted">Create a default station at each location. For existing shared menu routes, assign those items to the appropriate station in each branch.</p>
         <div className="grid-2">
           <label>Name<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Kitchen, Grill, Drinks…" required /></label>
+          <label>Branch
+            <select required value={stationBranch} disabled={!branchQuery.data || adding} onChange={e=>setStationBranch(e.target.value)}>
+              <option value="">Select a branch</option>
+              {activeBranches.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}
+              <option value="shared">All branches (shared station)</option>
+            </select>
+          </label>
           <label>Shows orders on
             <select value={form.output} onChange={(e) => setForm({ ...form, output: e.target.value as KitchenStation["output"] })}>
               <option value="SCREEN">Screen</option><option value="BOTH">Screen and printer</option><option value="PRINTER">Printer only</option>
@@ -958,12 +1144,12 @@ function KitchenSetup({ merchantId, canManage }: { merchantId: string; canManage
         </div>
         <label className="choice" style={{ marginTop: "0.5rem" }}>
           <input type="checkbox" checked={form.isDefault} onChange={(e) => setForm({ ...form, isDefault: e.target.checked })} />
-          Default station for items without an assigned station
+          Default station for items without an assigned station in this branch
         </label>
         <div style={{ marginTop: "0.75rem" }}>
-          <button type="submit">Add station</button>
+          <button type="submit" disabled={adding || !branchQuery.data || !selectedBranchValid || !form.name.trim()}>{adding ? "Adding…" : "Add station"}</button>
         </div>
-      </form>
+      </form>}
     </div>
   );
 }
@@ -972,24 +1158,89 @@ function KitchenSetup({ merchantId, canManage }: { merchantId: string; canManage
 // Merchant Views (Overview, Transactions, Rows, Payouts, Collect)
 // -------------------------------------------------------------------------------------------------
 
-function Overview({ id, custodial, onNavigate }: { id: string; custodial: boolean; onNavigate: (tab: MerchantTab) => void }) {
+function StoreOnboardingChecklist({ merchant, onNavigate }: { merchant: MerchantView; onNavigate: (tab: MerchantTab) => void }) {
+  const id = encodeURIComponent(merchant.id);
+  const destinations = useApiQuery<Destination[]>(`/v1/merchants/${id}/settlement-destinations`);
+  const terminals = useApiQuery<unknown[]>(`/v1/pos/terminals/merchant/${id}`);
+  const now = Date.now();
+  const hasVerifiedDest = (destinations.data ?? []).some((d) => withdrawalDestinationStatus(d, now) === "verified");
+  const hasTerminal = (terminals.data ?? []).length > 0;
+  const kybDone = merchant.status === "active";
+
+  if (kybDone && hasVerifiedDest && hasTerminal) return null;
+
+  return (
+    <section className="panel" aria-label="Store onboarding checklist" style={{ marginBottom: "1rem" }}>
+      <div className="flex-between" style={{ flexWrap: "wrap", gap: "0.5rem", marginBottom: "0.65rem" }}>
+        <div>
+          <h3 style={{ margin: 0 }}>Store setup checklist</h3>
+          <p className="small muted" style={{ margin: "0.15rem 0 0" }}>
+            Complete these steps to verify your store, accept payments in-person, and receive payouts.
+          </p>
+        </div>
+        <span className="tag pending">In progress</span>
+      </div>
+      <div className="flex-row" style={{ flexWrap: "wrap", gap: "0.5rem" }}>
+        <span className={`tag ${kybDone ? "active" : "pending"}`}>
+          {kybDone ? "✓" : "1."} Ghana Card &amp; KYB ({kybDone ? "verified" : merchant.status.replace(/_/g, " ")})
+        </span>
+        <button type="button" className="secondary small" onClick={() => onNavigate("Payouts")}>
+          {hasVerifiedDest ? "✓" : "2."} Payout destination ({destinations.loading ? "…" : hasVerifiedDest ? "verified" : "add / verify"})
+        </button>
+        <button type="button" className="secondary small" onClick={() => onNavigate("Collect")}>
+          Shop QR &amp; pay code <span className="mono">{merchant.merchantCode}</span>
+        </button>
+        <button type="button" className="secondary small" onClick={() => onNavigate("POS Register")}>
+          {hasTerminal ? "✓" : "3."} POS register &amp; cashiers ({terminals.loading ? "…" : hasTerminal ? `${terminals.data?.length} terminal${terminals.data?.length === 1 ? "" : "s"}` : "pair till"})
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function Overview({
+  id,
+  merchant,
+  custodial,
+  isMarketplace,
+  restaurantMode,
+  onNavigate,
+}: {
+  id: string;
+  merchant: MerchantView;
+  custodial: boolean;
+  isMarketplace: boolean;
+  restaurantMode: boolean;
+  onNavigate: (tab: MerchantTab) => void;
+}) {
   const [b, setB] = useState<Balances | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
   useEffect(() => {
+    let active = true;
     setErr(null);
     setB(null);
     // Non-custodial merchants have no ELEPAY balance: their money goes straight to them.
     if (!custodial) return;
-    api<Balances>(`/v1/merchants/${id}/balances`)
-      .then(setB)
-      .catch((e) => setErr(e instanceof Error ? e.message : String(e)));
-  }, [id, custodial]);
+    api<Balances>(`/v1/merchants/${encodeURIComponent(id)}/balances`)
+      .then((res) => { if (active) setB(res); })
+      .catch((e) => { if (active) setErr(e instanceof Error ? e.message : String(e)); });
+    return () => { active = false; };
+  }, [id, custodial, reloadKey]);
 
   return (
     <>
       {!custodial && <NonCustodialNotice />}
-      {custodial && err && <p className="notice error" role="alert">{err}</p>}
-      {custodial && !b && !err && <p className="muted">Loading balances…</p>}
+      {custodial && !isMarketplace && !restaurantMode && (merchant.role === "owner" || merchant.role === "admin") && (
+        <StoreOnboardingChecklist key={`store-checklist:${merchant.id}`} merchant={merchant} onNavigate={onNavigate} />
+      )}
+      {custodial && err && (
+        <p className="notice error" role="alert">
+          {err}{" "}
+          <button type="button" className="secondary small" onClick={() => setReloadKey((n) => n + 1)}>Retry</button>
+        </p>
+      )}
+      {custodial && !b && !err && <p className="muted" role="status">Loading balances…</p>}
       {b && (
         <div className="kpi-grid">
           <div className="kpi-card primary">
@@ -1010,7 +1261,7 @@ function Overview({ id, custodial, onNavigate }: { id: string; custodial: boolea
         </div>
       )}
 
-      <TodayReportDashboard merchantId={id} />
+      <TodayReportDashboard key={id} merchantId={id} />
 
       <div className="panel" style={{ marginTop: "1rem" }}>
         <h3>Quick Actions</h3>
@@ -1035,49 +1286,35 @@ function Overview({ id, custodial, onNavigate }: { id: string; custodial: boolea
               <IconCheckCircle size={15} /> Check Today&apos;s Takings
             </button>
           )}
-          <button type="button" className="secondary" onClick={() => onNavigate("Restaurant & KDS")}>
-            <IconChefHat size={15} /> Floor Plan &amp; KDS
-          </button>
+          {restaurantMode && (
+            <button type="button" className="secondary" onClick={() => onNavigate("Restaurant & KDS")}>
+              <IconChefHat size={15} /> Floor Plan &amp; KDS
+            </button>
+          )}
         </div>
       </div>
+
+      {!custodial && canViewUssdBinding(merchant.role) && (
+        <div style={{ marginTop: "1rem" }}>
+          <UssdBindingCard key={`ussd:${merchant.id}`} merchantId={merchant.id} role={merchant.role} />
+        </div>
+      )}
     </>
   );
 }
 
-function TodayReportDashboard({ merchantId }: { merchantId: string }) {
-  const [branches, setBranches] = useState<BranchView[]>([]);
+export function TodayReportDashboard({ merchantId }: { merchantId: string }) {
   const [branchId, setBranchId] = useState("");
   const [date, setDate] = useState(() => todayInAccra());
-  const [report, setReport] = useState<DailyReport | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [topItemsTab, setTopItemsTab] = useState<"revenue" | "quantity">("revenue");
-
-  useEffect(() => {
-    api<BranchView[]>(`/v1/merchants/${merchantId}/branches`)
-      .then((list) => setBranches(list.filter((br) => br.active)))
-      .catch(() => setBranches([]));
-  }, [merchantId]);
-
-  const loadReport = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    const params = new URLSearchParams({ merchantId, date });
-    if (branchId) params.set("branchId", branchId);
-    try {
-      const data = await api<DailyReport>(`/v1/pos/reports/daily?${params.toString()}`);
-      setReport(data);
-    } catch (e) {
-      setReport(null);
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  }, [merchantId, branchId, date]);
-
-  useEffect(() => {
-    void loadReport();
-  }, [loadReport]);
+  const branchQuery = useApiQuery<BranchView[]>(`/v1/merchants/${encodeURIComponent(merchantId)}/branches`);
+  const branches = (branchQuery.data ?? []).filter((br) => br.active);
+  const params = new URLSearchParams({ merchantId, date });
+  if (branchId) params.set("branchId", branchId);
+  const validDate = /^\d{4}-\d{2}-\d{2}$/.test(date);
+  const { data, loading, error, reload } = useApiQuery<DailyReport>(validDate ? `/v1/pos/reports/daily?${params}` : null);
+  const report = dailyReportMatches(data, merchantId, date, branchId) ? data : null;
+  const reportError = error ?? (data && !report ? "The report doesn’t match the selected date or branch." : null);
 
   const branchNameById = new Map(branches.map((br) => [br.id, br.name]));
   const isBranchScopedByServer = Boolean(!branchId && report?.branchId);
@@ -1091,7 +1328,7 @@ function TodayReportDashboard({ merchantId }: { merchantId: string }) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = buildDailyReportCsvFilename(report.businessDate, effectiveBranchName);
+    a.download = buildDailyReportCsvFilename(report, effectiveBranchName);
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -1146,8 +1383,8 @@ function TodayReportDashboard({ merchantId }: { merchantId: string }) {
             <button
               type="button"
               className="small secondary"
-              disabled={loading}
-              onClick={() => void loadReport()}
+              disabled={!validDate || loading}
+              onClick={reload}
             >
               <IconRefresh size={13} /> {loading ? "Loading…" : "Refresh"}
             </button>
@@ -1163,7 +1400,8 @@ function TodayReportDashboard({ merchantId }: { merchantId: string }) {
         </div>
       </div>
 
-      {error && <p className="notice error" role="alert">Could not load daily report: {error}</p>}
+      {!validDate && <p role="status">Choose a business date to load the report.</p>}
+      {reportError && <p className="notice error" role="alert">Could not load daily report: {reportError}</p>}
       {loading && !report && <p className="muted small">Loading daily report…</p>}
 
       {report && (
@@ -1443,20 +1681,15 @@ export function validateRefundInput(
   return { pesewas };
 }
 
-function Transactions({ id }: { id: string }) {
-  const [lines, setLines] = useState<Line[]>([]);
+export function Transactions({ id }: { id: string }) {
+  const { data, loading, error, reload } = useApiQuery<Line[]>(`/v1/merchants/${encodeURIComponent(id)}/transactions`);
+  const lines = data ?? [];
   const [msg, setMsg] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [refundTarget, setRefundTarget] = useState<Line | null>(null);
   const [refundAmount, setRefundAmount] = useState("");
   const [refundReason, setRefundReason] = useState("");
   const [refundError, setRefundError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
-  const load = () => api<Line[]>(`/v1/merchants/${id}/transactions`)
-    .then((res) => { setLines(res); setError(null); })
-    .catch((e) => setError(e instanceof Error ? e.message : String(e)));
-  useEffect(() => { void load(); }, [id]);
 
   const refundKeyRef = useRef<{ sig: string; key: string } | null>(null);
 
@@ -1470,7 +1703,7 @@ function Transactions({ id }: { id: string }) {
 
   async function submitRefund(e: React.FormEvent) {
     e.preventDefault();
-    if (!refundTarget || busy) return;
+    if (!refundTarget || !canRequestRefund(refundTarget) || busy) return;
     const maxPesewas = refundTarget.amount - refundTarget.refunded - refundTarget.disputed;
     const validated = validateRefundInput(refundAmount, refundReason, maxPesewas);
     if ("error" in validated) {
@@ -1485,12 +1718,12 @@ function Transactions({ id }: { id: string }) {
     setMsg(null);
     setBusy(true);
     try {
-      await api(`/v1/merchants/${id}/checkouts/${refundTarget.reference}/allocations/${refundTarget.line}/refunds`,
+      const result = await api<{ reference: string; status: string }>(`/v1/merchants/${id}/checkouts/${refundTarget.reference}/allocations/${refundTarget.line}/refunds`,
         { idempotencyKey: refundKeyRef.current.key, body: { amount: validated.pesewas, reason: refundReason.trim() } });
       refundKeyRef.current = null;
-      setMsg("Refund recorded");
+      setMsg(refundRequestNotice(result.reference, result.status));
       setRefundTarget(null);
-      await load();
+      reload();
     } catch (err) {
       setRefundError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1500,7 +1733,10 @@ function Transactions({ id }: { id: string }) {
 
   return (
     <>
-      {error && <p className="notice error" role="alert">{error}</p>}
+      {loading && <p role="status">Loading transactions…</p>}
+      {error && <p className="notice error" role="alert">Couldn’t load transactions. {error}{" "}
+        <button type="button" className="secondary small" disabled={busy} onClick={reload}>Retry transactions</button>
+      </p>}
       {msg && <p className="notice ok">{msg}</p>}
       <div className="table-wrap">
         <table className="grid">
@@ -1516,10 +1752,10 @@ function Transactions({ id }: { id: string }) {
                 <td className="num mono muted">{formatMoney(l.fee)}</td>
                 <td className="num mono">{formatMoney(l.refunded)}</td>
                 <td><span className={`tag ${l.status === "settled" ? "active" : "pending"}`}>{l.status}</span></td>
-                <td className="num">{l.refunded + l.disputed < l.amount && <button className="small secondary" onClick={() => openRefundModal(l)}>Refund</button>}</td>
+                <td className="num">{canRequestRefund(l) && <button className="small secondary" onClick={() => openRefundModal(l)}>Refund</button>}</td>
               </tr>
             ))}
-            {lines.length === 0 && (
+            {data && lines.length === 0 && (
               <tr><td colSpan={8} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>No transactions found.</td></tr>
             )}
           </tbody>
@@ -1571,7 +1807,7 @@ function Transactions({ id }: { id: string }) {
   );
 }
 
-function StationRoutes({ merchantId, stations }: { merchantId: string; stations: KitchenStation[] }) {
+function StationRoutes({ merchantId, stations, branches }: { merchantId: string; stations: KitchenStation[]; branches: BranchView[] }) {
   const catalog = useApiQuery<CatalogRow[]>(`/v1/inventory/catalog/merchant/${merchantId}`);
   const [station, setStation] = useState("");
   const [variant, setVariant] = useState("");
@@ -1606,7 +1842,7 @@ function StationRoutes({ merchantId, stations }: { merchantId: string; stations:
       </select></label>
       <label>Station<select required value={station} disabled={saving} onChange={e => setStation(e.target.value)}>
         <option value="">Select a station</option>
-        {stations.map(it => <option key={it.id} value={it.id}>{it.name}</option>)}
+        {stations.map(it => <option key={it.id} value={it.id}>{kitchenStationLabel(it,branches)}</option>)}
       </select></label>
     </div>
     <button type="submit" disabled={!valid || saving}>{saving ? "Saving…" : "Save station route"}</button>
@@ -1614,97 +1850,53 @@ function StationRoutes({ merchantId, stations }: { merchantId: string; stations:
   </form>;
 }
 
-function Rows({ id, path, columns }: { id: string; path: string; columns: string[] }) {
-  const [rows, setRows] = useState<Record<string, unknown>[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [err, setErr] = useState<string | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setErr(null);
-    api<Record<string, unknown>[]>(`/v1/merchants/${id}/${path}`)
-      .then((res) => { if (!cancelled) setRows(res); })
-      .catch((e) => { if (!cancelled) setErr(e instanceof Error ? e.message : String(e)); })
-      .finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
-  }, [id, path]);
-  if (err) return <p className="notice error" role="alert">{err}</p>;
-  return (
-    <div className="table-wrap">
-      <table className="grid">
-        <thead><tr>{columns.map((c) => <th key={c} className={c === "amount" ? "num" : ""}>{c === "createdAt" ? "Created at" : c}</th>)}</tr></thead>
-        <tbody>
-          {loading && (
-            <tr><td colSpan={columns.length} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>Loading {path}…</td></tr>
-          )}
-          {!loading && rows.length === 0 && (
-            <tr><td colSpan={columns.length} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>No {path} found.</td></tr>
-          )}
-          {!loading && rows.map((r, i) => <tr key={i}>{columns.map((c) => (
-            <td key={c} className={c === "amount" ? "num mono" : c === "reference" || c === "checkout" ? "mono small" : ""}>
-              {c === "amount" ? formatMoney(Number(r[c])) : c === "status" ? <span className={`tag ${String(r[c]).toLowerCase()}`}>{String(r[c] ?? "")}</span> : String(r[c] ?? "")}
-            </td>
-          ))}</tr>)}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-interface MerchantRefundRow {
+interface MerchantRefundRow extends RefundState {
   id: string;
   reference: string;
   checkout: string;
   line: number;
   amount: number;
-  status: string;
+  currency?: string | null;
   reason: string | null;
 }
 
 function MerchantRefunds({ id }: { id: string }) {
-  const [rows, setRows] = useState<MerchantRefundRow[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { data: rows, loading, error, reload } = useApiQuery<MerchantRefundRow[]>(`/v1/merchants/${id}/refunds`);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [msg, setMsg] = useState<string | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-
-  const load = async () => {
-    setLoading(true);
-    setErr(null);
-    try {
-      setRows(await api<MerchantRefundRow[]>(`/v1/merchants/${id}/refunds`));
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => { void load(); }, [id]);
+  const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
+  const retryKeys = useRef(new Map<string, string>());
 
   async function retryRefund(r: MerchantRefundRow) {
-    if (busyId) return;
+    if (busyId || !canRetryRefund(r)) return;
+    const request = `${id}:${r.id}`;
+    const key = retryKeys.current.get(request) ?? newKey();
+    retryKeys.current.set(request, key);
     setBusyId(r.id);
-    setMsg(null);
-    setErr(null);
+    setNotice(null);
     try {
-      await api(`/v1/merchants/${id}/refunds/${r.id}/retry`, {
+      const result = await api<{ status: string }>(`/v1/merchants/${id}/refunds/${r.id}/retry`, {
         method: "POST",
-        idempotencyKey: newKey(),
+        idempotencyKey: key,
       });
-      setMsg(`Refund ${r.reference} resubmitted from Custodian Trust Account.`);
-      await load();
+      retryKeys.current.delete(request);
+      setNotice({ text: refundRetryNotice(r.reference, result.status), error: result.status === "failed" });
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      // A lost response might hide a committed retry. Keep its key until the server acknowledges it.
+      const message = e instanceof Error ? e.message : String(e);
+      setNotice({ text: `${message} Check the refreshed refund status before trying again.`, error: true });
     } finally {
+      reload();
       setBusyId(null);
     }
   }
 
   return (
     <div>
-      {msg && <p className="notice ok">{msg}</p>}
-      {err && <p className="notice error" role="alert">{err}</p>}
+      <button type="button" className="small secondary" disabled={loading || !!busyId}
+        onClick={() => { setNotice(null); reload(); }}>Refresh refunds</button>
+      {notice && <p className={notice.error ? "notice error" : "notice"}
+        role={notice.error ? "alert" : "status"}>{notice.text}</p>}
+      {error && <p className="notice error" role="alert">{error}</p>}
       <div className="table-wrap">
         <table className="grid">
           <thead>
@@ -1722,25 +1914,24 @@ function MerchantRefunds({ id }: { id: string }) {
             {loading && (
               <tr><td colSpan={7} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>Loading refunds…</td></tr>
             )}
-            {!loading && rows.length === 0 && (
+            {!loading && rows?.length === 0 && (
               <tr><td colSpan={7} className="muted" style={{ textAlign: "center", padding: "1.5rem" }}>No refunds found.</td></tr>
             )}
-            {!loading && rows.map((r) => {
-              const retryable = r.status === "failed" || r.status === "returned";
+            {!loading && rows?.map((r) => {
               return (
                 <tr key={r.id ?? r.reference}>
                   <td className="mono small">{r.reference}</td>
                   <td className="mono small">{r.checkout}</td>
                   <td>{r.line + 1}</td>
-                  <td className="num mono">{formatMoney(Number(r.amount))}</td>
+                  <td className="num mono">{formatRecordedAmount(Number(r.amount), r.currency)}</td>
                   <td><span className={`tag ${String(r.status).toLowerCase()}`}>{r.status}</span></td>
                   <td>{r.reason ?? "—"}</td>
                   <td className="num">
-                    {retryable && r.id ? (
+                    {canRetryRefund(r) && r.id ? (
                       <button
                         type="button"
                         className="small secondary"
-                        disabled={busyId === r.id}
+                        disabled={!!busyId}
                         onClick={() => void retryRefund(r)}
                       >
                         {busyId === r.id ? "Retrying…" : "Retry from Custodian"}
@@ -1767,6 +1958,7 @@ function AddPayoutDestination({ merchantId, onAdded }: { merchantId: string; onA
   const [type, setType] = useState<"momo" | "bank">("momo");
   const [network, setNetwork] = useState("");
   const [accountNumber, setAccountNumber] = useState("");
+  const [completedBankNumber, setCompletedBankNumber] = useState<string | null>(null);
   const [accountName, setAccountName] = useState("");
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
@@ -1797,12 +1989,19 @@ function AddPayoutDestination({ merchantId, onAdded }: { merchantId: string; onA
       <fieldset disabled={saving}>
         <div className="grid-2">
           <label>Destination type<select value={type} onChange={e => {
-            setType(e.target.value === "bank" ? "bank" : "momo"); setNetwork(""); setAccountNumber("");
+            setType(e.target.value === "bank" ? "bank" : "momo"); setNetwork(""); setAccountNumber(""); setCompletedBankNumber(null);
           }}><option value="momo">Mobile money</option><option value="bank">Bank account</option></select></label>
           <label>{type === "bank" ? "Bank code" : "Mobile money network code"}<input value={network} maxLength={20} required onChange={e => setNetwork(e.target.value)} /></label>
-          <label>{type === "bank" ? "Account number" : "Mobile money number"}<input value={accountNumber} inputMode={type === "bank" ? "numeric" : "tel"} autoComplete="off" maxLength={34} required onChange={e => setAccountNumber(e.target.value)} /></label>
-          <label>Registered account name<input value={accountName} maxLength={150} required onChange={e => setAccountName(e.target.value)} /></label>
+          <label>{type === "bank" ? "Account number" : "Mobile money number"}<input value={accountNumber} inputMode={type === "bank" ? "numeric" : "tel"} autoComplete="off" maxLength={34} required onChange={e => { setAccountNumber(e.target.value); setCompletedBankNumber(null); }}
+            onBlur={e => { const n = e.target.value.trim(); if (type === "bank" && /^[0-9]{6,34}$/.test(n)) setCompletedBankNumber(n); }} /></label>
+          <label>Registered account name<input value={accountName} maxLength={150} required onChange={e => setAccountName(e.target.value)} />
+            <span className="small muted">Your business's legal name, or your own name if you are the founding owner.</span></label>
         </div>
+        {!saving && <AccountNamePreview
+          endpoint={`/v1/merchants/${encodeURIComponent(merchantId)}/settlement-destinations/account-name-preview`}
+          network={network.trim()} number={type === "momo" ? normalizeGhanaPhone(accountNumber) : accountNumber.trim() === completedBankNumber ? completedBankNumber : null}
+          field="accountNumber" rail={type}
+          unconfirmedText="The registered name does not match your business's legal name or the founding owner's name." />}
         <button type="submit">{saving ? "Adding…" : "Add destination"}</button>
       </fieldset>
       {result && <p role={result.ok ? "status" : "alert"}>{result.text}</p>}
@@ -1810,7 +2009,7 @@ function AddPayoutDestination({ merchantId, onAdded }: { merchantId: string; onA
   </details>;
 }
 
-export function Payouts({ id, canManage = false }: { id: string; canManage?: boolean }) {
+export function Payouts({ id, canManage = false, isOwner = false, role }: { id: string; canManage?: boolean; isOwner?: boolean; role?: string }) {
   const payoutQuery = useApiQuery<Payout[]>(`/v1/merchants/${id}/payouts`);
   const destinationQuery = useApiQuery<Destination[]>(`/v1/merchants/${id}/settlement-destinations`);
   const payouts = payoutQuery.data ?? [];
@@ -1831,9 +2030,7 @@ export function Payouts({ id, canManage = false }: { id: string; canManage?: boo
   useEffect(() => {
     const d = destinationQuery.data;
     if (!d) return;
-    setDestination((prev) => prev && d.some((x) => x.id === prev && isDestinationReady(x))
-      ? prev
-      : (d.find((x) => isDestinationReady(x))?.id ?? ""));
+    setDestination((prev) => selectedWithdrawalDestination(d, prev)?.id ?? "");
   }, [destinationQuery.data]);
 
   async function confirmDestinationOob(destId: string) {
@@ -1879,8 +2076,9 @@ export function Payouts({ id, canManage = false }: { id: string; canManage?: boo
     if (busy) return;
     setError(null);
     setMsg(null);
-    if (!destinations.some((d) => d.id === destination && isDestinationReady(d))) {
-      setError("Select a verified settlement destination before withdrawing.");
+    const target = selectedWithdrawalDestination(destinations, destination);
+    if (!target) {
+      setError("Choose a verified settlement destination before withdrawing.");
       return;
     }
     const pesewas = parseMoney(amount);
@@ -1888,13 +2086,13 @@ export function Payouts({ id, canManage = false }: { id: string; canManage?: boo
       setError("Enter a valid withdrawal amount, e.g. 50.00.");
       return;
     }
-    const sig = `${destination}:${pesewas}`;
+    const sig = `${id}:${target.id}:${pesewas}`;
     if (withdrawKeyRef.current?.sig !== sig) {
       withdrawKeyRef.current = { sig, key: newKey() };
     }
     setBusy(true);
     try {
-      await api(`/v1/merchants/${id}/withdrawals`, { idempotencyKey: withdrawKeyRef.current.key, body: { amount: pesewas, destinationId: destination } });
+      await api(`/v1/merchants/${id}/withdrawals`, { idempotencyKey: withdrawKeyRef.current.key, body: { amount: pesewas, destinationId: target.id } });
       withdrawKeyRef.current = null;
       setMsg("Withdrawal requested");
       setAmount("");
@@ -1906,6 +2104,8 @@ export function Payouts({ id, canManage = false }: { id: string; canManage?: boo
     }
   }
 
+  const now = Date.now();
+  const selectedDestination = selectedWithdrawalDestination(destinations, destination, now);
   const pendingOobDestinations = destinations.filter(
     (d) => d.oobVerificationStatus && d.oobVerificationStatus !== "confirmed",
   );
@@ -1965,40 +2165,36 @@ export function Payouts({ id, canManage = false }: { id: string; canManage?: boo
           ))}
         </section>
       )}
+      {isOwner && <OwnerIdentity />}
       {canManage && <AddPayoutDestination merchantId={id} onAdded={destinationQuery.reload} />}
       <section className="panel" style={{ marginBottom: "1rem" }}>
         <h3>Request Withdrawal</h3>
+        <p className="small muted">Choose the verified account that should receive this withdrawal.</p>
         {destinationQuery.loading && <p className="muted" role="status">Loading settlement destinations…</p>}
         {destinationQuery.error && <p className="notice error" role="alert">Settlement destinations unavailable. {destinationQuery.error}</p>}
         <div className="grid-2">
-          <label>Destination<select disabled={destinationQuery.loading || !!destinationQuery.error} value={destination} onChange={(e) => setDestination(e.target.value)}>
+          <label>Destination<select disabled={busy || destinationQuery.loading || !!destinationQuery.error}
+            value={selectedDestination?.id ?? ""} onChange={(e) => setDestination(e.target.value)}>
             <option value="">-- Select verified destination --</option>
             {destinations.map((d) => {
-              const ready = isDestinationReady(d);
-              const cooling = d.coolingOffUntil && new Date(d.coolingOffUntil).getTime() > Date.now();
-              const statusNote = d.verification !== "verified"
-                ? d.verification
-                : cooling
-                  ? "cooling-off active"
-                  : d.oobVerificationStatus && d.oobVerificationStatus !== "confirmed"
-                    ? `OOB ${d.oobVerificationStatus}`
-                    : d.verification;
+              const statusNote = withdrawalDestinationStatus(d, now);
               return (
-                <option key={d.id} value={d.id} disabled={!ready}>
+                <option key={d.id} value={d.id} disabled={statusNote !== "verified"}>
                   {d.type} {d.network} {d.accountNumber} — {d.accountName} ({statusNote})
                 </option>
               );
             })}
           </select></label>
-          <label>Amount ({config.defaultCurrencySymbol})<input className="mono" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="50.00" /></label>
+          <label>Amount ({config.defaultCurrencySymbol})<input className="mono" inputMode="decimal" disabled={busy} value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="50.00" /></label>
         </div>
-        <button disabled={busy || !destinations.some((d) => d.id === destination && isDestinationReady(d))} onClick={() => void withdraw()}>
+        <button disabled={busy || !selectedDestination} onClick={() => void withdraw()}>
           <IconSend size={15} />
           {busy ? "Submitting…" : "Withdraw Funds"}
         </button>
         {error && <p className="notice error" role="alert">{error}</p>}
         {msg && <p className="notice ok">{msg}</p>}
       </section>
+      {role && canViewUssdBinding(role) && <UssdBindingCard key={`ussd:${id}`} merchantId={id} role={role} />}
       <div className="flex-between">
         <h3>Payout history</h3>
         <button type="button" className="small secondary" disabled={busy || payoutQuery.loading || destinationQuery.loading} onClick={reload}>Refresh payouts</button>
@@ -2014,7 +2210,9 @@ export function Payouts({ id, canManage = false }: { id: string; canManage?: boo
                 <td className="mono small">{p.reference}</td>
                 <td>{p.clientReference}</td>
                 <td className="num mono" style={{ fontWeight: 600 }}>{formatMoney(p.amount)}</td>
-                <td><span className={`tag ${payoutStatusClass(p.status)}`}>{p.status}</span></td>
+                <td>{p.delivery === "queued"
+                  ? <><span className="tag warn">queued</span><div className="small muted">Waiting to be sent; it goes out automatically</div></>
+                  : <span className={`tag ${payoutStatusClass(p.status)}`}>{p.status}</span>}</td>
                 <td className="small muted">{p.failureReason ?? "—"}</td>
               </tr>
             ))}
@@ -2028,22 +2226,37 @@ export function Payouts({ id, canManage = false }: { id: string; canManage?: boo
   );
 }
 
-function Collect({ merchant }: { merchant: MerchantView }) {
+export function validatedCollectionLink(r: { payUrl: string; subtotal: number }, amount: number): string | null {
+  const safe = safeRedirectUrl(r.payUrl);
+  return r.subtotal === amount ? safe : null;
+}
+
+export function Collect({ merchant }: { merchant: MerchantView }) {
   const [amount, setAmount] = useState("");
   const [link, setLink] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
   const [qr, setQr] = useState<string | null>(null);
+  const [qrLoading, setQrLoading] = useState(true);
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    api<{ payload: string }>(`/v1/merchants/${merchant.id}/qr`).then((r) => QRCode.toDataURL(r.payload, { margin: 1, width: 220 }))
-      .then(setQr).catch(() => setQr(null));
+    let active = true;
+    setQrLoading(true);
+    setQr(null);
+    api<{ payload: string }>(`/v1/merchants/${encodeURIComponent(merchant.id)}/qr`)
+      .then((r) => QRCode.toDataURL(r.payload, { margin: 1, width: 220 }))
+      .then((url) => { if (active) setQr(url); })
+      .catch(() => { if (active) setQr(null); })
+      .finally(() => { if (active) setQrLoading(false); });
+    return () => { active = false; };
   }, [merchant.id]);
 
   async function create() {
     if (busy) return;
     setMsg(null);
+    setLink(null);
+    setCopiedLink(false);
     const pesewas = parseMoney(amount);
     if (!pesewas || pesewas <= 0) {
       setMsg("Enter a valid payment amount, e.g. 25.00.");
@@ -2051,10 +2264,10 @@ function Collect({ merchant }: { merchant: MerchantView }) {
     }
     setBusy(true);
     try {
-      const r = await api<{ payUrl: string }>(`/v1/merchants/${merchant.id}/checkouts`, { idempotencyKey: newKey(), body: { amount: pesewas } });
-      const safe = safeRedirectUrl(r.payUrl);
+      const r = await api<{ payUrl: string; subtotal: number }>(`/v1/merchants/${merchant.id}/checkouts`, { idempotencyKey: newKey(), body: { amount: pesewas } });
+      const safe = validatedCollectionLink(r, pesewas);
       if (!safe) {
-        setMsg("Received an invalid payment link from server.");
+        setMsg("Couldn’t confirm a payment link for this amount.");
       } else {
         setLink(safe);
       }
@@ -2070,7 +2283,12 @@ function Collect({ merchant }: { merchant: MerchantView }) {
       <section className="panel">
         <h3>Request a Payment</h3>
         <p className="small muted">Generate a hosted ELEPAY checkout link for mobile money, Card, GhQR, or Wallet payment.</p>
-        <label>Amount ({config.defaultCurrencySymbol})<input className="mono" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="25.00" /></label>
+        <label>Amount ({config.defaultCurrencySymbol})<input className="mono" inputMode="decimal" value={amount} disabled={busy} onChange={(e) => {
+          setAmount(e.target.value);
+          setLink(null);
+          setCopiedLink(false);
+          setMsg(null);
+        }} placeholder="25.00" /></label>
         <button disabled={busy} onClick={() => void create()}>{busy ? "Creating…" : "Create Payment Link"}</button>
         {link && (
           <div className="notice ok" style={{ marginTop: "1rem" }}>
@@ -2097,7 +2315,9 @@ function Collect({ merchant }: { merchant: MerchantView }) {
       <section className="panel" style={{ textAlign: "center" }}>
         <h3>Shop QR Code</h3>
         <p className="small muted">Merchant Code <strong className="mono">{merchant.merchantCode}</strong></p>
-        {qr ? (
+        {qrLoading ? (
+          <p className="muted" role="status">Loading QR code…</p>
+        ) : qr ? (
           <div className="qr-frame" style={{ margin: "0.75rem auto 0", maxWidth: "260px" }}>
             <img src={qr} alt={`QR code for merchant ${merchant.merchantCode}`} width={200} height={200} />
           </div>
@@ -2113,8 +2333,8 @@ function Collect({ merchant }: { merchant: MerchantView }) {
 export function merchantStatusNotice(status: string): string | null {
   switch (status) {
     case "pending_review":
-      return "Your application is being reviewed. You can already set up branches, menu, tables, staff and devices; "
-        + "taking payments and orders starts once ELEPAY approves the account.";
+      return "Your business is not verified yet. You can already set up branches, menu, tables, staff and devices; "
+        + "taking payments and orders starts once ELEPAY has verified the business.";
     case "suspended":
       return "This account is suspended. Payments, orders, payouts and refunds are paused. Contact ELEPAY support to resolve it.";
     case "rejected":

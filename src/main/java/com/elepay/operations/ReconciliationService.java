@@ -79,6 +79,68 @@ public class ReconciliationService {
         this.idempotency = idempotency;
     }
 
+    private com.elepay.rails.RailTransactions rails;
+
+    private com.elepay.identity.StaffRoleGrants staffGrants;
+
+    /** Resolves maker and checker to their staff accounts, so dual control holds across sign-in methods and grants. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setStaffGrants(com.elepay.identity.StaffRoleGrants staffGrants) {
+        this.staffGrants = staffGrants;
+    }
+
+    /** Lets a statement line that proves a "failed" payment really moved money go through the late-success hold. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setRailTransactions(@org.springframework.context.annotation.Lazy com.elepay.rails.RailTransactions rails) {
+        this.rails = rails;
+    }
+
+    /**
+     * Whether a statement line naming this rail transaction for its exact amount may be reconciled as matched.
+     * Only a final outcome matches. A line that shows money moved on a payment ELEPAY recorded as failed is a late
+     * success: it goes through the rail's late-success hold and alert, which then explains the line. A line for a
+     * payment already matched by an earlier statement is a second movement of the same money and is not matched.
+     */
+    private boolean confirmsRailOutcome(UUID railTxId, String reference, String status, UUID uploadId,
+                                        StatementLineInput line, String currency) {
+        boolean matchedBefore = db.sql("""
+                SELECT EXISTS (SELECT 1 FROM reconciliation_match rm
+                               JOIN statement_line sl ON sl.id = rm.statement_line_id
+                               WHERE rm.internal_reference = :ref AND rm.match_type IN ('EXACT_4WAY', 'FUZZY_APPROVED')
+                                 AND sl.upload_id <> :upload)""")
+                .param("ref", reference).param("upload", uploadId).query(Boolean.class).single();
+        if (matchedBefore) {
+            ops.raise("statement_duplicate_rail_line", "high", "rail_tx:" + reference, Map.of(
+                    "upload", uploadId.toString(), "externalReference", String.valueOf(line.externalReference()),
+                    "amount", line.amountPesewas(), "currency", currency,
+                    "note", "An earlier statement already matched this payment. The bank may have moved the money twice."));
+            return false;
+        }
+        switch (status == null ? "" : status) {
+            case "succeeded", "returned" -> {
+                return true;
+            }
+            case "failed" -> {
+                ops.raise("statement_shows_failed_rail_tx", "high", "rail_tx:" + reference, Map.of(
+                        "upload", uploadId.toString(), "externalReference", String.valueOf(line.externalReference()),
+                        "amount", line.amountPesewas(), "currency", currency,
+                        "note", "The bank statement shows money moved for a payment recorded as failed. Do not retry it."));
+                if (rails == null) return false;
+                rails.apply(railTxId, new com.elepay.rails.PaymentRail.Result(com.elepay.rails.PaymentRail.Status.SUCCEEDED,
+                        "statement:" + line.externalReference(), line.amountPesewas(), currency, null, null,
+                        "Shown on bank statement upload " + uploadId), "bank-statement");
+                return true;
+            }
+            default -> {
+                ops.raise("statement_line_rail_not_final", "high", "rail_tx:" + reference, Map.of(
+                        "upload", uploadId.toString(), "externalReference", String.valueOf(line.externalReference()),
+                        "amount", line.amountPesewas(), "currency", currency, "recorded", String.valueOf(status),
+                        "note", "The bank statement shows this payment but ELEPAY has no final outcome for it. Recheck the rail."));
+                return false;
+            }
+        }
+    }
+
     public record StatementUploadRequest(
             @NotBlank String rail,
             @NotBlank String filename,
@@ -141,6 +203,7 @@ public class ReconciliationService {
         Actor actor = Actor.current();
         actor.requireFinance();
         validateStatementLines(request.lines());
+        lockRailReconciliation(request.rail());
         UUID actorUuid = resolveActorUuid(actor.subject());
 
         // Duplicate statement ingestion protection (content SHA-256)
@@ -154,6 +217,17 @@ public class ReconciliationService {
                     () -> doUploadAndReconcile(request, actor, actorUuid));
         }
         return doUploadAndReconcile(request, actor, actorUuid);
+    }
+
+    /**
+     * Imports and approvals must agree on a single winner for each rail payment. Content idempotency alone
+     * does not serialize different statements naming the same payment. The lock is transaction-scoped and
+     * rail-specific, so unrelated payment networks can still reconcile independently.
+     */
+    private void lockRailReconciliation(String rail) {
+        db.sql("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))")
+                .param("key", "statement-reconciliation:" + rail.toLowerCase(Locale.ROOT))
+                .query((rs, i) -> true).single();
     }
 
     private void validateStatementLines(List<StatementLineInput> lines) {
@@ -190,10 +264,10 @@ public class ReconciliationService {
 
         UUID uploadId = UUID.randomUUID();
         db.sql("""
-                INSERT INTO statement_upload (id, rail, filename, uploaded_at, uploaded_by)
-                VALUES (:id, :rail, :filename, now(), :by)""")
+                INSERT INTO statement_upload (id, rail, filename, uploaded_at, uploaded_by, uploader_identities)
+                VALUES (:id, :rail, :filename, now(), :by, :ids)""")
                 .param("id", uploadId).param("rail", request.rail()).param("filename", request.filename())
-                .param("by", actorUuid).update();
+                .param("by", actorUuid).param("ids", identitiesOf(actor)).update();
 
         if (jdbcTemplate != null && request.lines().size() > 100) {
             return uploadAndReconcileBulk(uploadId, request, actor.subject());
@@ -219,7 +293,7 @@ public class ReconciliationService {
                     .param("desc", line.rawDescription()).update();
 
             // 1. Algorithm 049: Exact 4-way matching
-            boolean matched = tryExact4WayMatch(lineId, request.rail(), line, exactRailMatches);
+            boolean matched = tryExact4WayMatch(lineId, uploadId, request.rail(), line, exactRailMatches);
             if (matched) {
                 matchedExact++;
             } else {
@@ -259,7 +333,8 @@ public class ReconciliationService {
     private record BulkLineEntry(UUID lineId, StatementLineInput input, String currency, OffsetDateTime txTime,
                                  String matchStatus, String matchedInternalRef) {}
 
-    private record RailRow(UUID id, String reference, long amount, String currency, String purpose, UUID purposeId) {}
+    private record RailRow(UUID id, String reference, long amount, String currency, String purpose, UUID purposeId,
+                           String status) {}
 
     private UploadResult uploadAndReconcileBulk(UUID uploadId, StatementUploadRequest request, String actorSubject) {
         long tStart = System.nanoTime();
@@ -283,12 +358,12 @@ public class ReconciliationService {
                             WITH refs AS (
                                 SELECT unnest(?::text[]) AS ref
                             )
-                            SELECT rt.id, rt.reference, rt.rail_reference, rt.amount, UPPER(rt.currency), rt.purpose, rt.purpose_id
+                            SELECT rt.id, rt.reference, rt.rail_reference, rt.amount, UPPER(rt.currency), rt.purpose, rt.purpose_id, rt.status
                             FROM rail_transaction rt
                             JOIN refs r ON rt.reference = r.ref
                             WHERE rt.rail = ?
                             UNION ALL
-                            SELECT rt.id, rt.reference, rt.rail_reference, rt.amount, UPPER(rt.currency), rt.purpose, rt.purpose_id
+                            SELECT rt.id, rt.reference, rt.rail_reference, rt.amount, UPPER(rt.currency), rt.purpose, rt.purpose_id, rt.status
                             FROM rail_transaction rt
                             JOIN refs r ON rt.rail_reference = r.ref
                             WHERE rt.rail = ?""")) {
@@ -309,7 +384,8 @@ public class ReconciliationService {
                                         rs.getLong(4),
                                         rs.getString(5),
                                         rs.getString(6),
-                                        rs.getObject(7, UUID.class)
+                                        rs.getObject(7, UUID.class),
+                                        rs.getString(8)
                                 );
                                 allFetchedRows.add(rr);
                                 String r1 = rs.getString(2);
@@ -368,6 +444,11 @@ public class ReconciliationService {
 
             if (matchedRow != null) {
                 requireUniqueExactMatch(exactRailMatches, matchedRow.id(), matchedRow.reference());
+                if (!confirmsRailOutcome(matchedRow.id(), matchedRow.reference(), matchedRow.status(), uploadId, line, cur)) {
+                    matchedRow = null;
+                }
+            }
+            if (matchedRow != null) {
                 matchedExact++;
                 BulkLineEntry entry = new BulkLineEntry(lineId, line, cur, txTime, "MATCHED", matchedRow.reference());
                 entries.add(entry);
@@ -410,6 +491,11 @@ public class ReconciliationService {
                     WHERE rail = :rail
                       AND status IN ('succeeded', 'created', 'pending')
                       AND created_at BETWEEN :from AND :to
+                      -- A payment already reconciled (or proposed) for another line cannot explain this one; a second
+                      -- line for it is a second movement of money and goes to suspense.
+                      AND NOT EXISTS (SELECT 1 FROM reconciliation_match rm
+                                      WHERE rm.internal_reference = rail_transaction.reference
+                                        AND rm.match_type IN ('EXACT_4WAY', 'FUZZY_APPROVED', 'PROPOSED_MATCH'))
                     ORDER BY created_at DESC LIMIT 500""")
                     .param("rail", request.rail())
                     .param("from", minTime)
@@ -422,6 +508,9 @@ public class ReconciliationService {
                             rs.getObject(5, OffsetDateTime.class)
                     }).list();
 
+            // References this upload already matched exactly, or proposed for another line, are not candidates.
+            Set<String> takenInBatch = new HashSet<>();
+            for (BulkLineEntry m : matchedEntries) takenInBatch.add(m.matchedInternalRef());
             for (BulkLineEntry e : pendingUnmatched) {
                 String ref = e.input().externalReference() != null ? e.input().externalReference().trim() : "";
                 String matchedCandRef = null;
@@ -435,6 +524,7 @@ public class ReconciliationService {
                         OffsetDateTime candTime = (OffsetDateTime) cand[4];
 
                         if (!e.currency().equalsIgnoreCase(candCur)) continue;
+                        if (takenInBatch.contains(candRef)) continue;
                         boolean refMatch = candRef.startsWith(ref) || ref.startsWith(candRef)
                                 || (ref.length() >= 6 && candRef.contains(ref))
                                 || (candRef.length() >= 6 && ref.contains(candRef));
@@ -451,6 +541,7 @@ public class ReconciliationService {
                 }
 
                 if (matchedCandRef != null) {
+                    takenInBatch.add(matchedCandRef);
                     matchedFuzzy++;
                     BulkLineEntry fuzzyEntry = new BulkLineEntry(
                             e.lineId(), e.input(), e.currency(), e.txTime(), "PROPOSED_MATCH", matchedCandRef);
@@ -863,13 +954,13 @@ public class ReconciliationService {
         }
     }
 
-    private boolean tryExact4WayMatch(UUID lineId, String rail, StatementLineInput line, Set<UUID> exactRailMatches) {
+    private boolean tryExact4WayMatch(UUID lineId, UUID uploadId, String rail, StatementLineInput line, Set<UUID> exactRailMatches) {
         if (line.externalReference() == null || line.externalReference().isBlank()) return false;
         String cur = normalizeCurrency(line.currency());
 
         // Query rail_transaction for exact reference and currency match
         var txOpt = db.sql("""
-                SELECT id, reference, amount, purpose, purpose_id
+                SELECT id, reference, amount, purpose, purpose_id, status
                 FROM rail_transaction
                 WHERE rail = :rail
                   AND UPPER(currency) = :cur
@@ -878,7 +969,7 @@ public class ReconciliationService {
                 .param("rail", rail).param("cur", cur).param("ref", line.externalReference())
                 .query((rs, i) -> new Object[]{
                         rs.getObject(1, UUID.class), rs.getString(2), rs.getLong(3),
-                        rs.getString(4), rs.getObject(5, UUID.class)
+                        rs.getString(4), rs.getObject(5, UUID.class), rs.getString(6)
                 }).optional();
 
         if (txOpt.isEmpty()) return false;
@@ -897,6 +988,7 @@ public class ReconciliationService {
         if (!commercialExists) return false;
 
         requireUniqueExactMatch(exactRailMatches, txId, reference);
+        if (!confirmsRailOutcome(txId, reference, (String) tx[5], uploadId, line, cur)) return false;
         UUID matchId = UUID.randomUUID();
         db.sql("""
                 INSERT INTO reconciliation_match (id, statement_line_id, internal_reference, match_type, confidence, matched_at)
@@ -972,6 +1064,11 @@ public class ReconciliationService {
                   AND UPPER(currency) = :cur
                   AND status IN ('succeeded', 'created', 'pending')
                   AND created_at BETWEEN :from AND :to
+                  -- A payment already reconciled (or proposed) for another line cannot explain this one; a second
+                  -- line for it is a second movement of money and goes to suspense.
+                  AND NOT EXISTS (SELECT 1 FROM reconciliation_match rm
+                                  WHERE rm.internal_reference = rail_transaction.reference
+                                    AND rm.match_type IN ('EXACT_4WAY', 'FUZZY_APPROVED', 'PROPOSED_MATCH'))
                 ORDER BY created_at DESC LIMIT 500""")
                 .param("rail", rail)
                 .param("cur", cur)
@@ -1019,14 +1116,22 @@ public class ReconciliationService {
     public Map<String, Object> approveFuzzyMatch(@PathVariable UUID matchId) {
         Actor actor = Actor.current();
         actor.requireFinance();
+        // Read the immutable upload rail first, then acquire the same lock as imports, before taking row locks.
+        String rail = db.sql("""
+                SELECT su.rail FROM reconciliation_match rm
+                JOIN statement_line sl ON sl.id = rm.statement_line_id
+                JOIN statement_upload su ON su.id = sl.upload_id WHERE rm.id = :id""")
+                .param("id", matchId).query(String.class).optional()
+                .orElseThrow(() -> ApiException.notFound("Reconciliation match not found"));
+        lockRailReconciliation(rail);
 
         var matchOpt = db.sql("""
                 SELECT rm.id, rm.statement_line_id, rm.internal_reference, rm.match_type,
-                       sl.match_status, su.uploaded_by
+                       sl.match_status, su.uploaded_by, su.uploader_identities
                 FROM reconciliation_match rm
                 JOIN statement_line sl ON sl.id = rm.statement_line_id
                 JOIN statement_upload su ON su.id = sl.upload_id
-                WHERE rm.id = :id FOR UPDATE""")
+                WHERE rm.id = :id FOR UPDATE OF rm, sl""")
                 .param("id", matchId)
                 .query((rs, i) -> Map.of(
                         "id", rs.getObject(1, UUID.class),
@@ -1034,14 +1139,16 @@ public class ReconciliationService {
                         "ref", rs.getString(3),
                         "matchType", rs.getString(4),
                         "status", rs.getString(5),
-                        "uploadedBy", rs.getObject(6, UUID.class) != null ? rs.getObject(6, UUID.class) : UUID.randomUUID()
+                        "uploadedBy", rs.getObject(6, UUID.class) != null ? rs.getObject(6, UUID.class) : UUID.randomUUID(),
+                        "uploaderIdentities", rs.getString(7) != null ? rs.getString(7) : ""
                 )).optional();
 
         if (matchOpt.isEmpty()) {
             throw ApiException.notFound("Reconciliation match not found");
         }
         var match = matchOpt.get();
-        if (!"PROPOSED_MATCH".equalsIgnoreCase((String) match.get("status"))) {
+        if (!"PROPOSED_MATCH".equalsIgnoreCase((String) match.get("status"))
+                || !"PROPOSED_MATCH".equalsIgnoreCase((String) match.get("matchType"))) {
             throw ApiException.conflict("match_not_proposed", "Match is not in PROPOSED_MATCH state");
         }
 
@@ -1049,8 +1156,41 @@ public class ReconciliationService {
         if (actorUuid.equals(match.get("uploadedBy"))) {
             throw ApiException.forbidden("Maker cannot approve their own proposed fuzzy match");
         }
+        refuseSameOrLinkedPerson((String) match.get("uploaderIdentities"), actor,
+                "Maker cannot approve their own proposed fuzzy match");
 
         UUID lineId = (UUID) match.get("lineId");
+        String reference = (String) match.get("ref");
+        boolean alreadyMatched = db.sql("""
+                SELECT EXISTS (SELECT 1 FROM reconciliation_match
+                               WHERE internal_reference = :ref AND id <> :id
+                               AND match_type IN ('EXACT_4WAY', 'FUZZY_APPROVED'))""")
+                .param("ref", reference).param("id", matchId).query(Boolean.class).single();
+        if (alreadyMatched) {
+            throw ApiException.conflict("duplicate_statement_match",
+                    "This payment was matched before this proposal could be approved. Review both statement lines.");
+        }
+
+        // A fuzzy proposal is only a candidate, not payment evidence. Re-read the actual attempt under a row
+        // lock: a prior candidate can still be pending, have failed or returned, or no longer fit the statement.
+        var current = db.sql("""
+                SELECT rt.id, rt.reference, rt.amount, UPPER(rt.currency), rt.purpose, rt.purpose_id, rt.status
+                FROM rail_transaction rt JOIN statement_line sl ON sl.id = :lid
+                WHERE rt.rail = :rail AND rt.reference = :ref
+                  AND UPPER(rt.currency) = UPPER(sl.currency)
+                  AND abs(rt.amount - sl.amount_pesewas) <= 200
+                  AND rt.created_at BETWEEN sl.transaction_time - interval '24 hours'
+                                        AND sl.transaction_time + interval '24 hours'
+                FOR UPDATE OF rt""")
+                .param("lid", lineId).param("rail", rail).param("ref", reference)
+                .query((rs, i) -> new RailRow(rs.getObject(1, UUID.class), rs.getString(2), rs.getLong(3),
+                        rs.getString(4), rs.getString(5), rs.getObject(6, UUID.class), rs.getString(7))).optional();
+        if (current.isEmpty() || !"succeeded".equals(current.get().status())
+                || !checkCommercialRecordExists(current.get().purpose(), current.get().purposeId(), current.get().id())) {
+            throw ApiException.conflict("rail_not_confirmed",
+                    "The proposed rail payment is not confirmed as successful. Recheck the rail before approving.");
+        }
+
         db.sql("UPDATE statement_line SET match_status = 'MATCHED' WHERE id = :id").param("id", lineId).update();
         db.sql("UPDATE reconciliation_match SET match_type = 'FUZZY_APPROVED' WHERE id = :id").param("id", matchId).update();
 
@@ -1215,9 +1355,9 @@ public class ReconciliationService {
         db.sql("""
                 UPDATE suspense_item
                 SET status = 'PROPOSED', proposed_by = :by, proposed_action = :action,
-                    proposed_target_account = :target
+                    proposed_target_account = :target, proposer_identities = :ids
                 WHERE id = :id""")
-                .param("by", actorUuid).param("action", request.action())
+                .param("by", actorUuid).param("ids", identitiesOf(actor)).param("action", request.action())
                 .param("target", targetAccount).param("id", request.id()).update();
 
         audit.record(actor.subject(), "suspense.proposed", "suspense:" + request.id(),
@@ -1250,7 +1390,8 @@ public class ReconciliationService {
 
         db.sql("""
                 UPDATE suspense_item
-                SET status = 'OPEN', proposed_by = NULL, proposed_action = NULL, proposed_target_account = NULL
+                SET status = 'OPEN', proposed_by = NULL, proposed_action = NULL, proposed_target_account = NULL,
+                    proposer_identities = NULL
                 WHERE id = :id""")
                 .param("id", id).update();
 
@@ -1295,6 +1436,9 @@ public class ReconciliationService {
         if (item.proposedBy() != null && item.proposedBy().equals(actorUuid)) {
             throw ApiException.forbidden("Maker cannot approve their own suspense resolution proposal");
         }
+        String proposerIdentities = db.sql("SELECT proposer_identities FROM suspense_item WHERE id = :id")
+                .param("id", id).query((rs, n) -> rs.getString(1)).single();
+        refuseSameOrLinkedPerson(proposerIdentities, actor, "Maker cannot approve their own suspense resolution proposal");
 
         // Post clearing entry in double-entry ledger using currency-specific suspense account
         if (item.proposedTargetAccount() != null && !item.proposedTargetAccount().isBlank()) {
@@ -1354,6 +1498,32 @@ public class ReconciliationService {
                 rs.getObject(12, OffsetDateTime.class),
                 rs.getString(13)
         );
+    }
+
+    /** Every identifier of the signed-in person (subject, e-mail, uid), one per line, for a later dual-control check. */
+    private static String identitiesOf(Actor actor) {
+        return String.join("\n", com.elepay.security.MakerCheckerService.currentActorIdentityTokens(actor.subject()));
+    }
+
+    /**
+     * The same dual-control rule the maker-checker queue applies: the checker may not be the maker under another
+     * sign-in (native e-mail vs. identity provider), may not have granted the maker's role or had theirs granted by
+     * the maker, and neither role may still be cooling (audit 2026-12-20, finding RECON-1).
+     */
+    private void refuseSameOrLinkedPerson(String makerIdentities, Actor checker, String selfMessage) {
+        if (makerIdentities == null || makerIdentities.isBlank()) return;
+        Set<String> makerIds = new LinkedHashSet<>(Arrays.asList(makerIdentities.split("\n")));
+        Set<String> checkerIds = com.elepay.security.MakerCheckerService.currentActorIdentityTokens(checker.subject());
+        if (com.elepay.security.MakerCheckerService.identitiesOverlap(makerIds, checkerIds)) {
+            throw new ApiException(org.springframework.http.HttpStatus.FORBIDDEN, "maker_checker_self_approval", selfMessage);
+        }
+        if (staffGrants == null) return;
+        Set<UUID> makerAccounts = staffGrants.accountsFor(makerIds);
+        var conflict = staffGrants.approvalConflict(makerAccounts, staffGrants.accountsFor(checkerIds));
+        if (conflict.isEmpty()) conflict = staffGrants.makerNoLongerAuthorised(makerAccounts);
+        if (conflict.isPresent()) {
+            throw new ApiException(org.springframework.http.HttpStatus.FORBIDDEN, conflict.get().code(), conflict.get().message());
+        }
     }
 
     private static UUID resolveActorUuid(String subject) {

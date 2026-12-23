@@ -9,7 +9,7 @@ import {
   KDS_CANCEL_REASONS, LANES, load, nextStatus, save, settle, stationStatus, storageKey, urgency, visible, isPermanentActionFailure, settleAcknowledgedAction,
   type BumpResult, type KdsState, type QueuedAction, type Status, type SyncResult, type TicketView,
 } from "./kds/engine";
-import { kitchenSetupKey, staffKitchenScope } from "./kds/setup";
+import { kitchenLaunchMerchant, kitchenLaunchPath, kitchenSetupKey, staffKitchenScope } from "./kds/setup";
 import "./kds/kitchen.css";
 import { BrandMark, IconAlertTriangle, IconChefHat, IconPrinter, IconWifi, IconWifiOff } from "./ui/Icons";
 
@@ -29,6 +29,7 @@ function readSetup(key: string | null): Setup | null {
 
 /** Full-screen kitchen display for tablets and POS screens. Lives at /kitchen. */
 export function Kitchen() {
+  const requested = new URLSearchParams(window.location.search).get("shop");
   const [device, setDevice] = useState<DeviceCredential | null>(loadDevice);
   const [pairIntent,setPairIntent]=useState(()=>readKitchenPairing(window.location.hash));
   useEffect(()=>{
@@ -56,7 +57,8 @@ export function Kitchen() {
         const scope = token ? await staffKitchenScope(token) : null;
         if (!cancelled) {
           setStaffScope(scope);
-          setSetup(readSetup(kitchenSetupKey(false, scope)));
+          // A manager's link must select a currently assigned restaurant, not restore another saved board.
+          setSetup(requested === null ? readSetup(kitchenSetupKey(false, scope)) : null);
           setStaff(!!token);
         }
       } catch {
@@ -64,7 +66,7 @@ export function Kitchen() {
       }
     })();
     return () => { cancelled = true; };
-  }, [device]);
+  }, [device, requested]);
 
   useEffect(() => {
     // Lets the tablet reopen the screen without internet after a power cut.
@@ -98,8 +100,15 @@ export function Kitchen() {
     try { store()?.removeItem(kitchenSetupKey(true, null)!); } catch { /* ignore */ }
     setStaff(null); setStaffScope(null); setSetup(null); setStarted(false);
   };
+  if (device && requested !== null && requested !== device.merchantId) {
+    return <main className="kitchen-start"><div className="kitchen-start-card">
+      <h1>Kitchen screen is already paired</h1>
+      <p role="alert">This screen is paired to {device.merchantName}, not the restaurant in this link.</p>
+      <a href="/kitchen">Open the paired kitchen screen</a>
+    </div></main>;
+  }
   if (!device && !pairIntent && staff === null) return null;
-  if (!device && (pairIntent || !staff)) return <PairScreen initial={pairIntent} onPaired={(d) => {
+  if (!device && (pairIntent || !staff)) return <PairScreen initial={pairIntent} requested={requested} onPaired={(d) => {
     setPairIntent(null); saveDevice(d); setDevice(d);
     if (d.stationId && d.stationName) {
       const s: Setup = { merchantId: d.merchantId, merchantName: d.merchantName, stationId: d.stationId, stationName: d.stationName, hasPrinter: Boolean(d.hasPrinter) };
@@ -109,7 +118,7 @@ export function Kitchen() {
       setSetup(null);
     }
   }} />;
-  if (!setup) return <SetupScreen client={client} device={device} onDone={(s) => { try { if (setupKey) store()?.setItem(setupKey, JSON.stringify(s)); } catch { /* ignore */ } setSetup(s); }} />;
+  if (!setup) return <SetupScreen client={client} device={device} requested={requested} onDone={(s) => { try { if (setupKey) store()?.setItem(setupKey, JSON.stringify(s)); } catch { /* ignore */ } setSetup(s); }} />;
   if (!started) {
     return (
       <main className="kitchen-start">
@@ -148,7 +157,8 @@ export function Kitchen() {
 }
 
 /** First run on a kitchen tablet: pair it with the codes a manager shows in the dashboard. */
-function PairScreen({ initial, onPaired }: { initial: {merchantCode:string;code:string} | null; onPaired: (d: DeviceCredential) => void }) {
+function PairScreen({ initial, requested, onPaired }: { initial: {merchantCode:string;code:string} | null;
+  requested: string | null; onPaired: (d: DeviceCredential) => void }) {
   const [merchantCode, setMerchantCode] = useState(initial?.merchantCode ?? "");
   const [code, setCode] = useState(initial?.code ?? "");
   const [name, setName] = useState("Kitchen tablet");
@@ -180,37 +190,59 @@ function PairScreen({ initial, onPaired }: { initial: {merchantCode:string;code:
           <button className="kitchen-big" type="submit" disabled={busy}>{busy ? "Pairing…" : "Pair Device"}</button>
         </form>
         <p className="small" style={{ color: "#8fa39a", marginTop: "1rem" }}>
-          Staff with an ELEPAY login can <a href="/merchant">sign in</a> instead, then come back to /kitchen.
+          {requested ? <>Staff can sign in at <a href="/restaurant-manager">Restaurant Manager</a> and return to <a href={kitchenLaunchPath(requested)}>this kitchen link</a>.</>
+            : <>Staff with an ELEPAY login can <a href="/merchant">sign in</a> instead, then come back to /kitchen.</>}
         </p>
       </div>
     </main>
   );
 }
 
-function SetupScreen({ client, device, onDone }: { client: KitchenCall; device: DeviceCredential | null; onDone: (s: Setup) => void }) {
+function SetupScreen({ client, device, requested, onDone }: { client: KitchenCall; device: DeviceCredential | null;
+  requested: string | null; onDone: (s: Setup) => void }) {
   const [merchants, setMerchants] = useState<MerchantView[]>([]);
   const [merchantId, setMerchantId] = useState("");
+  const [merchantsLoading, setMerchantsLoading] = useState(!device);
   const [stationList, setStationList] = useState<{ merchantId: string; items: Station[] } | null>(null);
+  const [stationsLoading, setStationsLoading] = useState(false);
   const stations = stationList?.merchantId === merchantId ? stationList.items : [];
   const [error, setError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     if (device) {
       setMerchants([{ id: device.merchantId, tradingName: device.merchantName, role: "device" }]);
       setMerchantId(device.merchantId);
+      setMerchantsLoading(false);
       return;
     }
-    client<MerchantView[]>("/v1/merchants").then((m) => { setMerchants(m); if (m[0]) setMerchantId(m[0].id); })
-      .catch((e) => setError(e instanceof ApiError && e.status === 401 ? "Sign in first, then come back to /kitchen." : String(e.message ?? e)));
-  }, [client, device]);
+    let current = true;
+    setMerchantsLoading(true);
+    setError(null);
+    client<MerchantView[]>("/v1/merchants").then((m) => {
+      if (!current) return;
+      const selected = kitchenLaunchMerchant(m, requested);
+      setMerchants(m);
+      setMerchantId(selected?.id ?? "");
+      if (requested !== null && !selected) setError("The linked kitchen is not available to your signed-in account.");
+    }).catch((e) => {
+      if (current) setError(e instanceof ApiError && e.status === 401 ? "Sign in first, then come back to this kitchen link." : String(e.message ?? e));
+    }).finally(() => {
+      if (current) setMerchantsLoading(false);
+    });
+    return () => { current = false; };
+  }, [client, device, requested, reloadKey]);
   useEffect(() => {
     if (!merchantId) return;
     let cancelled = false;
-    client<Station[]>(`${BASE}/stations/merchant/${merchantId}`)
+    setStationsLoading(true);
+    setError(null);
+    client<Station[]>(`${BASE}/stations/merchant/${encodeURIComponent(merchantId)}`)
       .then(items => { if (!cancelled) setStationList({ merchantId, items }); })
-      .catch(e => { if (!cancelled) setError(String(e.message ?? e)); });
+      .catch(e => { if (!cancelled) setError(String(e.message ?? e)); })
+      .finally(() => { if (!cancelled) setStationsLoading(false); });
     return () => { cancelled = true; };
-  }, [merchantId, client]);
+  }, [merchantId, client, reloadKey]);
 
   const merchant = merchants.find((m) => m.id === merchantId);
   return (
@@ -223,10 +255,16 @@ function SetupScreen({ client, device, onDone }: { client: KitchenCall; device: 
           </span>
         </div>
         <h1>Set up this kitchen screen</h1>
-        {error && <p className="notice error">{error}</p>}
-        {merchants.length > 1 && (
+        {error && (
+          <p className="notice error" role="alert">
+            {error}{" "}
+            <button type="button" className="link" onClick={() => setReloadKey((n) => n + 1)}>Retry</button>
+          </p>
+        )}
+        {merchantsLoading && <p className="small" role="status" style={{ color: "#9cb0a7" }}>Loading restaurants…</p>}
+        {requested === null && merchants.length > 1 && (
           <label>Restaurant
-            <select value={merchantId} onChange={(e) => setMerchantId(e.target.value)}>
+            <select value={merchantId} onChange={(e) => { setError(null); setMerchantId(e.target.value); }}>
               {merchants.map((m) => <option key={m.id} value={m.id}>{m.tradingName}</option>)}
             </select>
           </label>
@@ -234,13 +272,16 @@ function SetupScreen({ client, device, onDone }: { client: KitchenCall; device: 
         {merchant && (
           <div className="kitchen-choices" style={{ marginTop: "1rem" }}>
             <p className="small">Which station is this screen for?</p>
-            <button className="kitchen-big" onClick={() => onDone({ merchantId, merchantName: merchant.tradingName, stationId: null,
+            <button type="button" className="kitchen-big" onClick={() => onDone({ merchantId, merchantName: merchant.tradingName, stationId: null,
               stationName: "All orders (expo / pass)", hasPrinter: false })}>All orders (expo / pass)</button>
             {stations.map((s) => (
-              <button key={s.id} className="kitchen-big secondary" onClick={() => onDone({ merchantId, merchantName: merchant.tradingName,
+              <button type="button" key={s.id} className="kitchen-big secondary" onClick={() => onDone({ merchantId, merchantName: merchant.tradingName,
                 stationId: s.id, stationName: s.name, hasPrinter: !!s.printerAddress })}>{s.name}</button>
             ))}
-            {stations.length === 0 && <p className="small" style={{ color: "#8fa39a" }}>No stations yet. A manager can add Kitchen, Grill, Drinks… in Restaurant &amp; KDS.</p>}
+            {stationsLoading && <p className="small" role="status" style={{ color: "#9cb0a7" }}>Loading stations…</p>}
+            {!stationsLoading && !error && stations.length === 0 && (
+              <p className="small" style={{ color: "#8fa39a" }}>No stations yet. A manager can add Kitchen, Grill, Drinks… in Restaurant &amp; KDS.</p>
+            )}
           </div>
         )}
       </div>
@@ -428,8 +469,12 @@ function KitchenScreen({ setup, client, paired, onUnpair, onChangeStation, cache
 
   const reprint = async (ticketId: string) => {
     setMenuFor(null);
+    if (!setup.stationId) {
+      setNotice("Select a station with a printer before reprinting.");
+      return;
+    }
     try {
-      await client(`${BASE}/tickets/${ticketId}/reprint?stationId=${setup.stationId}`, { method: "POST" });
+      await client(`${BASE}/tickets/${encodeURIComponent(ticketId)}/reprint?stationId=${encodeURIComponent(setup.stationId)}`, { method: "POST" });
       setNotice("Sent to the printer.");
     } catch (e) {
       setNotice(`Could not reprint: ${e instanceof Error ? e.message : e}`);
@@ -527,8 +572,8 @@ function KitchenScreen({ setup, client, paired, onUnpair, onChangeStation, cache
         </div>
       )}
       {signedOut && (paired
-        ? <div className="kitchen-alert"><IconAlertTriangle size={18} /> This device was removed in the dashboard. <button className="link" onClick={onUnpair}>Pair it again</button></div>
-        : <div className="kitchen-alert"><IconAlertTriangle size={18} /> This screen has been signed out. Sign in again to keep receiving orders.</div>)}
+        ? <div className="kitchen-alert"><IconAlertTriangle size={18} /> This device was removed in the dashboard. <button type="button" className="link" onClick={onUnpair}>Pair it again</button></div>
+        : <div className="kitchen-alert"><IconAlertTriangle size={18} /> This screen has been signed out. <a href="/restaurant-manager">Sign in again</a> to keep receiving orders.</div>)}
       {state.printerFailures.map((f) => (
         <div key={f.id} className="kitchen-alert">
           <IconPrinter size={18} />

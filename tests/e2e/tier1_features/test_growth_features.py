@@ -34,7 +34,7 @@ class TestGrowthFeatures(OpaqueTestCase):
             expected_status=200,
         )
         self.assertEqual(res_local.body.get("status"), "verified")
-        self.assertEqual(res_local.body.get("verifiedName"), "Ama Format Tester")
+        self.assertEqual(res_local.body.get("verifiedName"), "Ama F*** T***")
 
         # Test international format
         res_intl = self.client.call(
@@ -44,7 +44,7 @@ class TestGrowthFeatures(OpaqueTestCase):
             body={"rail": "wallet", "phone": intl_fmt},
             expected_status=200,
         )
-        self.assertEqual(res_intl.body.get("verifiedName"), "Ama Format Tester")
+        self.assertEqual(res_intl.body.get("verifiedName"), "Ama F*** T***")
 
         # Test spaced format
         res_spaced = self.client.call(
@@ -54,7 +54,7 @@ class TestGrowthFeatures(OpaqueTestCase):
             body={"rail": "wallet", "phone": spaced_fmt},
             expected_status=200,
         )
-        self.assertEqual(res_spaced.body.get("verifiedName"), "Ama Format Tester")
+        self.assertEqual(res_spaced.body.get("verifiedName"), "Ama F*** T***")
 
     def test_tc_t1_j_02_wallet_statement_and_spending_history(self):
         """TC-T1-J-02: Query wallet statement and verify chronological ledger entries and running balance."""

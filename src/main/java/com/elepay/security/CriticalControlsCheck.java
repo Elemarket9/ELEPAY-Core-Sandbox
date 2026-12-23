@@ -28,7 +28,8 @@ import org.springframework.stereotype.Component;
 @Profile("prod | (!test & !sandbox & !dev)")
 public class CriticalControlsCheck implements SmartInitializingSingleton {
     /** Money-moving components that must be present and fully wired in production. */
-    static final Set<String> REQUIRED_COMPONENTS = Set.of("Wallets", "Payouts");
+    static final Set<String> REQUIRED_COMPONENTS = Set.of(
+            "Wallets", "Payouts", "CheckoutCompletionService", "CheckoutRefundService");
 
     private final ObjectProvider<MoneyControlsReport> reports;
 

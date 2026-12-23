@@ -35,15 +35,41 @@ public class AgentCommissionEngine {
 
     record FloatRow(UUID floatId, UUID agentId, long available, long accrued) {}
 
+    private static final int DEFAULT_RATE_BPS = 50;
+    private static final long DEFAULT_MIN_COMMISSION_PESEWAS = 50L;
+    private static final int DEFAULT_PLATFORM_SHARE_BPS = 2000;
+
+    private int defaultRateBps = DEFAULT_RATE_BPS;
+    private long defaultMinCommissionPesewas = DEFAULT_MIN_COMMISSION_PESEWAS;
+    private int defaultPlatformShareBps = DEFAULT_PLATFORM_SHARE_BPS;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setDefaults(
+            @org.springframework.beans.factory.annotation.Value("${elepay.agents.default-commission-rate-bps:50}") int defaultRateBps,
+            @org.springframework.beans.factory.annotation.Value("${elepay.agents.default-min-commission-pesewas:50}") long defaultMinCommissionPesewas,
+            @org.springframework.beans.factory.annotation.Value("${elepay.agents.default-platform-share-bps:2000}") int defaultPlatformShareBps
+    ) {
+        if (defaultRateBps >= 0) this.defaultRateBps = defaultRateBps;
+        if (defaultMinCommissionPesewas >= 0) this.defaultMinCommissionPesewas = defaultMinCommissionPesewas;
+        if (defaultPlatformShareBps >= 0 && defaultPlatformShareBps <= 10_000) this.defaultPlatformShareBps = defaultPlatformShareBps;
+    }
+
+    static long multiplyBpsHalfUp(long amount, int bps) {
+        return java.math.BigDecimal.valueOf(amount)
+                .multiply(java.math.BigDecimal.valueOf(bps))
+                .divide(java.math.BigDecimal.valueOf(10_000L), 0, java.math.RoundingMode.HALF_UP)
+                .longValueExact();
+    }
+
+    private CommissionCalculation defaultFallback(long amountPesewas) {
+        long gross = Math.max(defaultMinCommissionPesewas, multiplyBpsHalfUp(amountPesewas, defaultRateBps));
+        long platformShare = multiplyBpsHalfUp(gross, defaultPlatformShareBps);
+        return new CommissionCalculation(gross, gross - platformShare, platformShare, defaultRateBps, defaultPlatformShareBps);
+    }
+
     public CommissionCalculation calculateCommission(String kycTier, String transactionType, long amountPesewas) {
         if (db == null) {
-            long gross = Math.max(50L, BigInteger.valueOf(amountPesewas)
-                    .multiply(BigInteger.valueOf(50L))
-                    .divide(BigInteger.valueOf(10000L)).longValueExact());
-            long plat = BigInteger.valueOf(gross)
-                    .multiply(BigInteger.valueOf(20L))
-                    .divide(BigInteger.valueOf(100L)).longValueExact();
-            return new CommissionCalculation(gross, gross - plat, plat, 50, 2000);
+            return defaultFallback(amountPesewas);
         }
         return db.sql("""
             SELECT commission_rate_bps, fixed_commission_pesewas, platform_share_bps
@@ -57,27 +83,13 @@ public class AgentCommissionEngine {
             long fixed = rs.getLong("fixed_commission_pesewas");
             int platBps = rs.getInt("platform_share_bps");
 
-            long variable = BigInteger.valueOf(amountPesewas)
-                    .multiply(BigInteger.valueOf(rateBps))
-                    .divide(BigInteger.valueOf(10000L)).longValueExact();
+            long variable = multiplyBpsHalfUp(amountPesewas, rateBps);
             long gross = fixed + variable;
-
-            long platformShare = BigInteger.valueOf(gross)
-                    .multiply(BigInteger.valueOf(platBps))
-                    .divide(BigInteger.valueOf(10000L)).longValueExact();
+            long platformShare = multiplyBpsHalfUp(gross, platBps);
             long agentShare = gross - platformShare;
 
             return new CommissionCalculation(gross, agentShare, platformShare, rateBps, platBps);
-        }).optional().orElseGet(() -> {
-            // Default fallback calculation: 50 bps, 80/20 split
-            long gross = Math.max(50L, BigInteger.valueOf(amountPesewas)
-                    .multiply(BigInteger.valueOf(50L))
-                    .divide(BigInteger.valueOf(10000L)).longValueExact());
-            long plat = BigInteger.valueOf(gross)
-                    .multiply(BigInteger.valueOf(20L))
-                    .divide(BigInteger.valueOf(100L)).longValueExact();
-            return new CommissionCalculation(gross, gross - plat, plat, 50, 2000);
-        });
+        }).optional().orElseGet(() -> defaultFallback(amountPesewas));
     }
 
     @Transactional

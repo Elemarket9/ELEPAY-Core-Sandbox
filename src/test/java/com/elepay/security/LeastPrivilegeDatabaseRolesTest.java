@@ -214,6 +214,104 @@ class LeastPrivilegeDatabaseRolesTest {
     }
 
     @Test
+    void everyTableTheApplicationDeletesFromAllowsDelete() throws Exception {
+        // Audit 2026-12-20, finding DB-1: a DELETE the app issues against a table missing from afterMigrate's
+        // list fails with 42501 in production only (removing a return domain, revoking a table QR link, every tap).
+        var pattern = java.util.regex.Pattern.compile("(?i)DELETE\\s+FROM\\s+([a-z_][a-z0-9_]*)");
+        var tables = new java.util.TreeSet<String>();
+        try (var files = Files.walk(Path.of("src/main/java"))) {
+            for (Path f : files.filter(p -> p.toString().endsWith(".java")).toList()) {
+                var m = pattern.matcher(Files.readString(f));
+                while (m.find()) tables.add(m.group(1).toLowerCase(java.util.Locale.ROOT));
+            }
+        }
+        assertThat(tables).contains("distributed_lock", "pos_tap_pass", "restaurant_table_link", "checkout_return_domain");
+        for (String table : tables) {
+            assertThat(privileges(table)).as(table).contains("DELETE");
+            app().sql("DELETE FROM " + table + " WHERE false").update();
+        }
+    }
+
+    @Test
+    void theAppCannotOpenALedgerAccountWithABalance() {
+        // Audit 2026-12-20, finding DB-2.
+        assertThatThrownBy(() -> app().sql("""
+                INSERT INTO ledger_account (code, owner_type, bucket, currency, allow_negative, balance)
+                VALUES ('system:probe:' || gen_random_uuid(), 'system', 'clearing', 'GHS', false, 500000000)""").update())
+                .isInstanceOf(DataAccessException.class)
+                .satisfies(e -> assertThat(sqlState(e)).isEqualTo("55000"));
+    }
+
+    @Test
+    void aTemporaryTriggerCannotChangeABalance() throws Exception {
+        // Audit 2026-12-20, finding DB-2: a pg_temp trigger function runs at trigger depth 2 as elepay_app.
+        try (var c = appDs().getConnection(); var st = c.createStatement()) {
+            st.execute("CREATE TEMP TABLE probe_rows (x int)");
+            st.execute("""
+                    CREATE FUNCTION pg_temp.bump() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        UPDATE public.ledger_account SET balance = balance + 1
+                        WHERE id = (SELECT min(id) FROM public.ledger_account);
+                        RETURN NEW;
+                    END $$""");
+            st.execute("CREATE TRIGGER probe_bump AFTER INSERT ON probe_rows FOR EACH ROW EXECUTE FUNCTION pg_temp.bump()");
+            assertThatThrownBy(() -> st.execute("INSERT INTO probe_rows VALUES (1)"))
+                    .isInstanceOf(java.sql.SQLException.class)
+                    .satisfies(e -> assertThat(((java.sql.SQLException) e).getSQLState()).isEqualTo("55000"));
+        }
+    }
+
+    @Test
+    void aProposalCannotBeInsertedAlreadyApproved() {
+        // Audit 2026-12-20, finding DB-2.
+        assertThatThrownBy(() -> app().sql("""
+                INSERT INTO maker_checker_proposal (id, action_type, resource_type, resource_id, payload, reason,
+                    status, proposed_by, reviewed_by, proposed_at, expires_at)
+                VALUES (gen_random_uuid(), 'FORCE_SETTLEMENT', 'settlement', 'all', '{}'::jsonb, 'probe',
+                    'APPROVED', 'maker', 'someone-else', now(), now() + interval '1 hour')""").update())
+                .isInstanceOf(DataAccessException.class)
+                .satisfies(e -> assertThat(sqlState(e)).isEqualTo("42501"));
+    }
+
+    @Test
+    void aBalancedJournalPostingStillMovesBalancesAsTheApp() {
+        // journal_entry_apply now runs as the table owner; postings by elepay_app must still work.
+        var tx = new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(appDs()));
+        String a = "system:lp-a:" + random().substring(0, 8);
+        String b = "system:lp-b:" + random().substring(0, 8);
+        tx.executeWithoutResult(s -> {
+            var db = JdbcClient.create(appDs());
+            for (String code : List.of(a, b)) {
+                db.sql("INSERT INTO ledger_account (code, owner_type, bucket, currency, allow_negative) "
+                        + "VALUES (:c, 'system', 'clearing', 'GHS', true)").param("c", code).update();
+            }
+        });
+        var dataSource = new org.springframework.jdbc.datasource.SingleConnectionDataSource(
+                jdbcUrl, "elepay_app", appPassword, true);
+        try {
+            var db = JdbcClient.create(dataSource);
+            var manager = new org.springframework.jdbc.datasource.DataSourceTransactionManager(dataSource);
+            new org.springframework.transaction.support.TransactionTemplate(manager).executeWithoutResult(s -> {
+                java.util.UUID id = java.util.UUID.randomUUID();
+                db.sql("""
+                        INSERT INTO journal_transaction (id, idempotency_scope, idempotency_key, request_hash, kind, description, metadata)
+                        VALUES (:id, 'lp', CAST(:id AS text), 'h', 'probe', 'probe', '{}'::jsonb)""").param("id", id).update();
+                db.sql("""
+                        INSERT INTO journal_entry (transaction_id, line, account_id, currency, amount)
+                        SELECT :id, 0, id, 'GHS', -700 FROM ledger_account WHERE code = :a
+                        UNION ALL
+                        SELECT :id, 1, id, 'GHS', 700 FROM ledger_account WHERE code = :b""")
+                        .param("id", id).param("a", a).param("b", b).update();
+            });
+            assertThat(db.sql("SELECT balance FROM ledger_account WHERE code = :b").param("b", b)
+                    .query(Long.class).single()).isEqualTo(700L);
+        } finally {
+            dataSource.destroy();
+        }
+    }
+
+    @Test
     void auditAppendWorksWithSelectInsertOnly() {
         var keys = new IntegrityKeys(Base64.getEncoder().encodeToString(bytes(64)), "",
                 pkcs8("Ed25519", null), pkcs8("ML-DSA", MLDSAParameterSpec.ml_dsa_65), false);

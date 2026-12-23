@@ -10,10 +10,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import java.util.UUID;
 
 @DisplayName("Algorithm 036: Chargeback Prediction and Multi-Currency Dispute Fee Handling")
-class ChargebackPredictorTest extends PostgresTestBase {
+class ChargebackPredictionServiceUsdTest extends PostgresTestBase {
 
     @Autowired ChargebackPredictionService chargebackPredictionService;
-    @Autowired ChargebackPredictor chargebackPredictor;
 
     @Test
     @DisplayName("Algorithm 036: Multi-currency dispute fee conversion does not corrupt foreign currencies with flat GHS fees")
@@ -43,7 +42,7 @@ class ChargebackPredictorTest extends PostgresTestBase {
                 0
         );
 
-        var assessment = chargebackPredictor.predictChargeback(usdProfile);
+        var assessment = chargebackPredictionService.predictChargeback(usdProfile);
         assertThat(assessment).isNotNull();
         assertThat(assessment.calibratedProbability()).isGreaterThan(0.0).isLessThan(0.05);
         assertThat(assessment.recommendedAction()).isEqualTo(ChargebackPredictionService.SettlementAction.CLEAR);

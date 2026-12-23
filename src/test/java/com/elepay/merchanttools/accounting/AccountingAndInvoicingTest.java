@@ -139,6 +139,26 @@ public class AccountingAndInvoicingTest extends PostgresTestBase {
     }
 
     @Test
+    void listingUsesTheSameInclusiveExpiryDateAsConversion() {
+        UUID merchantId = UUID.randomUUID();
+        LocalDate today = LocalDate.now();
+        var lines = List.of(new InvoiceAndQuoteService.InvoiceItemCommand("Consultation", 1, 1_000L, 0, 0L));
+        var expired = invoiceService.createQuote(merchantId, "Q-PAST", null, "Past quote", null, null,
+                today.minusDays(2), today.minusDays(1), lines, null);
+        var dueToday = invoiceService.createQuote(merchantId, "Q-TODAY", null, "Current quote", null, null,
+                today.minusDays(2), today, lines, null);
+
+        var list = invoiceService.listQuotes(merchantId);
+        assertThat(list).filteredOn(q -> q.id().equals(expired.id())).singleElement()
+                .satisfies(q -> assertThat(q.status()).isEqualTo("EXPIRED"));
+        assertThat(list).filteredOn(q -> q.id().equals(dueToday.id())).singleElement()
+                .satisfies(q -> assertThat(q.status()).isEqualTo("DRAFT"));
+        assertThatThrownBy(() -> invoiceService.convertQuoteToInvoice(merchantId, expired.id(), null, null))
+                .hasMessage("Expired quote cannot be converted to an invoice");
+        assertThat(invoiceService.listInvoices(merchantId)).isEmpty();
+    }
+
+    @Test
     @DisplayName("Domain 5: Complete Invoicing, Quote Conversion, Payment Links, and AR Aging")
     void testInvoicingQuoteAndArAging() {
         UUID merchantId = UUID.randomUUID();

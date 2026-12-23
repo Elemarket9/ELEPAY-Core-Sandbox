@@ -30,6 +30,6 @@ class DisputeApprovalHandler implements ApprovedActionHandler {
         String note = rawNote == null || "null".equals(rawNote) ? null : String.valueOf(rawNote);
         checkouts.resolveDispute(proposal.reviewedBy(), id, outcome, note);
         // approve() is transactional: submit the rail refund only once the approval commits.
-        checkouts.disputeRefundRailTx(id).ifPresent(tx -> AfterCommit.run(() -> rails.submit(tx)));
+        checkouts.disputeRefundRailTx(id).ifPresent(tx -> AfterCommit.run(() -> rails.submitDetached(tx)));
     }
 }

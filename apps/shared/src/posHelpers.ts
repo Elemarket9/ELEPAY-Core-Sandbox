@@ -195,6 +195,16 @@ export function isTerminalStatusFailed(status?: string | null): boolean {
   return s === "FAILED" || s === "EXPIRED" || s === "CANCELLED" || s === "DECLINED";
 }
 
+/** For a USSD bill, never clear pending state or unlock the till unless cancellation is confirmed. */
+export function canClearPendingTenderAfterCancel(isUssd: boolean, cancelConfirmed: boolean): boolean {
+  return !isUssd || cancelConfirmed;
+}
+
+/** True only when an async modal request still belongs to the currently open modal session. */
+export function isCurrentTenderModalRequest(currentSeq: number, requestSeq: number, visible: boolean): boolean {
+  return visible && currentSeq === requestSeq;
+}
+
 export function normalizeTenderResult(res: TenderInitiation): NormalizedTenderResult {
   return {
     checkoutRef: res.checkoutRef ?? res.checkoutReference ?? res.reference ?? null,
@@ -208,6 +218,9 @@ export function normalizeTenderResult(res: TenderInitiation): NormalizedTenderRe
   };
 }
 
+/** Maximum POS order tax rate matching the backend's 0..5000 bps validation. */
+export const MAX_TAX_PERCENT = 50;
+
 export function computeCartTotals(
   cart: PosCartLine[],
   discountPesewas: number | null,
@@ -217,7 +230,8 @@ export function computeCartTotals(
   const rawDiscount = discountPesewas ?? 0;
   const effectiveDiscount = Math.min(Math.max(0, rawDiscount), subtotal);
   const taxableBase = Math.max(0, subtotal - effectiveDiscount);
-  const safeTaxRate = Number.isFinite(taxRatePercent) && taxRatePercent >= 0 && taxRatePercent <= 100 ? taxRatePercent : 0;
+  const safeTaxRate =
+    Number.isFinite(taxRatePercent) && taxRatePercent >= 0 && taxRatePercent <= MAX_TAX_PERCENT ? taxRatePercent : 0;
   const tax = Math.round((taxableBase * safeTaxRate) / 100);
   return { subtotal, effectiveDiscount, tax, total: taxableBase + tax };
 }
@@ -263,6 +277,12 @@ export function buildKdsTicketPayload(args: {
   };
 }
 
+/** A tax percentage as basis points, or null when it is not a usable rate. */
+export function taxPercentToBps(taxRatePercent: number): number | null {
+  if (!Number.isFinite(taxRatePercent) || taxRatePercent < 0 || taxRatePercent > MAX_TAX_PERCENT) return null;
+  return Math.round(taxRatePercent * 100);
+}
+
 export function buildPosOrderPayload(args: {
   merchantId: string;
   branchId: string | null;
@@ -273,6 +293,8 @@ export function buildPosOrderPayload(args: {
   lines: PosCartLine[];
   discountPesewas: number;
   taxPesewas: number;
+  /** The order's tax rate in basis points. Sent so the server recalculates tax when the bill changes. */
+  taxBps?: number | null;
   discountReason?: string | null;
   managerBadgeNumber?: string | null;
   managerPin?: string | null;
@@ -299,6 +321,7 @@ export function buildPosOrderPayload(args: {
     })),
     discountPesewas: args.discountPesewas,
     taxPesewas: args.taxPesewas,
+    ...(args.taxBps !== undefined && args.taxBps !== null ? { taxBps: args.taxBps } : {}),
     tipPesewas: 0,
     ...(args.discountPesewas > 0 && trimmedDiscountReason ? { discountReason: trimmedDiscountReason } : {}),
     ...(args.discountPesewas > 0 && trimmedManagerBadge ? { managerBadgeNumber: trimmedManagerBadge } : {}),
@@ -333,3 +356,44 @@ export function parseHeldCartPayload(payloadJson: string): {
     return null;
   }
 }
+
+/** Ensures a loaded shift belongs to the currently selected POS terminal. */
+export function isShiftForTerminal(shift: PosShift | null, terminalId: string | null): boolean {
+  if (!shift) return true;
+  if (!terminalId) return false;
+  return !shift.terminalId || shift.terminalId === terminalId;
+}
+
+/**
+ * Tracks a monotonic request sequence so late responses from an earlier till
+ * selection cannot overwrite state after the cashier switches terminals.
+ */
+export function createLatestRequestGuard() {
+  let latest = 0;
+  return {
+    begin(): number {
+      latest += 1;
+      return latest;
+    },
+    invalidate(): void {
+      latest += 1;
+    },
+    isCurrent(seq: number): boolean {
+      return seq === latest;
+    },
+  };
+}
+
+/** Picks the EMVCo QR payload when available, otherwise falls back to the hosted checkout URL. */
+export function resolveShopQr(res: {
+  payload?: string | null;
+  qrPayload?: string | null;
+}): { value: string | null; mode: "emvco" | "hosted" | null } {
+  const emv = res.qrPayload?.trim();
+  if (emv) return { value: emv, mode: "emvco" };
+  const hosted = res.payload?.trim();
+  if (hosted) return { value: hosted, mode: "hosted" };
+  return { value: null, mode: null };
+}
+
+

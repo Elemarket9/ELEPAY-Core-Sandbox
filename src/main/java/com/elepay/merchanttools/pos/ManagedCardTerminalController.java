@@ -38,6 +38,7 @@ public class ManagedCardTerminalController {
         var caller = access.operateAccess(TERMINAL, terminalId);
         access.requireTerminal(caller, terminalId);
         var terminal = terminals.getTerminal(terminalId).orElseThrow(() -> ApiException.notFound("Terminal not found"));
+        access.requireBranch(caller, terminal.branchId());
         return noStore(new Availability("ACTIVE".equals(terminal.status()) && cards.available(terminal.merchantId(), terminalId)));
     }
 
@@ -59,6 +60,12 @@ public class ManagedCardTerminalController {
     public ResponseEntity<ManagedCardTerminalService.Result> verify(@PathVariable UUID id) {
         var order = scope(id, false);
         return noStore(cards.refresh(id, order.merchantId(), order.terminalId()));
+    }
+
+    @PostMapping("/orders/{id}/managed-card/cancel")
+    public ResponseEntity<ManagedCardTerminalService.Result> cancel(@PathVariable UUID id) {
+        var order = scope(id, false);
+        return noStore(cards.cancel(id, order.merchantId(), order.terminalId()));
     }
 
     private PosOrderService.PosOrder scope(UUID id, boolean active) {

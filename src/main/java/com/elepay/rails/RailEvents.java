@@ -15,6 +15,10 @@ public final class RailEvents {
     public record Failed(UUID railTxId, String rail, String direction, String purpose, UUID purposeId,
                          long amount, String reason) {}
 
+    /** A final bank credit that returns part or all of an original payout. The stable return ID is the ledger idempotency key. */
+    public record BankReturned(UUID railTxId,String rail,UUID payoutId,String returnId,long amount,long cumulative,
+                               String reason) {}
+
     /** A previously succeeded payout or refund came back from the receiving network. */
     public record Returned(UUID railTxId, String rail, String direction, String purpose, UUID purposeId,
                            long amount, String reason) {}

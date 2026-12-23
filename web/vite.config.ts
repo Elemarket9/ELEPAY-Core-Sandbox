@@ -15,6 +15,6 @@ const backendProxy = {
 
 export default defineConfig({
   plugins: [react()],
-  server: { proxy: { "/v1": backendProxy, "/dev": backendProxy } },
+  server: { proxy: { "/v1": backendProxy, "/dev/": backendProxy } },
   build: { outDir: "dist", sourcemap: false, chunkSizeWarningLimit: 300 },
 });

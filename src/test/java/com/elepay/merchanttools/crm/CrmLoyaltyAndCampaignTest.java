@@ -205,7 +205,7 @@ public class CrmLoyaltyAndCampaignTest extends PostgresTestBase {
         assertThat(deduct.balanceAfterPesewas()).isEqualTo(15_000L);
 
         // 3. Over-deduction rejection
-        assertThatThrownBy(() -> storeCreditService.deductCredit(merchantId, customerId, 50_000L, "ORD-999", "Over spend"))
+        assertThatThrownBy(() -> storeCreditService.deductCredit(merchantId, customerId, 50_000L, "ORD-1000", "Over spend"))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Insufficient store credit");
     }

@@ -711,7 +711,7 @@ public class TenWayClearingReconciliationEngine {
                 MatchOutcome first = suspenseOutcomes.get(0);
                 suspenseService.postSuspenseVariance(first.matchRecordId(), bankCode, first.variancePesewas(), currency);
 
-                String curr = (currency != null && !currency.isBlank()) ? currency : "GHS";
+                String curr = (currency != null && !currency.isBlank()) ? currency : this.defaultCurrency;
                 String bank = (bankCode != null && !bankCode.isBlank()) ? bankCode.toUpperCase(Locale.ROOT) : "GENERAL";
                 String suspenseAccount = "system:suspense:recon:" + bank + ":" + curr;
                 String clearingAccount = "system:clearing:" + bank.toLowerCase(Locale.ROOT) + ":" + curr;

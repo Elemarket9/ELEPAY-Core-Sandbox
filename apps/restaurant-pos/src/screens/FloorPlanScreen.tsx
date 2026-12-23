@@ -202,7 +202,9 @@ export function FloorPlanScreen({ client, merchant, onStartTableOrder }: Props) 
 
       {plans.length === 0 ? (
         <View style={styles.emptyCard}>
-          <Text style={styles.mutedText}>No floor plan sections yet. Create sections &amp; tables in the Merchant Dashboard.</Text>
+          <Text style={styles.mutedText}>
+            No floor plan sections yet. Create sections and tables in Restaurant Manager → Setup to manage dine-in seating.
+          </Text>
         </View>
       ) : (
         plans.map((p) => {

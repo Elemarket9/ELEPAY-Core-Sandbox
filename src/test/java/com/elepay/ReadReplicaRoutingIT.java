@@ -180,7 +180,8 @@ class ReadReplicaRoutingIT extends PostgresTestBase {
         assertThat(api.call("GET", "/v1/merchants/" + merchantId + "/disputes", ownerToken, null, null).status()).isEqualTo(200);
         assertThat(api.call("GET", "/v1/merchants/" + merchantId + "/payment-links", ownerToken, null, null).status()).isEqualTo(200);
         JsonNode qrBody = api.call("GET", "/v1/merchants/" + merchantId + "/qr", ownerToken, null, null).body();
-        assertThat(qrBody.get("qrPayload").asString()).isNotBlank();
+        assertThat(qrBody.get("payload").asString()).isNotBlank();
+        assertThat(qrBody.get("merchantCode").asString()).isNotBlank();
 
         // ReconSuspenseService read-only query methods
         assertThat(reconSuspenseService.findById(UUID.randomUUID())).isEmpty();

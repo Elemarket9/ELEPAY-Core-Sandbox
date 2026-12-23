@@ -29,3 +29,16 @@ describe("till payment buttons follow admin switches", () => {
     expect(allowedTenderModes(modes, null)).toEqual(["CASH"]);
   });
 });
+
+
+
+describe("Dial to pay on the native till", () => {
+  const base = { tenders: ["CASH", "MOMO"], elepayPayments: true, recordedPayments: false };
+  it("is shown only when ELEPAY payments and merchant USSD are both on", () => {
+    expect(allowedTenderModes(["CASH", "USSD"], base)).toEqual(["CASH"]);
+    expect(allowedTenderModes(["CASH", "USSD"], { ...base, ussdBillPayments: true })).toEqual(["CASH", "USSD"]);
+    expect(allowedTenderModes(["USSD"], { ...base, elepayPayments: false, ussdBillPayments: true })).toEqual([]);
+    expect(allowedTenderModes(["USSD"], CASH_ONLY)).toEqual([]);
+    expect(allowedTenderModes(["USSD"], null)).toEqual([]);
+  });
+});

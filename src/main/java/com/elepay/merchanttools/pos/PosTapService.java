@@ -36,8 +36,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class PosTapService {
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final java.util.regex.Pattern TAG_TOKEN = java.util.regex.Pattern.compile("[A-Za-z0-9_-]{22}");
-    /** How long one signed tap keeps waiting for, or reopening, its bill. */
-    private static final int PASS_SECONDS = 180;
+    /** How long one signed tap keeps waiting for, or reopening, its bill (configured via {@link PosSettings#TAP_WINDOW_SECONDS}). */
     private static final String SIGNED_PLACEHOLDERS = "?u=00000000000000&c=000000&m=0000000000000000";
 
     private final JdbcClient db;
@@ -298,7 +297,7 @@ public class PosTapService {
         db.sql("DELETE FROM pos_tap_pass WHERE tap_point_id = :p AND expires_at < now()").param("p", point.id()).update();
         UUID pass = UUID.randomUUID();
         db.sql("INSERT INTO pos_tap_pass (id, tap_point_id, expires_at) VALUES (:id, :p, now() + make_interval(secs => :ttl))")
-                .param("id", pass).param("p", point.id()).param("ttl", PASS_SECONDS).update();
+                .param("id", pass).param("p", point.id()).param("ttl", (int) settings.getLong(PosSettings.TAP_WINDOW_SECONDS)).update();
         return new PassRow(pass, null);
     }
 

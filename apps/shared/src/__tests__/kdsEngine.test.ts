@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_KDS_URGENCY,
   emptyKdsState,
+  isPermanentKdsActionStatus,
   KDS_CANCEL_REASONS,
   kdsApplySync,
   kdsBump,
@@ -231,5 +232,19 @@ describe("apps/shared kdsEngine (Restovax Phase 1, 2, 8)", () => {
     expect(kdsVisible(state, "station-grill")).toHaveLength(0);
     expect(kdsStationStatus(state.tickets["t-ghost"], "station-bar")).toBe("NEW");
     expect(kdsVisible(state, "station-bar").map((v) => v.ticket.id)).toEqual(["t-ghost"]);
+  });
+
+  it("keeps queued actions on HTTP 408 timeout, 401, 429, and 5xx errors", () => {
+    expect(isPermanentKdsActionStatus(408)).toBe(false);
+    expect(isPermanentKdsActionStatus(401)).toBe(false);
+    expect(isPermanentKdsActionStatus(429)).toBe(false);
+    expect(isPermanentKdsActionStatus(500)).toBe(false);
+    expect(isPermanentKdsActionStatus(503)).toBe(false);
+
+    expect(isPermanentKdsActionStatus(400)).toBe(true);
+    expect(isPermanentKdsActionStatus(403)).toBe(true);
+    expect(isPermanentKdsActionStatus(404)).toBe(true);
+    expect(isPermanentKdsActionStatus(409)).toBe(true);
+    expect(isPermanentKdsActionStatus(422)).toBe(true);
   });
 });

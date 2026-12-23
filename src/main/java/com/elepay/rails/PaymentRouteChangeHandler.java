@@ -48,6 +48,7 @@ class PaymentRouteChangeHandler implements ApprovedActionHandler {
         p.put("costFixed", c.costFixed());
         p.put("enabled", c.enabled());
         p.put("expectedVersion", c.expectedVersion());
+        p.put("mainContract",c.mainContract()); p.put("backupContract",c.backupContract());
         return p;
     }
 
@@ -58,6 +59,7 @@ class PaymentRouteChangeHandler implements ApprovedActionHandler {
             throw invalid("Choose mobile money, card, bank or GhQR");
         }
         String network = PaymentRoutes.networkKey(channel, raw.network());
+        if (network == null || !network.matches("[a-z0-9][a-z0-9_-]{0,31}")) throw invalid("Invalid institution code");
         String main = clean(raw.mainRail());
         String backup = clean(raw.backupRail());
         if (main == null) throw invalid("Choose the main connection");
@@ -74,8 +76,13 @@ class PaymentRouteChangeHandler implements ApprovedActionHandler {
         } else if (routes.find(channel, network).isEmpty()) {
             throw invalid("There is no route to switch off"); // A route is switched off even if its connection is gone.
         }
+        String mainContract = raw.enabled() ? rails.get(main).bankContract() : routes.find(channel,network).map(PaymentRoutes.Route::mainContract).orElse(null);
+        String backupContract = raw.enabled() ? (backup==null ? null : rails.get(backup).bankContract()) :
+                routes.find(channel,network).map(PaymentRoutes.Route::backupContract).orElse(null);
+        if ((mainContract!=null || backupContract!=null) && (!"bank".equals(channel)||"bank".equals(network)))
+            throw invalid("ISO edge requires an institution-specific bank route");
         return new PaymentRoutes.Change(channel, network, main, backup, raw.costBps(), raw.costFixed(), raw.enabled(),
-                raw.expectedVersion());
+                raw.expectedVersion(),mainContract,backupContract);
     }
 
     private void requireConnection(String rail, String channel, String network) {
@@ -83,7 +90,7 @@ class PaymentRouteChangeHandler implements ApprovedActionHandler {
             throw invalid("Connection " + rail + " is not installed");
         }
         // Null asks about the channel as a whole: a bank or card route is not tied to one institution.
-        String asked = "momo".equals(channel) ? network : null;
+        String asked = ("momo".equals(channel) || ("bank".equals(channel) && !"bank".equals(network))) ? network : null;
         PaymentRail connection = rails.get(rail);
         if (!connection.supports("charge", channel, asked) && !connection.supports("payout", channel, asked)) {
             throw invalid("Connection " + rail + " cannot carry this kind of payment");
@@ -108,6 +115,9 @@ class PaymentRouteChangeHandler implements ApprovedActionHandler {
         if (!resourceId(change).equals(proposal.resourceId())) {
             throw ApiException.badRequest("invalid_proposal_payload", "Proposal resource does not match its route");
         }
+        if (!java.util.Objects.equals(change.mainContract(), text(p,"mainContract")) ||
+                !java.util.Objects.equals(change.backupContract(), text(p,"backupContract")))
+            throw ApiException.conflict("route_contract_changed","The installed protocol contract changed after proposal");
         routes.apply(change, proposal.reviewedBy(), proposal.proposedBy(), proposal.id(), proposal.reason());
     }
 

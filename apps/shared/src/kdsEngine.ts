@@ -409,6 +409,11 @@ export function kdsBackoff(failures: number): number {
   return failures <= 0 ? kdsPollIntervalMs : Math.min(kdsMaxBackoffMs, kdsPollIntervalMs * 2 ** failures);
 }
 
+/** True only for permanent 4xx rejections; 401 (re-auth/clock skew), 408 (timeout), and 429 (rate limit) must stay queued. */
+export function isPermanentKdsActionStatus(status: number): boolean {
+  return status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429;
+}
+
 export function kdsStorageKey(merchantId: string, stationId: string | null): string {
   return `elepay.kds.${merchantId}.${stationId ?? "all"}`;
 }

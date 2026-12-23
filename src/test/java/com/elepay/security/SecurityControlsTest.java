@@ -298,4 +298,23 @@ class SecurityControlsTest {
         assertThat(depFindings).isNotEmpty();
         assertThat(depFindings.get(0).ruleId()).isEqualTo("CVE-2021-44228");
     }
+
+    @Test
+    @DisplayName("084b: Flags typed private key blocks, weak crypto primitives, and disabled TLS verification")
+    void testCiSecurityScannerDetectsWeakCryptoAndDisabledTls() {
+        CiSecurityScanner scanner = new CiSecurityScanner();
+        String badCrypto = """
+                class Weak {
+                    String pem = "-----BEGIN ENCRYPTED PRIVATE KEY-----";
+                    Object h = MessageDigest.getInstance("MD5");
+                    Object c = Cipher.getInstance("AES/ECB/PKCS5Padding");
+                    Object s = SSLContext.getInstance("TLSv1.1");
+                    String f = "org.postgresql.ssl.NonValidatingFactory";
+                }
+                """;
+        var findings = scanner.scanSourceCode("Weak.java", badCrypto);
+        assertThat(findings).extracting(CiSecurityScanner.ScanFinding::ruleId)
+                .contains("SEC-005", "PQC-001", "PQC-002");
+        assertThat(scanner.evaluateGate(findings).gatePassed()).isFalse();
+    }
 }

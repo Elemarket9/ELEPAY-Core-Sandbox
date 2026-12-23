@@ -173,6 +173,22 @@ class MandateAndReconciliationIT extends PostgresTestBase {
         assertThat(uploadRes.body().get("unmatched").asInt()).isEqualTo(1);
         assertThat(uploadRes.body().get("feeDiscrepancies").asInt()).isEqualTo(1);
 
+        // A finance user can recover the recorded run after closing the upload response.
+        var history = api.call("GET", "/v1/ops/reconciliation/statements", opsToken, null, null);
+        assertThat(history.status()).isEqualTo(200);
+        String uploadId = uploadRes.body().get("uploadId").asString();
+        JsonNode saved = null;
+        for (JsonNode row : history.body()) {
+            if (uploadId.equals(row.get("id").asString())) saved = row;
+        }
+        assertThat(saved).isNotNull();
+        assertThat(saved.get("filename").asString()).isEqualTo("mtn_daily_statement_20261122.csv");
+        assertThat(saved.get("total_lines").asLong()).isEqualTo(3);
+        assertThat(saved.get("matched_lines").asLong()).isEqualTo(1);
+        assertThat(saved.get("proposed_lines").asLong()).isEqualTo(1);
+        assertThat(saved.get("unmatched_lines").asLong()).isEqualTo(1);
+        assertThat(saved.has("raw_description")).isFalse();
+
         // Algorithm 054: Suspense aging buckets query
         var agingRes = api.call("GET", "/v1/ops/suspense/aging", opsToken, null, null);
         assertThat(agingRes.status()).isEqualTo(200);
@@ -220,20 +236,31 @@ class MandateAndReconciliationIT extends PostgresTestBase {
         var pay = api.call("POST", "/v1/checkouts/" + ref + "/pay/wallet", customerToken, UUID.randomUUID().toString(), null);
         assertThat(pay.status()).isEqualTo(200);
 
-        // Maker opens dispute
-        var disputeRes = api.call("POST", "/v1/ops/disputes", makerOpsToken, null, Map.of(
-                "checkout", ref,
-                "allocationLine", 0,
-                "amount", 4000,
-                "reason", "Item damaged on arrival"
-        ));
+        // Maker opens a partial dispute. A second hold of the same amount could fit,
+        // so a successful replay cannot be explained by the remaining-allocation check.
+        String disputeKey = UUID.randomUUID().toString();
+        var disputeBody = Map.of("checkout", ref, "allocationLine", 0, "amount", 2000,
+                "reason", "Item damaged on arrival");
+        var disputeRes = api.call("POST", "/v1/ops/disputes", makerOpsToken, disputeKey, disputeBody);
         assertThat(disputeRes.status()).isEqualTo(200);
         UUID disputeId = UUID.fromString(disputeRes.body().get("id").asString());
+        var replay = api.call("POST", "/v1/ops/disputes", makerOpsToken, disputeKey, disputeBody);
+        assertThat(replay.status()).isEqualTo(200);
+        assertThat(replay.body().get("id").asString()).isEqualTo(disputeId.toString());
+        assertThat(replay.body().get("holdTx").asString()).isEqualTo(disputeRes.body().get("holdTx").asString());
+        assertThat(db.sql("""
+                SELECT a.disputed FROM checkout_allocation a JOIN checkout c ON c.id = a.checkout_id
+                WHERE c.reference = :ref AND a.line = 0""")
+                .param("ref", ref).query(Long.class).single()).isEqualTo(2000L);
 
         // Distinct checker operator resolves dispute: succeeds with HTTP 200!
         var checkerResolve = api.call("POST", "/v1/ops/disputes/" + disputeId + "/resolve", checkerOpsToken, null,
                 Map.of("outcome", "merchant_won", "note", "Approved by distinct auditor"));
         assertThat(checkerResolve.status()).isEqualTo(200);
         assertThat(checkerResolve.body().get("status").asString()).isEqualTo("merchant_won");
+        var resolvedReplay = api.call("POST", "/v1/ops/disputes", makerOpsToken, disputeKey, disputeBody);
+        assertThat(resolvedReplay.status()).isEqualTo(200);
+        assertThat(resolvedReplay.body().get("id").asString()).isEqualTo(disputeId.toString());
+        assertThat(resolvedReplay.body().get("status").asString()).isEqualTo("merchant_won");
     }
 }

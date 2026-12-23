@@ -132,6 +132,67 @@ public class MerchantAccess {
                 .query(String.class).optional();
     }
 
+    /** Active merchant bound to a single owner SIM for USSD earnings & withdrawals. */
+    public record UssdBoundMerchant(UUID id, String tradingName, String merchantCode,
+                                    String ussdWithdrawalPhone,
+                                    java.time.OffsetDateTime coolingOffUntil) {}
+
+    /**
+     * Active merchants where the caller is an {@code owner} AND the dialing SIM matches
+     * the merchant's single bound {@code ussd_withdrawal_phone}.
+     */
+    public List<UssdBoundMerchant> activeUssdBoundMerchants(String subject, String msisdn) {
+        if (subject == null || subject.isBlank() || msisdn == null || msisdn.isBlank()) {
+            return List.of();
+        }
+        return db.sql("""
+                SELECT m.id, m.trading_name, m.merchant_code, m.ussd_withdrawal_phone,
+                       m.ussd_withdrawal_phone_cooling_off_until
+                FROM merchant m
+                JOIN merchant_member mm ON mm.merchant_id = m.id
+                WHERE m.status = 'active'
+                  AND m.ussd_withdrawal_phone = :msisdn
+                  AND mm.subject = :subject
+                  AND mm.role = 'owner'
+                ORDER BY m.created_at, m.id""")
+                .param("msisdn", msisdn)
+                .param("subject", subject)
+                .query((rs, i) -> new UssdBoundMerchant(
+                        rs.getObject(1, UUID.class),
+                        rs.getString(2),
+                        rs.getString(3),
+                        rs.getString(4),
+                        rs.getObject(5, java.time.OffsetDateTime.class)))
+                .list();
+    }
+
+    /** Re-verifies active status, exact single-SIM binding, and owner role for one merchant. */
+    public Optional<UssdBoundMerchant> findActiveUssdBoundMerchant(UUID merchantId, String subject, String msisdn) {
+        if (merchantId == null || subject == null || subject.isBlank() || msisdn == null || msisdn.isBlank()) {
+            return Optional.empty();
+        }
+        return db.sql("""
+                SELECT m.id, m.trading_name, m.merchant_code, m.ussd_withdrawal_phone,
+                       m.ussd_withdrawal_phone_cooling_off_until
+                FROM merchant m
+                JOIN merchant_member mm ON mm.merchant_id = m.id
+                WHERE m.id = :id
+                  AND m.status = 'active'
+                  AND m.ussd_withdrawal_phone = :msisdn
+                  AND mm.subject = :subject
+                  AND mm.role = 'owner'""")
+                .param("id", merchantId)
+                .param("msisdn", msisdn)
+                .param("subject", subject)
+                .query((rs, i) -> new UssdBoundMerchant(
+                        rs.getObject(1, UUID.class),
+                        rs.getString(2),
+                        rs.getString(3),
+                        rs.getString(4),
+                        rs.getObject(5, java.time.OffsetDateTime.class)))
+                .optional();
+    }
+
     /** Marketplaces in which this merchant is an active seller or delivery partner. */
     public List<UUID> activeMarketplacesOf(UUID seller) {
         return db.sql("""
@@ -241,6 +302,29 @@ public class MerchantAccess {
     public List<UUID> membershipsOf(String subject) {
         return db.sql("SELECT merchant_id FROM merchant_member WHERE subject = :s").param("s", subject)
                 .query(UUID.class).list();
+    }
+
+    public record Locality(String city, String country) {}
+
+    /** Saved business city (merchant or KYB profile) and country code without fabricating a default city. */
+    public Locality locality(UUID merchantId) {
+        return db.sql("""
+                SELECT COALESCE(NULLIF(trim(m.city), ''), NULLIF(trim(k.city), '')) AS city,
+                       COALESCE(NULLIF(trim(m.country), ''), 'GH') AS country
+                FROM merchant m
+                LEFT JOIN merchant_kyb_profile k ON k.merchant_id = m.id
+                WHERE m.id = :m""")
+                .param("m", merchantId)
+                .query((rs, i) -> {
+                    String city = rs.getString(1);
+                    String country = rs.getString(2);
+                    return new Locality(
+                            city != null ? city.trim() : "",
+                            country != null && !country.isBlank() ? country.trim() : "GH"
+                    );
+                })
+                .optional()
+                .orElse(new Locality("", "GH"));
     }
 
     /** Fee agreed with the merchant: basis points plus a fixed amount, capped at the allocation. */

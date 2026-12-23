@@ -61,7 +61,7 @@ term = req("POST", "/v1/pos/terminals/register", A, {"merchantId": m, "serialNum
 req("POST", "/v1/pos/cashiers/register", A, {"merchantId": m, "name": "Kofi", "pin": "4826", "badgeNumber": f"B{S}"})
 req("POST", "/v1/pos/cashiers/register", A, {"merchantId": m, "name": "Boss", "pin": "9137", "badgeNumber": f"M{S}", "role": "manager", "isManager": True})
 cashier = req("POST", "/v1/pos/cashiers/auth", A, {"merchantId": m, "badgeNumber": f"B{S}", "pin": "4826"})[1]["id"]
-shift = req("POST", "/v1/pos/shifts/open", A, {"terminalId": term, "cashierId": cashier, "merchantId": m, "openingBalancePesewas": 0})[1]["id"]
+shift = req("POST", "/v1/pos/shifts/open", A, {"terminalId": term, "cashierId": cashier, "merchantId": m, "openingBalancePesewas": 0, "cashierPin": "4826"})[1]["id"]
 
 
 def line(qty=1, price=5000, variant=True, **kw):

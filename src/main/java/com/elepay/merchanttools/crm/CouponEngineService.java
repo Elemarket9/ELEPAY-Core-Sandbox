@@ -46,6 +46,31 @@ public class CouponEngineService {
             String message
     ) {}
 
+    /** The merchant's coupons, newest first. */
+    public java.util.List<CouponDefinition> listCoupons(UUID merchantId) {
+        return db.sql("""
+            SELECT id, code, discount_type, discount_value, min_order_pesewas, max_discount_pesewas, usage_limit,
+                   times_used, per_customer_limit, starts_at, expires_at, is_active
+            FROM crm_coupon WHERE merchant_id = ? ORDER BY starts_at DESC, code LIMIT 500
+        """).param(merchantId).query((rs, n) -> new CouponDefinition(rs.getObject("id", UUID.class), merchantId,
+                rs.getString("code"), DiscountType.valueOf(rs.getString("discount_type")), rs.getLong("discount_value"),
+                rs.getLong("min_order_pesewas"), rs.getLong("max_discount_pesewas"), rs.getInt("usage_limit"),
+                rs.getInt("times_used"), rs.getInt("per_customer_limit"), rs.getObject("starts_at", OffsetDateTime.class),
+                rs.getObject("expires_at", OffsetDateTime.class), rs.getBoolean("is_active"))).list();
+    }
+
+    public boolean codeExists(UUID merchantId, String code) {
+        return db.sql("SELECT EXISTS(SELECT 1 FROM crm_coupon WHERE merchant_id = ? AND code = ?)")
+                .params(merchantId, code.toUpperCase()).query(Boolean.class).single();
+    }
+
+    /** Turns a coupon off; past redemptions are unaffected. */
+    @Transactional
+    public boolean deactivate(UUID merchantId, UUID couponId) {
+        return db.sql("UPDATE crm_coupon SET is_active = false WHERE id = ? AND merchant_id = ?")
+                .params(couponId, merchantId).update() == 1;
+    }
+
     /**
      * Creates a new dynamic coupon rule.
      */

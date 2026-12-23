@@ -9,6 +9,8 @@ import java.util.Map;
  * third-party payment aggregator in the path. Each rail implementation
  * connects ELEPAY's processing to the corresponding network. A success result must carry the exact
  * amount, currency and non-empty authoritative provider transaction reference.
+ * A full RETURNED result must carry the same evidence for the original amount and currency;
+ * partial or unidentified returns require reconciliation and cannot reverse the entire payment.
  *
  * <p>Every call carries ELEPAY's own unique reference so retries and status
  * queries are idempotent. Implementations never throw for transport failures:
@@ -74,6 +76,22 @@ public interface PaymentRail {
 
     /** Provider capabilities are checked before creating or reserving a transaction. */
     default boolean supports(String direction, String channel, String network) { return true; }
+
+    /** An ISO bank edge must expose a stable binding of its protocol, endpoint and approved contract. */
+    default String bankContract() { return null; }
+    default com.elepay.rails.iso20022.BankMessages.Pacs004 verifySettledBankReturn(String signedMessage) {
+        throw new InvalidCallbackException("No certified bank return contract");
+    }
+    default com.elepay.rails.iso20022.BankMessages.Camt029 requestBankRecall(com.elepay.rails.iso20022.BankMessages.Camt056 request) {
+        throw new UnsupportedOperationException("No certified recall contract");
+    }
+    default java.util.Set<String> bankInstitutions() { return java.util.Set.of(); }
+    default NameVerification.Result verifyBankName(String institution,String account) {
+        return NameVerification.Result.unavailable(name());
+    }
+
+    /** True for an external connection that must never send while Core has an open transaction. */
+    default boolean requiresCommittedSubmission() { return false; }
 
     /** True when the connection records its own health samples, so they are not counted twice. */
     default boolean reportsOwnHealth() { return false; }
@@ -192,6 +210,19 @@ public interface PaymentRail {
             public String name() {
                 return delegate.name();
             }
+
+            @Override public String bankContract() { return delegate.bankContract(); }
+            @Override public com.elepay.rails.iso20022.BankMessages.Pacs004 verifySettledBankReturn(String signedMessage) {
+                return delegate.verifySettledBankReturn(signedMessage);
+            }
+            @Override public com.elepay.rails.iso20022.BankMessages.Camt029 requestBankRecall(com.elepay.rails.iso20022.BankMessages.Camt056 request) {
+                return delegate.requestBankRecall(request);
+            }
+            @Override public java.util.Set<String> bankInstitutions() { return delegate.bankInstitutions(); }
+            @Override public NameVerification.Result verifyBankName(String institution,String account) {
+                return delegate.verifyBankName(institution,account);
+            }
+            @Override public boolean requiresCommittedSubmission() { return delegate.requiresCommittedSubmission(); }
 
             @Override
             public boolean supports(String direction, String channel, String network) {

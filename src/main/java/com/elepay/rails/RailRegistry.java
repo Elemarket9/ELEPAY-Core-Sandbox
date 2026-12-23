@@ -43,6 +43,10 @@ public class RailRegistry {
         return !temporaryBankRail.isBlank() && temporaryBankRail.equals(railName);
     }
 
+    public boolean contains(String name) {
+        return name != null && rails.containsKey(name);
+    }
+
     public PaymentRail get(String name) {
         PaymentRail rail = rails.get(name);
         if (rail == null) throw ApiException.unprocessable("rail_unavailable", "Payment rail " + name + " is not configured");
@@ -62,8 +66,12 @@ public class RailRegistry {
         }
         if ("sandbox".equals(defaultName)) return "sandbox"; // Only a test-classpath bean can supply this name.
         if (routes != null && channel != null) {
-            var route = routes.active(channel.toLowerCase(java.util.Locale.ROOT), network);
-            if (route.isPresent()) return follow(route.get(), direction, channel, network);
+            var route = routes.configured(channel.toLowerCase(java.util.Locale.ROOT), network);
+            if (route.isPresent()) {
+                if (route.get().enabled()) return follow(route.get(), direction, channel, network);
+                if ("bank".equalsIgnoreCase(channel))
+                    throw ApiException.unprocessable("rail_switched_off","Bank route is disabled");
+            }
         }
         String name = switch (channel == null ? "" : channel.toLowerCase(java.util.Locale.ROOT)) {
             case "momo" -> network == null ? "" : network.toLowerCase(java.util.Locale.ROOT);
@@ -84,11 +92,39 @@ public class RailRegistry {
         List<String> usable = java.util.stream.Stream.of(route.mainRail(), route.backupRail())
                 .filter(name -> name != null && rails.containsKey(name)
                         && !(rails.get(name) instanceof TemporaryBankAccountRail)
-                        && rails.get(name).supports(direction, channel, network)).toList();
+                        && rails.get(name).supports(direction, channel, network)
+                        && java.util.Objects.equals(rails.get(name).bankContract(),
+                            name.equals(route.mainRail()) ? route.mainContract() : route.backupContract())).toList();
         if (usable.isEmpty())
             throw ApiException.unprocessable("rail_unavailable", "No supported operational connection for this transaction");
         return usable.stream().filter(name -> health == null || health.isRailHealthyForRouting(name)).findFirst()
                 .orElse(usable.getFirst());
+    }
+
+    /** Only approved bank routes may select ISO name enquiry; legacy verifiers remain separate. */
+    boolean hasIsoBankRoute(String network) {
+        if (routes==null) return false;
+        return routes.configured("bank",network).map(r -> !r.enabled() || r.mainContract()!=null || r.backupContract()!=null).orElse(false);
+    }
+    NameVerification.Result verifyIsoBankName(String network,String account) {
+        try {
+            var route=routes.configured("bank",network).filter(PaymentRoutes.Route::enabled);
+            if(route.isEmpty())return NameVerification.Result.unavailable("bank-route");
+            String selected=follow(route.get(),"payout","bank",network);
+            var candidates=new java.util.LinkedHashSet<String>();
+            candidates.add(selected);candidates.add(route.get().mainRail());candidates.add(route.get().backupRail());
+            for(String name:candidates){
+                if(name==null||!rails.containsKey(name))continue;
+                var rail=get(name);
+                String approved=name.equals(route.get().mainRail())?route.get().mainContract():route.get().backupContract();
+                if(approved==null||!approved.equals(rail.bankContract())||!rail.supports("payout","bank",network))continue;
+                NameVerification.Result result;
+                try {result=rail.verifyBankName(network,account);}
+                catch(RuntimeException failure){continue;}
+                if(result!=null&&result.outcome()!=NameVerification.Outcome.UNAVAILABLE)return result;
+            }
+            return NameVerification.Result.unavailable("bank-route");
+        } catch (RuntimeException e) { return NameVerification.Result.unavailable("bank-route"); }
     }
 
     public String defaultName() {

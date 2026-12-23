@@ -18,7 +18,9 @@ interface Props {
 }
 
 export function PairDeviceScreen({ initialBaseUrl, onPaired }: Props) {
+  const hasConfiguredApiUrl = !__DEV__ && Boolean(getMobileConfig().apiUrl);
   const [baseUrl, setBaseUrl] = useState(initialBaseUrl);
+  const [showServerUrl, setShowServerUrl] = useState(!hasConfiguredApiUrl);
   const [merchantCode, setMerchantCode] = useState("");
   const [pairingCode, setPairingCode] = useState("");
   const [deviceName, setDeviceName] = useState("Kitchen Tablet");
@@ -71,20 +73,30 @@ export function PairDeviceScreen({ initialBaseUrl, onPaired }: Props) {
           </View>
 
           <Text style={styles.title}>Pair this kitchen screen</Text>
-          <Text style={styles.subtitle}>
-            In the ELEPAY Merchant Dashboard, open Restaurant &amp; KDS → Kitchen Display System and tap Pair a kitchen device.
-          </Text>
+          <View style={styles.stepsBox}>
+            <Text style={styles.stepText}>1. Open Restaurant Manager → Kitchen Setup on the web.</Text>
+            <Text style={styles.stepText}>2. Tap Pair a kitchen device to generate a 6-digit code.</Text>
+            <Text style={styles.stepText}>3. Enter your Merchant Code and Pairing Code below.</Text>
+          </View>
 
-          <Text style={styles.label}>ELEPAY Server URL</Text>
-          <TextInput
-            style={styles.input}
-            value={baseUrl}
-            onChangeText={setBaseUrl}
-            autoCapitalize="none"
-            autoCorrect={false}
-            placeholder={getMobileConfig().apiUrl || "https://"}
-            placeholderTextColor="#667A71"
-          />
+          {showServerUrl ? (
+            <>
+              <Text style={styles.label}>ELEPAY Server URL</Text>
+              <TextInput
+                style={styles.input}
+                value={baseUrl}
+                onChangeText={setBaseUrl}
+                autoCapitalize="none"
+                autoCorrect={false}
+                placeholder={getMobileConfig().apiUrl || "https://"}
+                placeholderTextColor="#667A71"
+              />
+            </>
+          ) : (
+            <Pressable style={styles.serverToggle} onPress={() => setShowServerUrl(true)}>
+              <Text style={styles.serverToggleText}>Change server</Text>
+            </Pressable>
+          )}
 
           <View style={styles.row}>
             <View style={{ flex: 1 }}>
@@ -163,6 +175,17 @@ const styles = StyleSheet.create({
   brandLabel: { color: colors.kdsMuted, fontSize: 12, fontWeight: "800", letterSpacing: 1 },
   title: { color: "#fff", fontSize: 24, fontWeight: "800" },
   subtitle: { color: colors.kdsMuted, fontSize: 13, marginTop: 6, marginBottom: spacing.md },
+  stepsBox: {
+    backgroundColor: "#0F1513",
+    borderWidth: 1,
+    borderColor: colors.kdsBorder,
+    borderRadius: radius.sm,
+    padding: 12,
+    marginTop: spacing.sm,
+    marginBottom: spacing.md,
+    gap: 5,
+  },
+  stepText: { color: colors.kdsMuted, fontSize: 13, lineHeight: 18 },
   row: { flexDirection: "row", gap: 12 },
   label: { color: "#CBD6D1", fontSize: 12, fontWeight: "700", marginTop: spacing.sm, marginBottom: 6 },
   input: {
@@ -193,4 +216,6 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   primaryBtnText: { color: "#fff", fontSize: 16, fontWeight: "800" },
+  serverToggle: { alignSelf: "flex-end", paddingVertical: 4 },
+  serverToggleText: { color: colors.gold, fontSize: 12, fontWeight: "700" },
 });

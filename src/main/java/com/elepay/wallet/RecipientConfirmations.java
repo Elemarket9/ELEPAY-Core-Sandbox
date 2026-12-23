@@ -168,6 +168,13 @@ class RecipientConfirmations {
             }
         }
         String hash = Idempotency.sha256(rail + ":" + network + ":" + destination);
+        // Serialize each sender's quota check and lookup record across app, USSD and server instances.
+        // This lock is scoped to lookups, not the customer's money-movement row.
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("Recipient lookup requires a transaction");
+        }
+        db.sql("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))")
+                .param("key", "recipient-lookup:" + sender).query((rs, row) -> Boolean.TRUE).single();
         enforceLimits(actorSubject, sender, rail, hash);
 
         return switch (rail) {
@@ -246,10 +253,10 @@ class RecipientConfirmations {
     private void enforceLimits(String actorSubject, UUID sender, String rail, String hash) {
         record Counts(long minute, long day, long misses) {}
         Counts c = db.sql("""
-                SELECT count(*) FILTER (WHERE created_at > now() - interval '1 minute' AND outcome <> 'rate_limited'),
-                       count(*) FILTER (WHERE created_at > now() - interval '1 day' AND outcome <> 'rate_limited'),
-                       count(*) FILTER (WHERE created_at > now() - interval '1 hour' AND outcome = 'not_found')
-                FROM recipient_lookup WHERE sender_customer_id = :s AND created_at > now() - interval '1 day'""")
+                SELECT count(*) FILTER (WHERE created_at > statement_timestamp() - interval '1 minute' AND outcome <> 'rate_limited'),
+                       count(*) FILTER (WHERE created_at > statement_timestamp() - interval '1 day' AND outcome <> 'rate_limited'),
+                       count(*) FILTER (WHERE created_at > statement_timestamp() - interval '1 hour' AND outcome = 'not_found')
+                FROM recipient_lookup WHERE sender_customer_id = :s AND created_at > statement_timestamp() - interval '1 day'""")
                 .param("s", sender).query((rs, i) -> new Counts(rs.getLong(1), rs.getLong(2), rs.getLong(3))).single();
         if (c.minute() >= perMinute || c.day() >= perDay || c.misses() >= misses) {
             log(sender, rail, hash, "rate_limited");
@@ -257,7 +264,7 @@ class RecipientConfirmations {
                     Map.of("minute", c.minute(), "day", c.day(), "misses", c.misses()));
             long blocked = db.sql("""
                     SELECT count(*) FROM recipient_lookup WHERE sender_customer_id = :s
-                    AND outcome = 'rate_limited' AND created_at > now() - interval '1 hour'""")
+                    AND outcome = 'rate_limited' AND created_at > statement_timestamp() - interval '1 hour'""")
                     .param("s", sender).query(Long.class).single();
             if (blocked >= 3) {
                 ops.raise("recipient_lookup_abuse", "medium", "customer:" + sender,
@@ -269,7 +276,7 @@ class RecipientConfirmations {
     }
 
     private void log(UUID sender, String rail, String hash, String outcome) {
-        db.sql("INSERT INTO recipient_lookup (sender_customer_id, rail, destination_hash, outcome) VALUES (:s, :r, :h, :o)")
+        db.sql("INSERT INTO recipient_lookup (sender_customer_id, rail, destination_hash, outcome, created_at) VALUES (:s, :r, :h, :o, statement_timestamp())")
                 .param("s", sender).param("r", rail).param("h", hash).param("o", outcome).update();
     }
 
@@ -313,19 +320,23 @@ class RecipientConfirmations {
     ConfirmedReceipt transferFor(String actorSubject, UUID sender, String key, ConfirmedTransfer request) {
         String scope = "confirmed-transfer:" + sender;
         ConfirmedReceipt receipt = tx.execute(s -> idempotency.execute(scope, key, request, ConfirmedReceipt.class, () -> {
-            Confirmation c = validate(sender, request.confirmationId(), true, request.amount(), request.currency());
+            // For wallet transfers, Wallets.send locks customers first and then the confirmation.
+            // Taking the confirmation lock here would invert that order against phone changes and direct sends.
+            Confirmation c = validate(sender, request.confirmationId(), false, request.amount(), request.currency());
             long fee = com.elepay.fees.FeeSchedule.calculate(DOMESTIC_TRANSFER_FEE_PLAN, request.amount());
             if (c.rail().equals("wallet")) {
+                String channel = actorSubject != null && actorSubject.startsWith("ussd:") ? "MOBILE_USSD" : null;
                 Wallets.Receipt r = wallets.send(sender, scope, key, c.recipient(), request.amount(), c.id(),
-                        null, null, request.currency(), false);
+                        channel, null, request.currency(), false);
                 return new ConfirmedReceipt(r.transactionId(), r.reference(), r.amount(), fee, r.amount() + fee,
                         r.currency(), maskName(c.name()), display(c), "completed", null);
             }
+            c = validate(sender, request.confirmationId(), true, request.amount(), request.currency());
             limits.check(sender, request.amount());
             // Mobile money and bank transfers leave ELEPAY as a payout to the confirmed account.
             var batch = payouts.create("customer", sender, java.util.List.of(new Payouts.Item("transfer-" + key,
                     request.amount(), new Payouts.Destination(c.rail(), c.network(), c.destination(), c.name()), null,
-                    c.name())), "Transfer to " + c.name(), actorSubject);
+                    c.name())), "Transfer to " + maskName(c.name()), actorSubject);
             var item = batch.items().get(0);
             UUID reservation = payouts.reservationTx(item.id()).orElse(null);
             markUsed(c.id(), reservation);
@@ -334,7 +345,9 @@ class RecipientConfirmations {
                     VALUES (:id, :ref, :c, 'transfer_out', :amount, :status, :cp, :tx, :payout)""")
                     .param("id", UUID.randomUUID()).param("ref", item.reference()).param("c", sender)
                     .param("amount", request.amount()).param("status", item.status().equals("rejected") ? "failed" : "pending")
-                    .param("cp", c.name() + " " + display(c))
+                    // Masked as everywhere else the customer sees it, so a small transfer cannot reveal the full
+                    // name a network holds for any number (audit 2026-12-20, C7).
+                    .param("cp", maskName(c.name()) + " " + display(c))
                     .param("tx", reservation).param("payout", item.id()).update();
             return new ConfirmedReceipt(reservation, item.reference(), request.amount(), fee, request.amount() + fee,
                     Ledger.GHS, maskName(c.name()), display(c), "submitted", batch.id());
@@ -367,6 +380,9 @@ class RecipientConfirmations {
                 .optional().orElse(null);
         // Another sender's confirmation is indistinguishable from a missing one.
         if (c == null || !c.sender().equals(sender)) throw ApiException.notFound("Recipient confirmation not found");
+        if ("revoked".equals(c.status())) {
+            throw ApiException.conflict("confirmation_revoked", "This recipient confirmation was revoked. Check the recipient again.");
+        }
         if (!c.status().equals("active")) {
             throw ApiException.conflict("confirmation_used", "This recipient confirmation was already used. Check the recipient again.");
         }
@@ -398,6 +414,10 @@ class RecipientConfirmations {
     private static final com.elepay.fees.FeeSchedule.Plan DOMESTIC_TRANSFER_FEE_PLAN =
             new com.elepay.fees.FeeSchedule.Plan("domestic_transfer", 0, Long.MAX_VALUE,
                     java.util.List.of(new com.elepay.fees.FeeSchedule.Tier(Long.MAX_VALUE, 0)));
+
+    static long transferFee(long amount) {
+        return com.elepay.fees.FeeSchedule.calculate(DOMESTIC_TRANSFER_FEE_PLAN, amount);
+    }
 
     private static String display(Confirmation c) {
         return switch (c.rail()) {

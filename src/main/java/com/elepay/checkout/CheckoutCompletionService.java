@@ -27,7 +27,7 @@ import org.springframework.transaction.annotation.Transactional;
  * processing reset, and rail payment finality listeners.
  */
 @Service
-class CheckoutCompletionService {
+class CheckoutCompletionService implements com.elepay.common.MoneyControlsReport {
     private final JdbcClient db;
     private final Ledger ledger;
     private final RailTransactions rails;
@@ -76,6 +76,56 @@ class CheckoutCompletionService {
         this.store = store;
     }
 
+    private com.elepay.common.PaymentCustody custody;
+    private com.elepay.merchant.MerchantAccess merchants;
+
+    @Autowired(required = false)
+    void setCustody(com.elepay.common.PaymentCustody custody) {
+        this.custody = custody;
+    }
+
+    @Autowired(required = false)
+    void setMerchants(com.elepay.merchant.MerchantAccess merchants) {
+        this.merchants = merchants;
+    }
+
+    @Override
+    public String moneyComponentName() {
+        return "CheckoutCompletionService";
+    }
+
+    @Override
+    public List<String> missingMoneyControls() {
+        List<String> missing = new ArrayList<>();
+        if (transferLimits == null) missing.add("TransferLimits");
+        if (riskEngine == null) missing.add("PaymentGate");
+        if (custody == null) missing.add("PaymentCustody");
+        if (merchants == null) missing.add("MerchantAccess");
+        return missing;
+    }
+
+    /**
+     * A checkout is checked when it is made, but it stays open for hours. Every merchant it pays must still be
+     * active and custodial when the customer pays, or a suspended or non-custodial merchant keeps collecting into
+     * ELEPAY's ledger through links already handed out (audit 2026-12-20, P1).
+     */
+    private void requireMerchantsCanStillCollect(Checkout c) {
+        Set<UUID> recipients = new TreeSet<>(db.sql("SELECT merchant_id FROM checkout_allocation WHERE checkout_id = :c")
+                .param("c", c.id()).query(UUID.class).list());
+        recipients.add(c.collectorId());
+        for (UUID id : recipients) {
+            if (merchants != null) {
+                var merchant = merchants.find(id)
+                        .orElseThrow(() -> ApiException.conflict("merchant_not_active", "A merchant on this checkout no longer exists"));
+                if (!"active".equals(merchant.status())) {
+                    throw ApiException.conflict("merchant_not_active",
+                            merchant.tradingName() + " cannot receive payments right now");
+                }
+            }
+            if (custody != null) custody.requireCustodial(id, "ELEPAY checkout");
+        }
+    }
+
     private Checkout lockPayable(String reference) {
         Checkout c = store.load(reference, true);
         if (c.status().equals("paid")) throw ApiException.conflict("already_paid", "This checkout is already paid");
@@ -92,6 +142,7 @@ class CheckoutCompletionService {
     @Transactional
     PaymentResult payWithWallet(String reference, UUID customer) {
         Checkout c = lockPayable(reference);
+        requireMerchantsCanStillCollect(c);
         if (c.status().equals("processing")) {
             throw ApiException.conflict("payment_in_progress", "Another payment for this checkout is in progress");
         }
@@ -130,6 +181,12 @@ class CheckoutCompletionService {
     @Transactional
     PaymentResult startRailPayment(String reference, String method, String msisdn, String network, String email,
                                    String returnUrl) {
+        return startRailPayment(reference, method, msisdn, network, email, returnUrl, null);
+    }
+
+    @Transactional
+    PaymentResult startRailPayment(String reference, String method, String msisdn, String network, String email,
+                                   String returnUrl, Long approvedTotal) {
         Checkout current = store.load(reference, true);
         if (current.status().equals("paid")) return status(reference);
         String boundPhone = db.sql("SELECT payer_phone FROM checkout WHERE reference = :r")
@@ -141,12 +198,23 @@ class CheckoutCompletionService {
             throw new ApiException(org.springframework.http.HttpStatus.FORBIDDEN,
                     "payer_phone_mismatch", "This checkout is bound to a different phone number");
         }
-        var inFlight = db.sql("SELECT id FROM payment_attempt WHERE checkout_id = :c AND status = 'pending'")
-                .param("c", current.id()).query(UUID.class).optional();
-        if (inFlight.isPresent()) return status(reference);
         Checkout c = lockPayable(reference);
+        requireMerchantsCanStillCollect(c);
+        var inFlight = db.sql("""
+                SELECT id FROM payment_attempt
+                WHERE checkout_id = :c AND status IN ('pending', 'succeeded')
+                LIMIT 1""")
+                .param("c", c.id())
+                .query(UUID.class)
+                .optional();
+        if (inFlight.isPresent()) {
+            return status(reference);
+        }
         long fee = config.calculateCustomerFee(method, c.subtotal());
         long total = Math.addExact(c.subtotal(), fee);
+        if (approvedTotal != null && total != approvedTotal) {
+            throw ApiException.conflict("amount_changed", "The total changed. Dial again to review it.");
+        }
         if (riskEngine != null) {
             String actorId = msisdn != null ? msisdn : (email != null ? email : c.reference());
             riskEngine.admit(new com.elepay.risk.RiskEngineService.AssessmentRequest(
@@ -164,8 +232,18 @@ class CheckoutCompletionService {
                     new RailTransactions.Request(method, msisdn, network, email, null,
                             c.collectorName() + " " + c.reference(), returnUrl, null, null, null, null, null));
         }
-        db.sql("INSERT INTO payment_attempt (id, checkout_id, method, rail_tx, status) VALUES (:id, :c, :m, :tx, 'pending')")
-                .param("id", attempt).param("c", c.id()).param("m", method).param("tx", tx.id()).update();
+        try {
+            int inserted = db.sql("""
+                    INSERT INTO payment_attempt (id, checkout_id, method, rail_tx, status)
+                    VALUES (:id, :c, :m, :tx, 'pending')
+                    ON CONFLICT DO NOTHING""")
+                    .param("id", attempt).param("c", c.id()).param("m", method).param("tx", tx.id()).update();
+            if (inserted == 0) {
+                return status(reference);
+            }
+        } catch (org.springframework.dao.DataIntegrityViolationException e) {
+            return status(reference);
+        }
         db.sql("UPDATE checkout SET status = 'processing', payment_method = :m, customer_fee = :fee WHERE id = :id")
                 .param("m", method).param("fee", fee).param("id", c.id()).update();
         String msg = switch (method) {
@@ -195,8 +273,10 @@ class CheckoutCompletionService {
             var txOpt = rails.find(railTxId);
             if (txOpt.isPresent()) {
                 String rs = txOpt.get().status();
+                // A charge held for an amount mismatch may still have collected money: only a recheck settles it.
                 if (("bank".equals(txOpt.get().channel()) && !"failed".equals(rs))
-                        || "created".equals(rs) || "pending".equals(rs) || "unknown".equals(rs) || "succeeded".equals(rs)) {
+                        || "created".equals(rs) || "pending".equals(rs) || "unknown".equals(rs) || "succeeded".equals(rs)
+                        || "mismatch".equals(rs)) {
                     throw ApiException.conflict("rail_in_flight",
                             "Cannot reset checkout while payment rail transaction is " + rs + "; wait for finality or run rail recovery");
                 }
@@ -241,7 +321,9 @@ class CheckoutCompletionService {
         String method = c.paymentMethod() != null ? c.paymentMethod() : attempt.map(Attempt::method).orElse(null);
         long fee = method == null ? 0 : ((c.totalPaid() != null || frozenBankAmount != null)
                 ? c.customerFee() : config.calculateCustomerFee(method, c.subtotal()));
-        String message = switch (c.status()) {
+        String effectiveStatus = ("open".equals(c.status()) && c.expiresAt() != null
+                && !c.expiresAt().isAfter(OffsetDateTime.now())) ? "expired" : c.status();
+        String message = switch (effectiveStatus) {
             case "paid" -> "Payment received";
             case "processing" -> {
                 if (bankNeedsReview) yield "Your bank transfer needs review. Do not send another transfer.";
@@ -252,7 +334,7 @@ class CheckoutCompletionService {
             default -> attempt.filter(a -> a.status().equals("failed")).isPresent()
                     ? "The last payment attempt failed. You can try again." : "Awaiting payment";
         };
-        return new PaymentResult(c.reference(), c.status(), method, c.subtotal(), fee,
+        return new PaymentResult(c.reference(), effectiveStatus, method, c.subtotal(), fee,
                 frozenBankAmount != null ? frozenBankAmount : Math.addExact(c.subtotal(), fee),
                 attempt.map(Attempt::id).orElse(null), railStatus, redirect, message, bankInstructions);
     }
@@ -340,15 +422,28 @@ class CheckoutCompletionService {
         UUID checkoutId = (UUID) attempt[0];
         String attemptMethod = (String) attempt[1];
         Checkout c = store.load(checkoutId, true);
-        db.sql("UPDATE payment_attempt SET status = 'succeeded' WHERE id = :id").param("id", event.purposeId()).update();
         String clearing = ledger.openStripedSystem(Ledger.clearing(event.rail()), "clearing", Ledger.GHS, true, c.id());
-        if (c.status().equals("paid")) {
-            // Defensive: the unique active-attempt index makes this unreachable; never credit twice.
-            ops.raise("checkout_double_payment", "high", "checkout:" + c.reference(), Map.of("railTx", event.railTxId().toString()));
+        // Decide before touching the attempt. This charge can be confirmed late, for example by an operator recheck of
+        // an amount mismatch after the merchant reset the checkout and the customer paid again. Marking it succeeded
+        // then would break the one-active-attempt rule and roll back the whole confirmation, losing the second charge.
+        boolean otherAttemptActive = db.sql("""
+                SELECT EXISTS (SELECT 1 FROM payment_attempt
+                               WHERE checkout_id = :c AND id <> :id AND status IN ('pending', 'succeeded'))""")
+                .param("c", checkoutId).param("id", event.purposeId()).query(Boolean.class).single();
+        boolean amountFits = event.amount() == Math.addExact(c.subtotal(), c.customerFee());
+        if (c.status().equals("paid") || otherAttemptActive || !amountFits) {
+            String reason = c.status().equals("paid") ? "checkout_already_paid"
+                    : otherAttemptActive ? "another_payment_in_progress" : "fee_changed_since_attempt";
+            ops.raise("checkout_double_payment", "high", "checkout:" + c.reference(), Map.of(
+                    "railTx", event.railTxId().toString(), "attempt", event.purposeId().toString(),
+                    "amount", event.amount(), "reason", reason,
+                    "action", "Held in suspense, not in any merchant balance. Refund the payer of this rail transaction."));
             ledger.post(Ledger.Posting.of("checkout-overpayment", event.railTxId().toString(), "suspense", List.of(
-                    Leg.debit(clearing, event.amount()), Leg.credit(Ledger.SUSPENSE, event.amount()))));
+                    Leg.debit(clearing, event.amount()), Leg.credit(Ledger.SUSPENSE, event.amount())))
+                    .describedAs("Late charge on checkout " + c.reference() + ": refund due to payer"));
             return;
         }
+        db.sql("UPDATE payment_attempt SET status = 'succeeded' WHERE id = :id").param("id", event.purposeId()).update();
         String method = c.paymentMethod() != null ? c.paymentMethod() : attemptMethod;
         String receiptPhone = null;
         if (receiptSms != null && receiptSms.enabled() && !event.rail().equals("sandbox")) {

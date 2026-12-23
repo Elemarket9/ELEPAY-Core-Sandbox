@@ -51,6 +51,12 @@ class PaymentRoutesIT extends PostgresTestBase {
         final List<String> sent = new ArrayList<>();
         Status answer = Status.PENDING;
         boolean payouts = true;
+        String contract;
+        NameVerification.Result nameResult;
+        @Override public String bankContract(){return contract;}
+        @Override public NameVerification.Result verifyBankName(String institution,String account){
+            return nameResult==null?NameVerification.Result.unavailable(name):nameResult;
+        }
 
         Hub(String name) { this.name = name; }
 
@@ -80,6 +86,39 @@ class PaymentRoutesIT extends PostgresTestBase {
         payments.setHealth(health);
         var handler = new PaymentRouteChangeHandler(routes, registry, network, "");
         makerChecker = new MakerCheckerService(db, audit, ops, json, killSwitch, List.of(handler));
+    }
+
+    @Test void institutionRouteRequiresIndependentCheckerAndPinsContract() {
+        String bank="bank-"+UUID.randomUUID().toString().substring(0,8);
+        String contract="ISO_8583:"+"f".repeat(64);
+        var change=new PaymentRoutes.Change("bank",bank,"hub-a",null,0,0,true,0,contract,null);
+        assertThatThrownBy(()->routes.apply(change,"maker","maker",UUID.randomUUID(),"test")).isInstanceOf(ApiException.class);
+        assertThatThrownBy(()->routes.apply(change,"maker","maker",null,"test")).isInstanceOf(ApiException.class);
+        assertThat(routes.apply(change,"checker","maker",UUID.randomUUID(),"test").mainContract()).isEqualTo(contract);
+        var legacy=new PaymentRoutes.Change("bank",bank,"hub-b",null,0,0,true,1,null,null);
+        assertThatThrownBy(()->routes.apply(legacy,"maker","maker",null,"test")).isInstanceOf(ApiException.class);
+        assertThat(routes.find("bank",bank).orElseThrow().mainContract()).isEqualTo(contract);
+    }
+
+    @Test void previewAndNameLookupFollowApprovedBankFingerprintAndDoNotFailoverOnNotFound() {
+        String bank="bank-"+UUID.randomUUID().toString().substring(0,8);
+        hubA.contract="ISO_8583:"+"a".repeat(64);hubB.contract="ISO_20022:"+"b".repeat(64);
+        routes.apply(new PaymentRoutes.Change("bank",bank,hubA.name(),hubB.name(),0,0,true,0,hubA.contract,hubB.contract),
+                "checker","maker",UUID.randomUUID(),"test");
+        var preview=new SmartPaymentRouter(db,health,registry);
+        assertThat(preview.selectRoute("bank",bank,1000,"GHS").rail()).isEqualTo(hubA.name());
+        hubB.nameResult=new NameVerification.Result(NameVerification.Outcome.VERIFIED,"TEST ACCOUNT",hubB.name());
+        hubA.nameResult=new NameVerification.Result(NameVerification.Outcome.NOT_FOUND,null,hubA.name());
+        assertThat(registry.verifyIsoBankName(bank,"123456789").outcome()).isEqualTo(NameVerification.Outcome.NOT_FOUND);
+        hubA.nameResult=NameVerification.Result.unavailable(hubA.name());
+        assertThat(registry.verifyIsoBankName(bank,"123456789").source()).isEqualTo(hubB.name());
+        hubA.contract="ISO_8583:"+"c".repeat(64);
+        assertThat(preview.selectRoute("bank",bank,1000,"GHS").rail()).isEqualTo(hubB.name());
+        assertThat(registry.select("payout","bank",bank)).isEqualTo(hubB.name());
+        routes.apply(new PaymentRoutes.Change("bank",bank,hubA.name(),hubB.name(),0,0,false,1,"ISO_8583:"+"a".repeat(64),hubB.contract),
+                "checker","maker",UUID.randomUUID(),"test");
+        assertThatThrownBy(()->preview.selectRoute("bank",bank,1000,"GHS")).isInstanceOf(ApiException.class);
+        assertThat(registry.verifyIsoBankName(bank,"123456789").outcome()).isEqualTo(NameVerification.Outcome.UNAVAILABLE);
     }
 
     private MakerCheckerService.Proposal propose(String main, String backup, boolean enabled, int version) {

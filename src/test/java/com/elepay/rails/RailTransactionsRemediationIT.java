@@ -156,6 +156,36 @@ class RailTransactionsRemediationIT extends PostgresTestBase {
     }
 
     @Test
+    void busyBankLinkAtSubmitQueuesPayoutForResendInsteadOfFailingIt() {
+        // The ISO edges answer NOT_FOUND when the link is at capacity and nothing was sent or recorded.
+        PaymentRail rail = baseMockRail("mtn");
+        when(rail.payout(any()))
+                .thenReturn(new PaymentRail.Result(PaymentRail.Status.NOT_FOUND, null, null, null, null, null,
+                        "Bank link busy; payout not sent and queued to resend"))
+                .thenReturn(new PaymentRail.Result(
+                        PaymentRail.Status.SUCCEEDED, "BANK-OK-1", 60_00L, "GHS", 0L, null, "Paid"));
+
+        List<Object> events = new java.util.ArrayList<>();
+        RailTransactions rt = railTxWith(rail, events);
+        UUID purposeId = UUID.randomUUID();
+        var created = tx.execute(s -> rt.create("mtn", "payout", "payout", purposeId, 60_00L,
+                RailTransactions.Request.momo("0241234567", "mtn", "Busy link payout")));
+
+        assertThat(rt.submit(created.id()).status()).isEqualTo("created");
+        assertThat(events).noneMatch(e -> e instanceof RailEvents.Failed);
+        Long reserved = db.sql("""
+                SELECT reserved_outflow_pesewas FROM custodian_daily_outflow
+                WHERE trust_account_code = :code AND business_date = :d""")
+                .param("code", CustodianBankBackstopService.PRIMARY_TRUST_CODE)
+                .param("d", LocalDate.now(ZoneId.of("Africa/Accra"))).query(Long.class).single();
+        assertThat(reserved).as("no double reservation on resend").isZero();
+
+        rt.recover(50, true);
+        assertThat(rt.find(created.id()).orElseThrow().status()).isEqualTo("succeeded");
+        org.mockito.Mockito.verify(rail, org.mockito.Mockito.times(2)).payout(any());
+    }
+
+    @Test
     void custodianBackstopFailClosedWhenUnreconciledRejectsNonGhsAndChecksOverflow() {
         var report = custodianBackstop.verifyTrustSafeguarding("GHS");
         assertThat(report.reconciledBankBalancePesewas()).isNull();
@@ -194,7 +224,7 @@ class RailTransactionsRemediationIT extends PostgresTestBase {
     }
 
     @Test
-    void handleCallbackRollsBackDedupeOnTransientErrorAndOrdersPurposeIdFallback() {
+    void handleCallbackRollsBackDedupeOnTransientErrorForExactAttempt() {
         PaymentRail rail = baseMockRail("mtn");
         when(rail.callbacksAreAuthoritative()).thenReturn(false);
         UUID sharedPurposeId = UUID.randomUUID();
@@ -224,7 +254,7 @@ class RailTransactionsRemediationIT extends PostgresTestBase {
         String dedupeKey = "mtn-cb-" + UUID.randomUUID();
         when(rail.verifyCallback(any(), any())).thenReturn(
                 new PaymentRail.Callback(dedupeKey, "charge.success", "charge",
-                        sharedPurposeId.toString(), "RAIL-REF-1", null));
+                        second.reference(), "RAIL-REF-1", null));
         when(rail.query(anyString(), anyString(), any()))
                 .thenReturn(new PaymentRail.Result(
                         PaymentRail.Status.SUCCEEDED, "RAIL-REF-1", 30_00L, "GHS", 0L, null, "OK"));
@@ -236,12 +266,59 @@ class RailTransactionsRemediationIT extends PostgresTestBase {
                 .param("k", dedupeKey).query(Integer.class).single();
         assertThat(cbCount).isZero();
 
-        // 2. Partner retry succeeds and picks the latest rail_transaction (second)
+        // 2. Partner retry succeeds for the exactly identified second attempt only
         var outcome = rt.handleCallback("mtn", Map.of(), "{}");
         assertThat(outcome.duplicate()).isFalse();
         assertThat(outcome.outcome()).isEqualTo("applied:SUCCEEDED");
         assertThat(rt.find(second.id()).orElseThrow().status()).isEqualTo("succeeded");
         assertThat(rt.find(first.id()).orElseThrow().status()).isEqualTo("created");
+    }
+
+    @Test
+    void ambiguousPurposeReferenceCannotCompleteEitherAttempt() {
+        PaymentRail rail = baseMockRail("mtn");
+        when(rail.callbacksAreAuthoritative()).thenReturn(true);
+        List<Object> events = new java.util.ArrayList<>();
+        RailTransactions rt = railTxWith(rail, events);
+        UUID purpose = UUID.randomUUID();
+        var first = tx.execute(s -> rt.create("mtn", "charge", "checkout", purpose, 3000L,
+                RailTransactions.Request.momo("0241234567", "mtn", "First attempt")));
+        var second = tx.execute(s -> rt.create("mtn", "charge", "checkout", purpose, 3000L,
+                RailTransactions.Request.momo("0241234567", "mtn", "Second attempt")));
+        when(rail.verifyCallback(any(), any())).thenReturn(new PaymentRail.Callback(UUID.randomUUID().toString(),
+                "charge.success", "charge", purpose.toString(), "provider-" + UUID.randomUUID(),
+                new PaymentRail.Result(PaymentRail.Status.SUCCEEDED, "provider-" + UUID.randomUUID(),
+                        3000L, "GHS", 0L, null, "OK")));
+        assertThat(rt.handleCallback("mtn", Map.of(), "{}").outcome()).isEqualTo("unmatched");
+        assertThat(rt.find(first.id()).orElseThrow().status()).isEqualTo("created");
+        assertThat(rt.find(second.id()).orElseThrow().status()).isEqualTo("created");
+        assertThat(events).isEmpty();
+    }
+
+    @Test
+    void queryResultRemainsBoundToTheAttemptQueriedWhenAnotherAttemptIsCreated() {
+        PaymentRail rail = baseMockRail("mtn");
+        when(rail.callbacksAreAuthoritative()).thenReturn(false);
+        List<Object> events = new java.util.ArrayList<>();
+        RailTransactions rt = railTxWith(rail, events);
+        UUID purpose = UUID.randomUUID();
+        var first = tx.execute(s -> rt.create("mtn", "charge", "checkout", purpose, 3000L,
+                RailTransactions.Request.momo("0241234567", "mtn", "First attempt")));
+        var replacement = new java.util.concurrent.atomic.AtomicReference<UUID>();
+        when(rail.verifyCallback(any(), any())).thenReturn(new PaymentRail.Callback(UUID.randomUUID().toString(),
+                "charge.success", "charge", purpose.toString(), null, null));
+        when(rail.query(anyString(), anyString(), any())).thenAnswer(invocation -> {
+            assertThat((String) invocation.getArgument(1)).isEqualTo(first.reference());
+            var second = tx.execute(s -> rt.create("mtn", "charge", "checkout", purpose, 3000L,
+                    RailTransactions.Request.momo("0241234567", "mtn", "Second attempt")));
+            replacement.set(second.id());
+            return new PaymentRail.Result(PaymentRail.Status.SUCCEEDED, "provider-" + UUID.randomUUID(),
+                    3000L, "GHS", 0L, null, "OK");
+        });
+        assertThat(rt.handleCallback("mtn", Map.of(), "{}").outcome()).isEqualTo("applied:SUCCEEDED");
+        assertThat(rt.find(first.id()).orElseThrow().status()).isEqualTo("succeeded");
+        assertThat(rt.find(replacement.get()).orElseThrow().status()).isEqualTo("created");
+        assertThat(events).singleElement().isInstanceOf(RailEvents.Succeeded.class);
     }
 
     @Test
@@ -273,6 +350,18 @@ class RailTransactionsRemediationIT extends PostgresTestBase {
         rt.submit(txB.id());
         assertThat(rt.find(txB.id()).orElseThrow().status()).isEqualTo("unknown");
 
+        // A partial return, wrong-currency return or unverified amount must not unwind Payout A.
+        for (var invalid : List.of(
+                new PaymentRail.Result(PaymentRail.Status.RETURNED, "MTN-A-PARTIAL", 100L, "GHS", 0L, null, "Partial"),
+                new PaymentRail.Result(PaymentRail.Status.RETURNED, "MTN-A-WRONG-CURRENCY", 10_000L, "USD", 0L, null, "Wrong currency"),
+                new PaymentRail.Result(PaymentRail.Status.RETURNED, "MTN-A-NO-AMOUNT", null, "GHS", 0L, null, "Unknown amount"),
+                new PaymentRail.Result(PaymentRail.Status.RETURNED, null, 10_000L, "GHS", 0L, null, "Unknown reference"))) {
+            rt.apply(txA.id(), invalid, "callback");
+            assertThat(rt.find(txA.id()).orElseThrow().status()).isEqualTo("succeeded");
+            assertThat(events).noneMatch(RailEvents.Returned.class::isInstance);
+        }
+        assertThat(db.sql("SELECT count(*) FROM ops_item WHERE kind = 'rail_return_mismatch' AND subject = :subject")
+                .param("subject", "rail_tx:" + txA.reference()).query(Long.class).single()).isEqualTo(1L);
         // Payout A is returned (reversed) by receiving rail
         rt.apply(txA.id(), new PaymentRail.Result(
                 PaymentRail.Status.RETURNED, "MTN-A-RET", 10_000L, "GHS", 0L, null, "Recipient closed"), "callback");

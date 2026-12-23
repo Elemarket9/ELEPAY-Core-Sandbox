@@ -388,6 +388,7 @@ class FxService {
     }
 
     public FxDeliveryEstimator.DeliveryEstimate estimateDelivery(String corridorCode, String deliveryMethod, String network, OffsetDateTime requestTime) {
+        corridor(corridorCode);
         return deliveryEstimator.estimate(corridorCode, deliveryMethod, network, requestTime);
     }
 

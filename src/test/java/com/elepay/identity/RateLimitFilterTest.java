@@ -38,6 +38,16 @@ class RateLimitFilterTest {
     }
 
     @Test
+    void previewsShareTheRecipientLookupBudgetAcrossRoutes() throws Exception {
+        var f = new RateLimitFilter(true, 1);
+        for (int i = 0; i < 10; i++) {
+            assertThat(call(f, "POST", "/v1/checkouts/CHK-REF/momo-name-preview", "41.66.2.9")).isEqualTo(200);
+            assertThat(call(f, "POST", "/v1/merchants/id/settlement-destinations/account-name-preview", "41.66.2.9")).isEqualTo(200);
+        }
+        assertThat(call(f, "POST", "/v1/wallet/recipients/lookup", "41.66.2.9")).isEqualTo(429);
+    }
+
+    @Test
     void signedRailCallbacksAreNotLimited() throws Exception {
         var f = new RateLimitFilter(true, 1);
         for (int i = 0; i < 500; i++) assertThat(call(f, "POST", "/v1/rails/mtn/callbacks", "10.0.0.1")).isEqualTo(200);
@@ -81,5 +91,39 @@ class RateLimitFilterTest {
         f.doFilter(authReq, new MockHttpServletResponse(), new MockFilterChain());
         assertThat(recordedKeys).contains("elepay:ratelimit:ip:auth:41.66.9.9");
         assertThat(recordedKeys).doesNotContain("elepay:ratelimit:ip:unauth:41.66.9.9");
+    }
+
+    @Test
+    void ussdGatewayUsesDedicatedConfigurableBucketWithoutUnauthClamp() throws Exception {
+        // unauthPerIp = 5/min, dedicated ussdPerIp = 60/min -> 40 USSD requests from one gateway IP must all succeed
+        var f = new RateLimitFilter(true, 1, null, false, "", 2097152, 5, 1200, 3000, 60000, 1, 60);
+        for (int i = 0; i < 40; i++) {
+            assertThat(call(f, "POST", "/v1/ussd/merchant-bills", "196.201.1.10")).isEqualTo(200);
+        }
+        // Exhaust the remaining 20 of the 60/min USSD budget, then verify 429
+        for (int i = 0; i < 20; i++) {
+            assertThat(call(f, "POST", "/v1/ussd/merchant-bills", "196.201.1.10")).isEqualTo(200);
+        }
+        assertThat(call(f, "POST", "/v1/ussd/merchant-bills", "196.201.1.10")).isEqualTo(429);
+    }
+
+    @Test
+    void healthProbesBypassRateLimitAndPublicFloodCannotStarveAuthGlobal() throws Exception {
+        // globalPerMin = 2 -> unauthenticated flood exhausts global:unauth, but /actuator/health and auth succeed.
+        var f = new RateLimitFilter(true, 1, null, false, "", 2097152, 300, 1200, 3000, 2, 1, 1800);
+        for (int i = 0; i < 20; i++) {
+            assertThat(call(f, "GET", "/actuator/health", "10.0.0.1")).isEqualTo(200);
+            assertThat(call(f, "GET", "/actuator/health/readiness", "10.0.0.1")).isEqualTo(200);
+        }
+        assertThat(call(f, "GET", "/v1/public/integrity/keys", "198.51.100.1")).isEqualTo(200);
+        assertThat(call(f, "GET", "/v1/public/integrity/keys", "198.51.100.2")).isEqualTo(200);
+        assertThat(call(f, "GET", "/v1/public/integrity/keys", "198.51.100.3")).isEqualTo(429);
+
+        var authReq = new MockHttpServletRequest("GET", "/v1/capabilities");
+        authReq.setRemoteAddr("198.51.100.9");
+        authReq.addHeader("Authorization", "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.signaturevalue123456");
+        var authRes = new MockHttpServletResponse();
+        f.doFilter(authReq, authRes, new MockFilterChain());
+        assertThat(authRes.getStatus()).isEqualTo(200);
     }
 }

@@ -23,6 +23,10 @@ class OnboardingScreeningStatusService implements OnboardingScreeningStatus {
                 SELECT EXISTS (SELECT 1 FROM pep_screening_case
                     WHERE customer_id = :id AND status IN ('SENIOR_REVIEW_REQUIRED', 'REJECTED'))""")
                 .param("id", subjectId).query(Boolean.class).single();
-        return openCase || ops.openCount("pep_screening_failed", subjectType + ":" + subjectId) > 0;
+        boolean sanctionsAlert = db.sql("""
+                SELECT EXISTS (SELECT 1 FROM sanctions_screening_alert
+                    WHERE customer_id = :id AND disposition IN ('PENDING_REVIEW', 'CONFIRMED_MATCH'))""")
+                .param("id", subjectId).query(Boolean.class).single();
+        return openCase || sanctionsAlert || ops.openCount("pep_screening_failed", subjectType + ":" + subjectId) > 0;
     }
 }

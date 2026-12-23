@@ -5,6 +5,7 @@ import com.elepay.ledger.Ledger;
 import com.elepay.ledger.Ledger.Leg;
 import com.elepay.ledger.Ledger.Posting;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -65,7 +66,15 @@ public class GlobalCellDirectoryService {
     private final JdbcClient db;
     private final CellRouter cellRouter;
     private final Ledger ledger;
+    private static final int MAX_CACHE_ENTRIES = 10_000;
     private final Map<String, AccountDirectoryEntry> directoryCache = new ConcurrentHashMap<>();
+
+    private void cachePut(String accountId, AccountDirectoryEntry entry) {
+        if (directoryCache.size() >= MAX_CACHE_ENTRIES) {
+            directoryCache.clear();
+        }
+        directoryCache.put(accountId, entry);
+    }
 
     public GlobalCellDirectoryService(JdbcClient db, CellRouter cellRouter, Ledger ledger) {
         this.db = db;
@@ -88,7 +97,7 @@ public class GlobalCellDirectoryService {
         }
         Optional<AccountDirectoryEntry> existing = loadFromDb(normalizedId);
         if (existing.isPresent()) {
-            directoryCache.put(normalizedId, existing.get());
+            cachePut(normalizedId, existing.get());
             return existing.get();
         }
         String resolvedCell = cellRouter.resolveCell(ownerId);
@@ -103,7 +112,7 @@ public class GlobalCellDirectoryService {
                 .param("cell", resolvedCell)
                 .update();
         AccountDirectoryEntry entry = loadFromDb(normalizedId).orElseThrow();
-        directoryCache.put(normalizedId, entry);
+        cachePut(normalizedId, entry);
         return entry;
     }
 
@@ -214,7 +223,7 @@ public class GlobalCellDirectoryService {
                 .map(Ledger.Account::currency)
                 .orElse(Ledger.GHS);
         String inTransitCode = "system:cross_cell_in_transit:" + currency;
-        String inTransit = ledger.openSystem(inTransitCode, "cross_cell_in_transit", currency, false);
+        String inTransit = ledger.openStripedSystem(inTransitCode, "cross_cell_in_transit", currency, false, normalizedKey);
         Ledger.Posted debitPosted = ledger.post(Posting.of(
                 "cross-cell:reserve",
                 normalizedKey,
@@ -285,15 +294,14 @@ public class GlobalCellDirectoryService {
                     "Cannot settle cross-cell transfer in state " + tx.state());
         }
         String currency = (tx.currency() == null || tx.currency().isBlank()) ? Ledger.GHS : tx.currency().trim();
-        String inTransit = ledger.openSystem("system:cross_cell_in_transit:" + currency, "cross_cell_in_transit", currency, false);
+        List<Leg> settleLegs = new ArrayList<>(ledger.debitStripeOrAcrossStripes(
+                "system:cross_cell_in_transit:" + currency, tx.idempotencyKey(), tx.amountMinor()));
+        settleLegs.add(Leg.credit(tx.targetAccountCode(), tx.amountMinor()));
         Ledger.Posted creditPosted = ledger.post(Posting.of(
                 "cross-cell:settle",
                 tx.idempotencyKey(),
                 "cross_cell_settle",
-                List.of(
-                        Leg.debit(inTransit, tx.amountMinor()),
-                        Leg.credit(tx.targetAccountCode(), tx.amountMinor())
-                )
+                settleLegs
         ).describedAs("Cross-cell in-transit settlement to " + tx.targetCellId()));
 
         db.sql("""
@@ -325,15 +333,14 @@ public class GlobalCellDirectoryService {
                     "Cannot compensate cross-cell transfer in state " + tx.state());
         }
         String currency = (tx.currency() == null || tx.currency().isBlank()) ? Ledger.GHS : tx.currency().trim();
-        String inTransit = ledger.openSystem("system:cross_cell_in_transit:" + currency, "cross_cell_in_transit", currency, false);
+        List<Leg> compLegs = new ArrayList<>(ledger.debitStripeOrAcrossStripes(
+                "system:cross_cell_in_transit:" + currency, tx.idempotencyKey(), tx.amountMinor()));
+        compLegs.add(Leg.credit(tx.sourceAccountCode(), tx.amountMinor()));
         Ledger.Posted compPosted = ledger.post(Posting.of(
                 "cross-cell:compensate",
                 tx.idempotencyKey(),
                 "cross_cell_compensation",
-                List.of(
-                        Leg.debit(inTransit, tx.amountMinor()),
-                        Leg.credit(tx.sourceAccountCode(), tx.amountMinor())
-                )
+                compLegs
         ).describedAs("Cross-cell compensation refund: " + reason));
 
         db.sql("""

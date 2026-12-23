@@ -33,11 +33,22 @@ export function walletActivityAvailable(loading: boolean, activityError: string 
   return !activityError && !loading && !walletError && !moduleDisabled;
 }
 
-const WALLET_TABS = ["Send Money", "Airtime & Data", "Pay Bills", "Virtual Cards", "Savings Goals", "Export Statements"] as const;
+const WALLET_TABS = ["Send Money", "Export Statements"] as const;
+
+export function operationKindLabel(kind: string): string {
+  switch (kind) {
+    case "topup": return "Top-up";
+    case "payment": return "Payment";
+    case "transfer_out": return "Transfer sent";
+    case "transfer_in": return "Transfer received";
+    case "withdrawal": return "Withdrawal";
+    case "mandate_charge": return "Scheduled payment";
+    default: return kind.replace(/_/g, " ");
+  }
+}
 
 /**
- * Customer web wallet with Send Money, Airtime/Data top-ups, Bill payments,
- * Virtual card controls, Savings goals, and Receipt/Statement exports.
+ * Customer web wallet with Send Money and Statement exports.
  */
 export function Wallet() {
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -97,14 +108,29 @@ export function Wallet() {
   useEffect(() => { void load(); }, []);
 
   const bal = (bucket: string): string => walletBalanceDisplay(accounts, bucket, loading, !!error || moduleDisabled);
+  const availableCurrency = accounts.find((a) => a.bucket === "available")?.currency;
 
   return (
     <main>
-      <h1>My wallet</h1>
+      <div className="page-header">
+        <div>
+          <span className="tag info" style={{ marginBottom: "0.4rem" }}>Personal Wallet</span>
+          <h1 style={{ marginBottom: "0.15rem" }}>My wallet</h1>
+          <p className="page-header-subtitle">Check your balance, send money, and export your recent activity.</p>
+        </div>
+        <button type="button" className="secondary small" disabled={loading} onClick={() => void load()}>
+          {loading ? "Refreshing…" : "Refresh balance"}
+        </button>
+      </div>
       {moduleDisabled && (
-        <p className="notice warn">Consumer wallet module is disabled in this environment (Stage 1).</p>
+        <p className="notice warn" role="status">Your wallet is not available in this environment right now.</p>
       )}
-      {error && <p className="error">{error}</p>}
+      {error && (
+        <p className="notice error" role="alert">
+          {error}{" "}
+          <button type="button" className="secondary small" onClick={() => void load()}>Retry wallet</button>
+        </p>
+      )}
       <div className="cards">
         <div className="card"><div className="muted">Available</div><div className="big">{bal("available")}</div></div>
         <div className="card"><div className="muted">Pending</div><div>{bal("pending")}</div></div>
@@ -121,23 +147,34 @@ export function Wallet() {
         </div>
       )}
 
-      <nav className="tabs">
-        {WALLET_TABS.map((t) => (
-          <button key={t} className={t === activeTab ? "active" : ""} onClick={() => setActiveTab(t)}>
-            {t}
-          </button>
-        ))}
-      </nav>
+      {!moduleDisabled && (
+        <>
+          <nav className="tabs" aria-label="Wallet sections">
+            {WALLET_TABS.map((t) => (
+              <button key={t} type="button" className={t === activeTab ? "active" : ""} onClick={() => setActiveTab(t)}>
+                {t}
+              </button>
+            ))}
+          </nav>
 
-      {!moduleDisabled && activeTab === "Send Money" && <SendMoney onSent={() => void load()} />}
-      {activeTab === "Airtime & Data" && <AirtimeAndData />}
-      {activeTab === "Pay Bills" && <PayBills />}
-      {activeTab === "Virtual Cards" && <VirtualCards />}
-      {activeTab === "Savings Goals" && <SavingsGoals />}
-      {activeTab === "Export Statements" && (!walletActivityAvailable(loading, activityError, error, moduleDisabled) ? <p>Load wallet activity before exporting a statement.</p> : <ExportStatements operations={operations} />)}
+          {activeTab === "Send Money" && <SendMoney onSent={() => void load()} />}
+          {activeTab === "Export Statements" && (!walletActivityAvailable(loading, activityError, error, moduleDisabled)
+            ? <section className="panel"><p className="muted">Load wallet activity before exporting a statement.</p></section>
+            : <ExportStatements operations={operations} currency={availableCurrency} />)}
+
+          <p className="small muted" style={{ marginTop: "0.75rem" }}>
+            Airtime, bill payments, virtual cards, and savings goals are not connected yet.
+          </p>
+        </>
+      )}
 
       <h2 style={{ marginTop: "2rem" }}>Recent Activity</h2>
-      {(activityError || error) && <p role="alert">{activityError} <button type="button" onClick={() => void load()}>Retry wallet</button></p>}
+      {activityError && (
+        <p className="notice error" role="alert">
+          {activityError}{" "}
+          <button type="button" className="secondary small" onClick={() => void load()}>Retry wallet</button>
+        </p>
+      )}
       <table className="grid">
         <thead>
           <tr>
@@ -153,14 +190,15 @@ export function Wallet() {
           {operations.map((o) => (
             <tr key={o.reference}>
               <td className="mono small">{o.reference}</td>
-              <td>{o.kind}</td>
+              <td>{operationKindLabel(o.kind)}</td>
               <td>{activityCounterparty(o)}</td>
-              <td className="num">{formatMoney(activityAmount(o), accounts.find(a => a.bucket === "available")?.currency)}</td>
+              <td className="num">{formatMoney(activityAmount(o), availableCurrency)}</td>
               <td><span className={`tag ${operationStatusClass(o.status)}`}>{operationStatusLabel(o.kind, o.status)}</span></td>
               <td>
                 <button
+                  type="button"
                   className="small secondary"
-                  onClick={() => downloadTransactionSummary(o)}
+                  onClick={() => downloadTransactionSummary(o, availableCurrency)}
                 >
                   Transaction summary
                 </button>
@@ -184,23 +222,31 @@ function SendMoney({ onSent }: { onSent: () => void }) {
   const [phone, setPhone] = useState("");
   const [network, setNetwork] = useState("");
   const [networks, setNetworks] = useState<string[]>([]);
+  const [networksLoading, setNetworksLoading] = useState(false);
   const [lookup, setLookup] = useState<Lookup | null>(null);
   const [amount, setAmount] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const [key, setKey] = useState(newKey());
-  const [message, setMessage] = useState<string | null>(null);
+  const [message, setMessage] = useState<{ text: string; tone: "ok" | "error" } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [lookupSeq, setLookupSeq] = useState(0);
 
   useEffect(() => {
     if (rail !== "momo") return;
     let active = true;
+    setNetworksLoading(true);
     void api<string[]>("/v1/wallet/recipients/networks").then(values => {
       if (active) setNetworks(values);
-    }).catch(() => { if (active) setMessage("Unable to load mobile money networks."); });
+    }).catch(() => {
+      if (active) setMessage({ text: "Unable to load mobile money networks.", tone: "error" });
+    }).finally(() => {
+      if (active) setNetworksLoading(false);
+    });
     return () => { active = false; };
   }, [rail]);
 
   function edit(next: string) {
+    setLookupSeq((n) => n + 1);
     setPhone(next);
     setLookup(null);
     setPreview(null);
@@ -208,28 +254,50 @@ function SendMoney({ onSent }: { onSent: () => void }) {
 
   async function check() {
     if (busy) return;
-    if (rail === "momo" && !networks.includes(network)) { setMessage("Choose a mobile money network."); return; }
+    if (rail === "momo" && !networks.includes(network)) {
+      setMessage({ text: "Choose a mobile money network.", tone: "error" });
+      return;
+    }
     const msisdn = normalizeGhanaPhone(phone);
-    if (!msisdn) { setMessage(`Enter the full number, e.g. 024 123 4567 or +${config.phoneCountryCode} 24 123 4567`); return; }
+    if (!msisdn) {
+      setMessage({ text: `Enter the full number, e.g. 024 123 4567 or +${config.phoneCountryCode} 24 123 4567`, tone: "error" });
+      return;
+    }
+    const seq = lookupSeq;
     setBusy(true);
     try {
-      setLookup(await api<Lookup>("/v1/wallet/recipients/lookup", { body: { rail, phone: msisdn, network } }));
-      setMessage(null);
-    } catch (e) { setMessage(e instanceof Error ? e.message : String(e)); }
-    finally { setBusy(false); }
+      const res = await api<Lookup>("/v1/wallet/recipients/lookup", { body: { rail, phone: msisdn, network } });
+      setLookupSeq((current) => {
+        if (current === seq) {
+          setLookup(res);
+          setMessage(null);
+        }
+        return current;
+      });
+    } catch (e) {
+      setMessage({ text: e instanceof Error ? e.message : String(e), tone: "error" });
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function review() {
     if (busy) return;
     const pesewas = parseMoney(amount);
-    if (!lookup?.confirmationId || !pesewas) { setMessage("Enter an amount"); return; }
+    if (!lookup?.confirmationId || !pesewas) {
+      setMessage({ text: "Enter an amount.", tone: "error" });
+      return;
+    }
     setBusy(true);
     try {
       setPreview(await api<Preview>("/v1/wallet/transfers/preview", { body: { confirmationId: lookup.confirmationId, amount: pesewas } }));
       setKey(newKey());
       setMessage(null);
-    } catch (e) { setMessage(e instanceof Error ? e.message : String(e)); }
-    finally { setBusy(false); }
+    } catch (e) {
+      setMessage({ text: e instanceof Error ? e.message : String(e), tone: "error" });
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function confirm() {
@@ -239,11 +307,11 @@ function SendMoney({ onSent }: { onSent: () => void }) {
       const r = await api<{ reference: string; status: string }>("/v1/wallet/transfers/confirmed", {
         idempotencyKey: key, body: { confirmationId: lookup.confirmationId, amount: preview.amount },
       });
-      setMessage(`Sent. Reference ${r.reference} (${r.status}).`);
+      setMessage({ text: `Sent. Reference ${r.reference} (${r.status}).`, tone: "ok" });
       setLookup(null); setPreview(null); setPhone(""); setAmount("");
       onSent();
     } catch (e) {
-      setMessage(e instanceof Error ? e.message : String(e));
+      setMessage({ text: e instanceof Error ? e.message : String(e), tone: "error" });
       if (e instanceof ApiError && e.code.startsWith("confirmation_")) { setLookup(null); setPreview(null); }
     } finally {
       setBusy(false);
@@ -253,21 +321,25 @@ function SendMoney({ onSent }: { onSent: () => void }) {
   return (
     <section className="panel">
       <h2>Send money</h2>
-      <label>Send to<select value={rail} onChange={(e) => { setRail(e.target.value); setNetwork(""); setNetworks([]); edit(phone); }}>
+      <label>Send to<select value={rail} onChange={(e) => { setRail(e.target.value); setNetwork(""); setNetworks([]); setMessage(null); edit(phone); }}>
         <option value="wallet">ELEPAY wallet</option><option value="momo">Mobile money</option>
       </select></label>
-      <label>Phone number<input inputMode="tel" value={phone} onChange={(e) => edit(e.target.value)} onBlur={() => phone && void check()} /></label>
-      {rail === "momo" && <label>Network<select value={network} onChange={(e) => { setNetwork(e.target.value); edit(phone); setMessage(null); }}>
-        <option value="">Select a network</option>
-        {networks.map(name => <option key={name} value={name}>{name.toUpperCase()}</option>)}
-      </select></label>}
-      {!lookup && <button disabled={busy} onClick={() => void check()}>{busy ? "Checking…" : "Check recipient"}</button>}
-      {lookup && lookup.status !== "verified" && <p className="notice warn">{lookup.message}</p>}
+      <label>Phone number<input inputMode="tel" value={phone} onChange={(e) => edit(e.target.value)} onBlur={() => phone && !lookup && void check()} /></label>
+      {rail === "momo" && (
+        <label>Network
+          <select value={network} disabled={networksLoading} onChange={(e) => { setNetwork(e.target.value); edit(phone); setMessage(null); }}>
+            <option value="">{networksLoading ? "Loading networks…" : "Select a network"}</option>
+            {networks.map(name => <option key={name} value={name}>{name.toUpperCase()}</option>)}
+          </select>
+        </label>
+      )}
+      {!lookup && <button type="button" disabled={busy || (rail === "momo" && networksLoading)} onClick={() => void check()}>{busy ? "Checking…" : "Check recipient"}</button>}
+      {lookup && lookup.status !== "verified" && <p className="notice warn" role="status">{lookup.message}</p>}
       {lookup?.status === "verified" && !preview && (
         <>
           <p className="notice ok">Recipient: <strong>{lookup.verifiedName}</strong> ({lookup.destination})</p>
           <label>Amount ({config.defaultCurrencySymbol})<input inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} /></label>
-          <button disabled={busy} onClick={() => void review()}>{busy ? "Reviewing…" : "Review"}</button>
+          <button type="button" disabled={busy} onClick={() => void review()}>{busy ? "Reviewing…" : "Review"}</button>
         </>
       )}
       {preview && (
@@ -280,65 +352,21 @@ function SendMoney({ onSent }: { onSent: () => void }) {
             <dt>Fee</dt><dd>{formatMoney(preview.fee)}</dd>
             <dt>Total</dt><dd><strong>{formatMoney(preview.total)}</strong></dd>
           </dl>
-          <button disabled={busy} onClick={() => void confirm()}>{busy ? "Sending…" : `Send ${formatMoney(preview.total)}`}</button>
-          <button className="secondary" disabled={busy} onClick={() => setPreview(null)}>Back</button>
+          <button type="button" disabled={busy} onClick={() => void confirm()}>{busy ? "Sending…" : `Send ${formatMoney(preview.total)}`}</button>
+          <button type="button" className="secondary" disabled={busy} onClick={() => setPreview(null)}>Back</button>
         </div>
       )}
-      {message && <p className="small">{message}</p>}
+      {message && (
+        <p className={`notice ${message.tone} small`} role={message.tone === "error" ? "alert" : "status"}>
+          {message.text}
+        </p>
+      )}
     </section>
   );
 }
 
 // -------------------------------------------------------------------------------------------------
-// 2. Airtime & Data Top-ups
-// -------------------------------------------------------------------------------------------------
-function AirtimeAndData() {
-  return (
-    <section className="panel">
-      <h2>Airtime &amp; data</h2>
-      <p className="muted">No verified carrier payment connection is available for this screen. No recharge or wallet deduction is performed.</p>
-    </section>
-  );
-}
-
-// -------------------------------------------------------------------------------------------------
-// 3. Utility Bill Payments
-// -------------------------------------------------------------------------------------------------
-function PayBills() {
-  return (
-    <section className="panel">
-      <h2>Bill payments</h2>
-      <p className="muted">External biller verification and settlement are not connected to this screen. No account is claimed verified and no bill is marked paid.</p>
-    </section>
-  );
-}
-
-// -------------------------------------------------------------------------------------------------
-// 4. Virtual Cards Controls
-// -------------------------------------------------------------------------------------------------
-function VirtualCards() {
-  return (
-    <section className="panel">
-      <h2>Virtual cards</h2>
-      <p className="muted">No card issuer connection has been verified. Issuance and card controls are unavailable rather than simulated in browser state.</p>
-    </section>
-  );
-}
-
-// -------------------------------------------------------------------------------------------------
-// 5. Savings Goals
-// -------------------------------------------------------------------------------------------------
-function SavingsGoals() {
-  return (
-    <section className="panel">
-      <h2>Savings goals</h2>
-      <p className="muted">Ledger-backed savings-goal transactions are not connected to this screen. Saving or releasing funds through browser-only state is disabled.</p>
-    </section>
-  );
-}
-
-// -------------------------------------------------------------------------------------------------
-// 6. Export Receipts & Statements (CSV & PDF)
+// 2. Export Receipts & Statements (CSV & PDF)
 // -------------------------------------------------------------------------------------------------
 export function sanitizeCsvCell(value: string | number | null | undefined): string {
   const raw = value === null || value === undefined ? "" : String(value);
@@ -385,26 +413,37 @@ export function filterOperationsByRange<T extends { createdAt: string }>(
   });
 }
 
-export function ExportStatements({ operations }: { operations: Operation[] }) {
+export function buildWalletStatementCsv(
+  operations: Operation[],
+  range: StatementRange,
+  currency?: string,
+  now: Date = new Date(),
+): string {
+  const filtered = filterOperationsByRange(operations, range, now);
+  const resolvedCurrency = currency || config.defaultCurrency;
+  const headers = `Reference,Type,Counterparty,Amount (Minor),Amount (${resolvedCurrency}),Status,CreatedAt\n`;
+  const rows = filtered.map((o) => {
+    const signedAmount = activityAmount(o);
+    return [
+      o.reference,
+      o.kind,
+      activityCounterparty(o),
+      signedAmount,
+      (signedAmount / 100).toFixed(2),
+      operationStatusLabel(o.kind, o.status),
+      o.createdAt,
+    ].map(sanitizeCsvCell).join(",");
+  }).join("\n");
+  return headers + rows;
+}
+
+export function ExportStatements({ operations, currency }: { operations: Operation[]; currency?: string }) {
   const [range, setRange] = useState<StatementRange>("all");
   const currentYear = statementBusinessYear(new Date());
 
   function exportCsv() {
-    const filtered = filterOperationsByRange(operations, range);
-    const headers = `Reference,Type,Counterparty,Amount (Minor),Amount (${config.defaultCurrency}),Status,CreatedAt\n`;
-    const rows = filtered.map((o) =>
-      [
-        o.reference,
-        o.kind,
-        o.counterparty ?? "",
-        o.amount,
-        (o.amount / 100).toFixed(2),
-        o.status,
-        o.createdAt,
-      ].map(sanitizeCsvCell).join(",")
-    ).join("\n");
-
-    const blob = new Blob([headers + rows], { type: "text/csv;charset=utf-8;" });
+    const csv = buildWalletStatementCsv(operations, range, currency);
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -440,19 +479,23 @@ export function ExportStatements({ operations }: { operations: Operation[] }) {
   );
 }
 
-function downloadTransactionSummary(o: Operation) {
-  const content = `ELEPAY TRANSACTION SUMMARY — UNVERIFIED COPY
+export function formatTransactionSummary(o: Operation, currency?: string): string {
+  return `ELEPAY TRANSACTION SUMMARY — UNVERIFIED COPY
 --------------------------------------
 Reference: ${o.reference}
 Type: ${o.kind}
 Counterparty: ${activityCounterparty(o)}
-Amount: ${formatMoney(activityAmount(o))}
-Status: ${o.status.toUpperCase()}
+Amount: ${formatMoney(activityAmount(o), currency)}
+Status: ${operationStatusLabel(o.kind, o.status).toUpperCase()}
 Date: ${new Date(o.createdAt).toLocaleString()}
 --------------------------------------
 This is a wallet-history export, NOT a certified bank or network receipt.
 Verify payment completion using the transaction reference and authoritative backend records.
 `;
+}
+
+function downloadTransactionSummary(o: Operation, currency?: string) {
+  const content = formatTransactionSummary(o, currency);
   const blob = new Blob([content], { type: "text/plain;charset=utf-8;" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");

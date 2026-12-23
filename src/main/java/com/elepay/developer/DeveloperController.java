@@ -29,7 +29,7 @@ public class DeveloperController {
 
     public record KeyRequest(
             @Size(max = 100) String label,
-            @Pattern(regexp = "live|test") String environment,
+            String environment,
             List<@Pattern(regexp = "view|collect|refund|withdraw|payouts|seller_sync") String> scopes,
             String keyType,
             List<String> allowedIps
@@ -46,7 +46,7 @@ public class DeveloperController {
 
     public record WebhookRegisterRequest(
             @NotBlank @Pattern(regexp = "https?://.+") @Size(max = 500) String url,
-            @Pattern(regexp = "live|test") String environment,
+            String environment,
             @Size(max = 255) String description,
             List<String> eventTypes
     ) {}
@@ -94,7 +94,10 @@ public class DeveloperController {
         Actor actor = Actor.current();
         actor.requireUser();
         boolean revoked = service.revokeApiKey(merchantId, keyId, actor.subject());
-        return Map.of("status", revoked ? "revoked" : "not_found");
+        if (!revoked) {
+            throw com.elepay.common.ApiException.notFound("API key not found");
+        }
+        return Map.of("status", "revoked");
     }
 
     @PostMapping("/merchants/{merchantId}/keys/{keyId}/rotate")
@@ -203,7 +206,7 @@ public class DeveloperController {
     @GetMapping("/snippets")
     public DeveloperService.SdkSnippet getSnippet(
             @RequestParam(defaultValue = "create_checkout") String action,
-            @RequestParam(defaultValue = "curl") String language,
+            @RequestParam(defaultValue = "nodejs") String language,
             @RequestParam(required = false) String apiKey,
             @RequestParam(required = false) String baseUrl
     ) {
@@ -220,11 +223,11 @@ public class DeveloperController {
                 "openApiDocsUrl", "/v3/api-docs",
                 "authentication", Map.of(
                         "header", "X-Elepay-Api-Key",
-                        "formats", List.of("ek_live_...", "ek_test_...")
+                        "formats", List.of("pk_live_...", "sk_live_...", "payout_live_...", "pk_test_...", "sk_test_...", "payout_test_...")
                 ),
                 "supportedEvents", DeveloperService.SUPPORTED_EVENT_TYPES,
                 "subscriptionPatterns", List.of("*", "<group>.*", "<exact event type>"),
-                "supportedLanguages", List.of("curl", "nodejs", "python", "php", "java")
+                "supportedLanguages", List.of("nodejs", "python")
         );
     }
 

@@ -7,6 +7,8 @@ import {
   DailyReportSummary,
   ElepayClient,
   formatMoney,
+  isMerchantActive,
+  merchantStatusNotice,
   MerchantView,
   radius,
   spacing,
@@ -48,6 +50,13 @@ export function RestaurantHomeScreen({ client, merchant, onOpenTakings }: Props)
     void load();
   }, [load]);
 
+  const statusNotice = merchantStatusNotice(merchant.status, "restaurant");
+  const isFirstRun =
+    isMerchantActive(merchant.status) &&
+    month !== null &&
+    month.summary.paidOrderCount === 0 &&
+    (today?.sales.openOrderCount ?? 0) === 0;
+
   return (
     <ScrollView
       style={styles.root}
@@ -57,6 +66,26 @@ export function RestaurantHomeScreen({ client, merchant, onOpenTakings }: Props)
       {error && (
         <View style={styles.errorBox}>
           <Text style={styles.errorText}>{error}</Text>
+        </View>
+      )}
+
+      {statusNotice && (
+        <View style={[styles.onboardingCard, statusNotice.tone === "danger" && styles.onboardingCardDanger]}>
+          <Text style={[styles.onboardingTitle, statusNotice.tone === "danger" && styles.onboardingTitleDanger]}>
+            {statusNotice.title}
+          </Text>
+          <Text style={styles.onboardingBody}>{statusNotice.body}</Text>
+        </View>
+      )}
+
+      {isFirstRun && (
+        <View style={styles.onboardingCard}>
+          <Text style={styles.onboardingTitle}>Getting started</Text>
+          <Text style={styles.onboardingBody}>
+            1. Add branches, menu items, and tables in Restaurant Manager on the web.{"\n"}
+            2. Register your POS till and pair any Kitchen Display tablet.{"\n"}
+            3. Sales recorded at the till appear here and under End of Day.
+          </Text>
         </View>
       )}
 
@@ -116,6 +145,22 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: colors.dangerBorder, marginBottom: spacing.md,
   },
   errorText: { color: colors.danger, fontSize: 13, fontWeight: "600" },
+  onboardingCard: {
+    backgroundColor: colors.warnBg,
+    borderWidth: 1,
+    borderColor: colors.warnBorder,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginBottom: spacing.md,
+    gap: 4,
+  },
+  onboardingCardDanger: {
+    backgroundColor: colors.dangerBg,
+    borderColor: colors.dangerBorder,
+  },
+  onboardingTitle: { fontSize: 14, fontWeight: "800", color: colors.warn },
+  onboardingTitleDanger: { color: colors.danger },
+  onboardingBody: { fontSize: 13, color: colors.inkSecondary, lineHeight: 19 },
   heroCard: { backgroundColor: colors.greenDeep, borderRadius: radius.lg, padding: spacing.lg, marginBottom: spacing.md },
   heroTopRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
   heroLabel: { color: "rgba(255,255,255,0.75)", fontSize: 11, fontWeight: "700", letterSpacing: 0.8 },

@@ -78,7 +78,22 @@ public class PosLaunchController {
             access.branch(req.merchantId(), branchId);
         }
         return reconciliations.submit(new PosReconciliationService.SubmitRequest(req.merchantId(), branchId,
-                req.businessDate(), req.declared(), req.tolerancePesewas(), req.notes()), Actor.current().subject());
+                req.businessDate(), req.declared(), req.tolerancePesewas(), req.notes()), Actor.current().subject(),
+                manager(caller));
+    }
+
+    private static boolean manager(MerchantAccess.Access caller) {
+        return caller.actor() != null && !caller.actor().isApiKey()
+                && ("owner".equals(caller.role()) || "admin".equals(caller.role()));
+    }
+
+    @GetMapping("/v1/pos/reconciliations/preview")
+    public PosReconciliationService.Preview previewReconciliation(
+            @RequestParam(required = false) UUID merchantId,
+            @RequestParam(required = false) UUID branchId,
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date) {
+        Scope scope = resolveScope(merchantId, branchId);
+        return reconciliations.preview(scope.merchantId(), scope.branchId(), date);
     }
 
     @GetMapping("/v1/pos/reconciliations")

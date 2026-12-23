@@ -180,7 +180,7 @@ class KdsTrackAPhase128Test extends PostgresTestBase {
         );
         var orderItems = orders.listOrderItems(order.id());
         var bankuItem = orderItems.stream().filter(i -> i.itemName().equals("Banku")).findFirst().orElseThrow();
-        var soboloItem = orderItems.stream().filter(i -> i.itemName().equals("Sobolo")).findFirst().orElseThrow();
+        var soboloItem = orderItems.stream().filter(i -> soboloVar.id().equals(i.variantId())).findFirst().orElseThrow();
 
         var ticket = kds.createTicket(
                 merchantId, order.id(), null, DiningMode.DINE_IN, "Ama", "ALL",
@@ -233,7 +233,14 @@ class KdsTrackAPhase128Test extends PostgresTestBase {
                         new BigDecimal("2"), 5000L, 0L, 0L, "[]", 1, "MAIN", null)),
                 500L, 1000L, 0L, "DINE_IN"
         );
-        orders.addTenderPayment(orderA.id(), TenderType.CASH, orderA.totalPesewas(), "CASH-1");
+        assertThatThrownBy(() -> printing.enqueueReceipt(merchantId, orderA.id(), false, 32))
+                .isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.code()).isEqualTo("order_unpaid"));
+        var partial = orders.addTenderPayment(orderA.id(), TenderType.CASH, 500L, "CASH-1");
+        assertThat(partial.status()).isEqualTo("PARTIAL");
+        assertThatThrownBy(() -> printing.enqueueReceipt(merchantId, orderA.id(), false, 32))
+                .isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.code()).isEqualTo("order_unpaid"));
+        assertThat(printing.claimNext(merchantId, "pos-branch-a", branchA, "RECEIPT")).isEmpty();
+        orders.addTenderPayment(orderA.id(), TenderType.CASH, orderA.totalPesewas() - 500L + 200L, "CASH-2");
 
         // Enqueue 32-column receipt
         var receiptJob = printing.enqueueReceipt(merchantId, orderA.id(), false, 32);
@@ -243,7 +250,10 @@ class KdsTrackAPhase128Test extends PostgresTestBase {
         assertThat(receiptJob.ticketId()).isNull();
         assertThat(receiptJob.paperWidth()).isEqualTo(32);
         assertThat(receiptJob.content()).contains("OSU GRILL").contains(orderA.orderNumber()).contains("CASH");
-        assertThat(receiptJob.content()).doesNotContain("REPRINT");
+        assertThat(receiptJob.content()).doesNotContain("REPRINT", "TOTAL DUE");
+        assertThat(receiptJob.content().lines().toList())
+                .anyMatch(line -> line.matches("TOTAL PAID +GHS +" + java.util.regex.Pattern.quote(BigDecimal.valueOf(orderA.totalPesewas(), 2).toPlainString())))
+                .anyMatch(line -> line.matches("CHANGE +GHS +2[.]00"));
         assertThat(receiptJob.content().lines()).allSatisfy(line -> assertThat(line.length()).isLessThanOrEqualTo(32));
 
         // Kitchen claim must NOT pick up RECEIPT job
@@ -344,7 +354,7 @@ class KdsTrackAPhase128Test extends PostgresTestBase {
         assertThat(mixedTicket.status()).isEqualTo("NEW");
         var kdsItems = kds.listTicketItems(mixedTicket.id());
         assertThat(kdsItems).anySatisfy(i -> {
-            assertThat(i.itemName()).isEqualTo("Voltic Water");
+            assertThat(i.itemName()).isEqualTo("Voltic Water (500ml)");
             assertThat(i.stationId()).isEqualTo(barA.id());
             assertThat(i.itemStatus()).isEqualTo("READY");
             assertThat(i.autoReady()).isTrue();

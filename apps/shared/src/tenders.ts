@@ -15,6 +15,8 @@ export type TillTender =
 
 export interface AvailableTenders {
   momoNetworks?: string[];
+  /** Dial to pay: a customer pays the bill from any phone by USSD. */
+  ussdBillPayments?: boolean;
   tenders: string[];
   elepayPayments: boolean;
   recordedPayments: boolean;
@@ -29,5 +31,7 @@ export function allowedTenderModes<T extends string>(modes: readonly T[], availa
   allowed.add("CASH");
   // Tap to pay opens ELEPAY checkout on the customer's phone, so it follows the ELEPAY payments switch.
   if (available?.elepayPayments) allowed.add("TAP");
+  // Dial to pay needs both ELEPAY payments and merchant USSD to be switched on.
+  if (available?.elepayPayments && available.ussdBillPayments) allowed.add("USSD");
   return modes.filter((m) => allowed.has(m));
 }

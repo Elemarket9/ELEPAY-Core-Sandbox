@@ -22,8 +22,18 @@ class PhoneChangeHandler implements ApprovedActionHandler {
 
     @Override
     public void execute(MakerCheckerService.Proposal proposal) {
-        UUID id = UUID.fromString(String.valueOf(proposal.payload().get("customerId")));
-        if ("true".equals(String.valueOf(proposal.payload().get("resetUssdPin")))) {
+        // Acts on the customer the approver was shown (resourceId), and only if the payload names the same one.
+        UUID id;
+        try {
+            id = UUID.fromString(proposal.resourceId());
+        } catch (IllegalArgumentException e) {
+            throw com.elepay.common.ApiException.badRequest("invalid_proposal_payload", "PHONE_CHANGE needs a customer");
+        }
+        if (!id.toString().equalsIgnoreCase(String.valueOf(proposal.payload().get("customerId")).trim())) {
+            throw com.elepay.common.ApiException.badRequest("invalid_proposal_payload",
+                    "PHONE_CHANGE names a different customer than the one approved");
+        }
+        if (Boolean.TRUE.equals(proposal.payload().get("resetUssdPin"))) {
             db.sql("""
                     UPDATE customer SET ussd_pin_hash = NULL, ussd_pin_failures = 0, ussd_pin_total_failures = 0,
                            ussd_pin_hard_locked = false, ussd_locked_until = NULL WHERE id = :id""")

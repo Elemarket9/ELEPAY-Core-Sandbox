@@ -213,7 +213,7 @@ class WalletFunding {
                 ops.raise("topup_returned_tier_limit", "medium", "wallet_operation:" + reference, Map.of(
                         "customerId", customer.toString(), "amount", event.amount(), "rail", event.rail(),
                         "reason", e.getMessage(), "refundRailTx", refund.id().toString()));
-                afterCommit(() -> rails.submit(refund.id()));
+                afterCommit(() -> rails.submitDetached(refund.id()));
                 return;
             }
             var suspensePosted = ledger.post(Ledger.Posting.of("wallet-topup-suspense", event.purposeId().toString(),
@@ -264,10 +264,10 @@ class WalletFunding {
     void onTopupRefundLateSucceeded(RailEvents.LateSucceeded event) {
         if (!event.purpose().equals(TOPUP_REFUND_PURPOSE)) return;
         String clearing = ledger.openStripedSystem(Ledger.clearing(event.rail()), "clearing", Ledger.GHS, true, event.purposeId());
-        long covered = Math.min(event.amount(), Math.max(0, ledger.lockBalance(Ledger.REFUNDS_IN_FLIGHT)));
+        long covered = Math.min(event.amount(), Math.max(0, ledger.lockStripedBalance(Ledger.REFUNDS_IN_FLIGHT)));
         long shortfall = event.amount() - covered;
         var legs = new java.util.ArrayList<Ledger.Leg>();
-        if (covered > 0) legs.add(Ledger.Leg.debit(Ledger.REFUNDS_IN_FLIGHT, covered));
+        if (covered > 0) legs.addAll(ledger.debitStripeOrAcrossStripes(Ledger.REFUNDS_IN_FLIGHT, event.purposeId(), covered));
         if (shortfall > 0) {
             ledger.openSystem(Ledger.LATE_RAIL_SUCCESS_RECEIVABLE, "suspense", Ledger.GHS, true);
             legs.add(Ledger.Leg.debit(Ledger.LATE_RAIL_SUCCESS_RECEIVABLE, shortfall));
@@ -283,6 +283,34 @@ class WalletFunding {
                         + " refunds_in_flight: do not retry it or credit the customer's wallet."
                         + (shortfall > 0 ? " refunds_in_flight was short by " + shortfall + ", recorded against "
                         + Ledger.LATE_RAIL_SUCCESS_RECEIVABLE + "; check whether the customer was paid twice." : "")));
+    }
+
+    /** The network returned a refund already posted as delivered; put the funds back on hold. */
+    @EventListener
+    @Transactional
+    void onTopupRefundReturned(RailEvents.Returned event) {
+        if (!TOPUP_REFUND_PURPOSE.equals(event.purpose()) || !"refund".equals(event.direction())) return;
+        String railTx = event.railTxId().toString();
+        var completed = ledger.findTransactionByIdempotency("wallet-topup-refund-completion", railTx);
+        if (completed.isEmpty()) {
+            ops.raise("topup_refund_return_unmatched", "high", "rail_tx:" + railTx, Map.of(
+                    "walletOperation", event.purposeId().toString(), "amount", event.amount(),
+                    "note", "No refund completion journal found. Reconcile the return before moving funds."));
+            return;
+        }
+
+        // Reverse the exact clearing and hold entries from the completed refund, once per rail attempt.
+        // Do not credit the customer or start another outbound payment automatically.
+        var reversal = ledger.reverse(completed.get(), "wallet-topup-refund-return", railTx,
+                "Network returned a completed wallet top-up refund");
+        db.sql("""
+                UPDATE wallet_operation SET status = 'failed', updated_at = now()
+                WHERE id = :id AND kind = 'topup' AND status = 'returned'""")
+                .param("id", event.purposeId()).update();
+        ops.raise("topup_refund_returned_to_hold", "high", "rail_tx:" + railTx, Map.of(
+                "walletOperation", event.purposeId().toString(), "amount", event.amount(),
+                "journalTx", reversal.transactionId().toString(),
+                "note", "Refund funds are held again. Reconcile with the rail and resolve before any retry."));
     }
 
     /** The return could not be delivered: the money stays held in refunds in flight for operations to resolve. */

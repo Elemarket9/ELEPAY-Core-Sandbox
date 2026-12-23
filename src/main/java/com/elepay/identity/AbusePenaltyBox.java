@@ -179,12 +179,18 @@ public class AbusePenaltyBox {
         }
     }
 
+    private final java.util.concurrent.atomic.AtomicLong nextSweepMillis = new java.util.concurrent.atomic.AtomicLong(0L);
+    private static final long SWEEP_INTERVAL_MILLIS = 5_000L;
+
     private long localStrike(String client, int weight) {
         long now = clockMillis.getAsLong();
         LocalState st = local.get(client);
         if (st == null) {
             if (local.size() >= maxLocalClients) {
-                local.entrySet().removeIf(e -> e.getValue().idle(now));
+                long next = nextSweepMillis.get();
+                if (now >= next && nextSweepMillis.compareAndSet(next, now + SWEEP_INTERVAL_MILLIS)) {
+                    local.entrySet().removeIf(e -> e.getValue().idle(now));
+                }
             }
             if (local.size() >= maxLocalClients) {
                 return 0; // table saturated; Redis or the edge proxy must carry the load

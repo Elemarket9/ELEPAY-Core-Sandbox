@@ -120,6 +120,33 @@ class CardAcquiringRailTest {
     }
 
     @Test
+    void aCaptureCallbackWithoutAnEventIdIsNotARepeatOfThePendingOne() {
+        // Audit 2026-12-20, P5: both callbacks got the key reference:eventType, so the capture was dropped.
+        CardAcquiringRail rail = new CardAcquiringRail(
+                CardAcquiringRail.ExecutionMode.LIVE,
+                URI.create("https://acquirer.example.com"), "acq-1", "sec-1", "wh-secret",
+                null, null, null, null,
+                new ObjectMapper(), null
+        );
+        String pending = "{\"reference\":\"EPC1\",\"status\":\"PENDING\",\"railReference\":\"R1\"}";
+        String captured = "{\"reference\":\"EPC1\",\"status\":\"CAPTURED\",\"railReference\":\"R1\","
+                + "\"amount\":1000,\"currency\":\"GHS\"}";
+        var first = rail.verifyCallback(signed(pending, "n1"), pending);
+        var second = rail.verifyCallback(signed(captured, "n2"), captured);
+        assertThat(second.result().status()).isEqualTo(PaymentRail.Status.SUCCEEDED);
+        assertThat(second.dedupeKey()).isNotEqualTo(first.dedupeKey());
+        String withId = "{\"eventId\":\"evt-9\",\"reference\":\"EPC1\",\"status\":\"PENDING\"}";
+        assertThat(rail.verifyCallback(signed(withId, "n3"), withId).dedupeKey()).isEqualTo("evt-9");
+    }
+
+    private static java.util.Map<String, String> signed(String body, String nonce) {
+        String ts = String.valueOf(java.time.Instant.now().getEpochSecond());
+        String nonceValue = nonce + "-" + java.util.UUID.randomUUID();
+        return java.util.Map.of("x-callback-timestamp", ts, "x-callback-nonce", nonceValue, "x-card-signature",
+                com.elepay.common.HmacVerification.computeHex("wh-secret", ts + "." + nonceValue + "." + body));
+    }
+
+    @Test
     void verifyCallbackFailsClosedWithoutWebhookSecret() {
         CardAcquiringRail rail = new CardAcquiringRail(
                 CardAcquiringRail.ExecutionMode.LIVE,
@@ -166,5 +193,26 @@ class CardAcquiringRailTest {
         assertThat(res.status()).isEqualTo(PaymentRail.Status.FAILED);
         assertThat(res.message()).contains("expired");
         org.mockito.Mockito.verify(mockVault, org.mockito.Mockito.never()).decryptPanForRail(org.mockito.Mockito.anyString());
+    }
+
+    @Test
+    void rejectsCurrencyMismatchOnSucceededResponse() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        CardAcquiringRail rail = new CardAcquiringRail(
+                CardAcquiringRail.ExecutionMode.LIVE,
+                URI.create("https://acquirer.example.com"), "acq-1", "sec-1", "wh-secret",
+                null, null, null, null, mapper, null
+        );
+        var method = CardAcquiringRail.class.getDeclaredMethod(
+                "interpretAcquirerNode", tools.jackson.databind.JsonNode.class, Long.class, String.class);
+        method.setAccessible(true);
+
+        var mismatched = mapper.readTree("{\"status\":\"CAPTURED\",\"railReference\":\"R1\",\"amount\":1000,\"currency\":\"USD\"}");
+        var resMismatch = (PaymentRail.Result) method.invoke(rail, mismatched, 1000L, "GHS");
+        assertThat(resMismatch.status()).isEqualTo(PaymentRail.Status.UNKNOWN);
+
+        var matched = mapper.readTree("{\"status\":\"CAPTURED\",\"railReference\":\"R1\",\"amount\":1000,\"currency\":\"ghs\"}");
+        var resMatch = (PaymentRail.Result) method.invoke(rail, matched, 1000L, "GHS");
+        assertThat(resMatch.status()).isEqualTo(PaymentRail.Status.SUCCEEDED);
     }
 }

@@ -79,6 +79,8 @@ class PaymentRouteController {
         }
         if (current != null && current.enabled() == change.enabled() && current.mainRail().equals(change.mainRail())
                 && java.util.Objects.equals(current.backupRail(), change.backupRail())
+                && java.util.Objects.equals(current.mainContract(),change.mainContract())
+                && java.util.Objects.equals(current.backupContract(),change.backupContract())
                 && current.costBps() == change.costBps() && current.costFixed() == change.costFixed()) {
             throw ApiException.badRequest("route_unchanged", "That is already the current route");
         }
@@ -86,7 +88,14 @@ class PaymentRouteController {
             throw ApiException.conflict("route_change_pending",
                     "A change to this route is already awaiting approval; approve or reject it first");
         }
-        // Throws 202 pending_approval when dual control is on (always, outside local test runs).
+        // Institution-specific policy always requires approval, even if local generic dual control is disabled.
+        if (!dualControl.enforced() && "bank".equals(change.channel()) && !"bank".equals(change.network())) {
+            var proposal=makerChecker.propose(PaymentRouteChangeHandler.ACTION,"payment_route",id,null,
+                    PaymentRouteChangeHandler.payload(change),r.reason(),actor.subject());
+            throw new ApiException(org.springframework.http.HttpStatus.ACCEPTED,"pending_approval",
+                    "A different operations administrator must approve proposal "+proposal.id());
+        }
+        // Throws 202 pending_approval when generic dual control is on.
         dualControl.hold(PaymentRouteChangeHandler.ACTION, "payment_route", id, null,
                 PaymentRouteChangeHandler.payload(change), r.reason(), actor);
         var applied = routes.apply(change, actor.subject(), actor.subject(), null, r.reason());

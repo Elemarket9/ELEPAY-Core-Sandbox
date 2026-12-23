@@ -130,7 +130,7 @@ public class DelinquencyStateMachine {
                 var product = productService.getProductById(contract.productId()).orElseThrow();
                 if (product.penaltyRateBps() > 0) {
                     int priorDays = Math.max(0, contract.daysPastDue());
-                    int incrementalDays = priorDays > 7 ? Math.max(1, maxDpd - priorDays) : maxDpd;
+                    int incrementalDays = priorDays > graceDays() ? Math.max(1, maxDpd - priorDays) : maxDpd;
                     accruedPenalty = BigInteger.valueOf(overduePrincipal)
                             .multiply(BigInteger.valueOf(product.penaltyRateBps()))
                             .multiply(BigInteger.valueOf(incrementalDays))

@@ -30,6 +30,7 @@ export interface OfflinePayment {
 }
 
 export interface OfflineOrderPayload {
+  tillSaleEpochMillis?: number;
   offlineTxId: string;
   idempotencyKey: string;
   merchantId: string;
@@ -381,7 +382,7 @@ export async function replayOfflineQueue(
     let failedMessage: string | null = null;
     let stoppedByError: unknown | null = null;
     try {
-      result = await sendFn(entry.payload);
+      result = await sendFn({ ...entry.payload, tillSaleEpochMillis: entry.queuedAt });
       if (result.status === "REJECTED") {
         failedMessage = result.message || "Server rejected the offline sale.";
         result = null;

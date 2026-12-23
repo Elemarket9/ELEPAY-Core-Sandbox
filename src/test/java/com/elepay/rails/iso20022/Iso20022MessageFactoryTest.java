@@ -160,18 +160,19 @@ class Iso20022MessageFactoryTest extends PostgresTestBase {
     void testNamespaceHandlingInParsing() {
         String namespacedXml = """
             <?xml version="1.0" encoding="UTF-8"?>
-            <Document xmlns:pain="urn:iso:std:iso:20022:tech:xsd:pain.001.001.09">
+            <pain:Document xmlns:pain="urn:iso:std:iso:20022:tech:xsd:pain.001.001.09">
               <pain:CstmrCdtTrfInitn>
-                <pain:CdtTrfTxInf>
+                <pain:GrpHdr><pain:MsgId>TEST-001</pain:MsgId></pain:GrpHdr>
+                <pain:PmtInf><pain:CdtTrfTxInf>
                   <pain:PmtId><pain:EndToEndId>E2E-NS-001</pain:EndToEndId></pain:PmtId>
                   <pain:Amt><pain:InstdAmt Ccy="GHS">350.00</pain:InstdAmt></pain:Amt>
                   <pain:CdtrAgt><pain:FinInstnId><pain:BICFI>GCBBGHAC</pain:BICFI></pain:FinInstnId></pain:CdtrAgt>
                   <pain:Cdtr><pain:Nm>KOFI MENSAH</pain:Nm></pain:Cdtr>
                   <pain:CdtrAcct><pain:Id><pain:Othr><pain:Id>ACC-123456</pain:Id></pain:Othr></pain:Id></pain:CdtrAcct>
                   <pain:RmtInf><pain:Ustrd>Vendor Payment</pain:Ustrd></pain:RmtInf>
-                </pain:CdtTrfTxInf>
+                </pain:CdtTrfTxInf></pain:PmtInf>
               </pain:CstmrCdtTrfInitn>
-            </Document>
+            </pain:Document>
             """;
 
         var parsed = isoFactory.parsePain001(namespacedXml);

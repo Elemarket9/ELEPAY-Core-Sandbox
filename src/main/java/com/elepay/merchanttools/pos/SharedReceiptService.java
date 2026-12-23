@@ -36,7 +36,7 @@ public class SharedReceiptService {
     public record ReceiptItem(String name, BigDecimal quantity, long totalPesewas) {}
     public record SharedReceipt(String shop, String receiptNumber, OffsetDateTime paidAt, List<ReceiptItem> items,
                                 long subtotalPesewas, long discountPesewas, long taxPesewas, long tipPesewas,
-                                long totalPesewas) {}
+                                long totalPesewas, boolean offlineSale, OffsetDateTime tillSaleAt) {}
 
     @Transactional
     public ReceiptLink share(UUID orderId) {
@@ -58,9 +58,11 @@ public class SharedReceiptService {
                 .param("t", token).query(Found.class).optional().orElseThrow(() -> gone);
         var order = orders.getOrder(found.orderId()).orElseThrow(() -> gone);
         String shop = merchants.find(order.merchantId()).map(MerchantAccess.Merchant::tradingName).orElse("");
+        var time = receipts.receiptTime(order);
         return new SharedReceipt(shop, found.receiptNumber(), found.createdAt(),
                 orders.listOrderItems(order.id()).stream().filter(i -> !i.voided())
                         .map(i -> new ReceiptItem(i.itemName(), i.quantity(), i.totalPesewas())).toList(),
-                order.subtotalPesewas(), order.discountPesewas(), order.taxPesewas(), order.tipPesewas(), order.totalPesewas());
+                order.subtotalPesewas(), order.discountPesewas(), order.taxPesewas(), order.tipPesewas(), order.totalPesewas(),
+                time.offlineSale(), time.tillSaleAt());
     }
 }

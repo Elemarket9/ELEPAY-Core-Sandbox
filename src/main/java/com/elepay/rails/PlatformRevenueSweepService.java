@@ -51,7 +51,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Service
 public class PlatformRevenueSweepService {
     private static final Logger log = LoggerFactory.getLogger(PlatformRevenueSweepService.class);
-    private static final ZoneId ACCRA_ZONE = ZoneId.of("Africa/Accra");
+    private volatile ZoneId businessZone = ZoneId.of("Africa/Accra");
 
     private final JdbcClient db;
     private final Ledger ledger;
@@ -71,6 +71,13 @@ public class PlatformRevenueSweepService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setPlatformSettings(com.elepay.common.PlatformSettings platformSettings) {
         this.settings = com.elepay.common.SettingValues.orDefaults(platformSettings);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setBusinessTimezone(@org.springframework.beans.factory.annotation.Value("${elepay.business.timezone:Africa/Accra}") String timezone) {
+        if (timezone != null && !timezone.isBlank()) {
+            this.businessZone = ZoneId.of(timezone.strip());
+        }
     }
 
     @Autowired
@@ -621,7 +628,7 @@ public class PlatformRevenueSweepService {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    submit.run();
+                    rails.runDetached(submit);
                 }
             });
         } else {
@@ -824,23 +831,38 @@ public class PlatformRevenueSweepService {
      *                   release the custodian outflow reservation, or {@code "settle"} if bank statements
      *                   confirm full settlement.
      */
-    @Transactional
-    public RevenueSweep reconcileMismatch(UUID sweepId, String resolution, String actor, String reason) {
+    /** Checks a mismatch reconciliation request before it is held for a second administrator. */
+    public void requireReconcilable(UUID sweepId, String resolution, String reason) {
+        validateReconcileRequest(resolution, reason);
+        var s = findSweep(sweepId).orElseThrow(() -> ApiException.notFound("Revenue sweep not found"));
+        requireMismatch(s);
+    }
+
+    private static void validateReconcileRequest(String resolution, String reason) {
         if (resolution == null || (!"release".equalsIgnoreCase(resolution.trim()) && !"settle".equalsIgnoreCase(resolution.trim()))) {
             throw ApiException.badRequest("invalid_resolution", "Resolution must be 'release' or 'settle'");
         }
         if (reason == null || reason.isBlank()) {
             throw ApiException.badRequest("missing_reason", "Reconciliation reason is required");
         }
-        var s = lockSweep(sweepId).orElseThrow(() -> ApiException.notFound("Revenue sweep not found"));
+    }
+
+    private static void requireMismatch(RevenueSweep s) {
         if (!"mismatch".equals(s.status())) {
             throw ApiException.conflict("sweep_not_in_mismatch",
                     "Only revenue sweeps in 'mismatch' status can be reconciled (current: " + s.status() + ")");
         }
+    }
+
+    @Transactional
+    public RevenueSweep reconcileMismatch(UUID sweepId, String resolution, String actor, String reason) {
+        validateReconcileRequest(resolution, reason);
+        var s = lockSweep(sweepId).orElseThrow(() -> ApiException.notFound("Revenue sweep not found"));
+        requireMismatch(s);
         String effectiveActor = (actor != null && !actor.isBlank()) ? actor : "system:ops";
         LocalDate fallbackDate = s.createdAt() != null
-                ? s.createdAt().atZoneSameInstant(ACCRA_ZONE).toLocalDate()
-                : LocalDate.now(ACCRA_ZONE);
+                ? s.createdAt().atZoneSameInstant(businessZone).toLocalDate()
+                : LocalDate.now(businessZone);
 
         if ("release".equalsIgnoreCase(resolution.trim())) {
             var posted = ledger.post(Ledger.Posting.of(

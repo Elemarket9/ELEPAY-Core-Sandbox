@@ -149,7 +149,7 @@ public class PosVoidDiscountService {
      * table freed. Refuses when anything is paid or being paid, which needs a person's decision.
      */
     @Transactional
-    public void removeCancelledDishes(UUID orderId, UUID ticketId, String reason) {
+    public void removeCancelledDishes(UUID orderId, UUID ticketId, String reason, UUID approvedBy, String approvedByName) {
         PosOrderService.PosOrder order = lockOrder(orderId);
         if (!"PENDING".equals(order.status()) || order.paidPesewas() > 0) {
             throw ApiException.conflict("order_not_modifiable", "Order is already paid or closed");
@@ -176,7 +176,7 @@ public class PosVoidDiscountService {
                     UPDATE restaurant_table SET status = 'AVAILABLE', current_order_id = NULL
                     WHERE merchant_id = :m AND current_order_id = :o
                     """).param("m", order.merchantId()).param("o", orderId).update();
-            logKitchenVoid(order, null, null, null, order.totalPesewas(), reason);
+            logKitchenVoid(order, null, null, null, order.totalPesewas(), reason, approvedBy, approvedByName);
             return;
         }
         if (dishes.isEmpty()) {
@@ -186,7 +186,7 @@ public class PosVoidDiscountService {
         invalidateOrRejectSplits(orderId);
         for (Dish d : dishes) {
             db.sql("UPDATE pos_order_item SET voided = true, voided_at = now() WHERE id = :id").param("id", d.id()).update();
-            logKitchenVoid(order, d.id(), d.itemName(), d.quantity(), d.totalPesewas(), reason);
+            logKitchenVoid(order, d.id(), d.itemName(), d.quantity(), d.totalPesewas(), reason, approvedBy, approvedByName);
         }
         long subtotal = db.sql("SELECT COALESCE(SUM(total_pesewas), 0) FROM pos_order_item WHERE order_id = :o AND NOT voided")
                 .param("o", orderId).query(Long.class).single();
@@ -203,12 +203,13 @@ public class PosVoidDiscountService {
     }
 
     private void logKitchenVoid(PosOrderService.PosOrder order, UUID itemId, String name, BigDecimal quantity,
-                                long amount, String reason) {
+                                long amount, String reason, UUID approvedBy, String approvedByName) {
         db.sql("""
                 INSERT INTO pos_void_log (id, merchant_id, branch_id, order_id, order_item_id, void_scope, item_name,
-                    quantity, amount_pesewas, was_fired, reason, voided_by, created_at)
-                VALUES (:id, :m, :b, :o, :item, :scope, :name, :qty, :amount, true, :reason, 'kitchen', now())
-                """).param("id", UUID.randomUUID()).param("m", order.merchantId()).param("b", order.branchId())
+                    quantity, amount_pesewas, was_fired, reason, voided_by, approved_by, approved_by_name, created_at)
+                VALUES (:id, :m, :b, :o, :item, :scope, :name, :qty, :amount, true, :reason, 'kitchen',
+                        :approvedBy, :approvedByName, now())
+                """).param("approvedBy", approvedBy).param("approvedByName", approvedByName).param("id", UUID.randomUUID()).param("m", order.merchantId()).param("b", order.branchId())
                 .param("o", order.id()).param("item", itemId).param("scope", itemId == null ? "ORDER" : "ITEM")
                 .param("name", name).param("qty", quantity).param("amount", amount).param("reason", reason).update();
     }
@@ -273,6 +274,7 @@ public class PosVoidDiscountService {
             throw ApiException.conflict("order_not_modifiable",
                     "Order is " + order.status() + " and items cannot be voided");
         }
+        CardReaderGuard.requireNoWaitingSale(db, orderId);
         invalidateOrRejectSplits(orderId);
         PosCashierService.Cashier manager = cashierService.verifyManagerPin(
                 order.merchantId(), managerBadgeNumber, managerPin);
@@ -375,6 +377,9 @@ public class PosVoidDiscountService {
             return orderService.settleOrderAsPaid(orderId);
         }
 
+        // The printed bill no longer matches; the table goes back to occupied until it is printed again.
+        db.sql("UPDATE restaurant_table SET status = 'OCCUPIED' WHERE current_order_id = :o AND status = 'BILL_PRINTED'")
+                .param("o", orderId).update();
         return orderService.getOrder(orderId).orElseThrow();
     }
 
@@ -399,6 +404,7 @@ public class PosVoidDiscountService {
         if ("PAID".equals(order.status())) {
             throw ApiException.conflict("order_cannot_be_voided", "Fully paid orders cannot be voided");
         }
+        CardReaderGuard.requireNoWaitingSale(db, orderId);
 
         List<CheckoutLinkRow> links = db.sql("""
                 SELECT id, order_id, checkout_ref, amount, status, refunded_at
@@ -433,7 +439,10 @@ public class PosVoidDiscountService {
                 } catch (IllegalArgumentException ignored) {}
 
                 String newPaymentStatus = isExternal ? "EXTERNAL_REFUND_REQUIRED" : "REFUNDED";
-                db.sql("UPDATE pos_tender_payment SET status = :st WHERE id = :id")
+                db.sql("""
+                        UPDATE pos_tender_payment
+                        SET status = :st, refunded_at = CASE WHEN :st = 'REFUNDED' THEN now() END
+                        WHERE id = :id""")
                         .param("st", newPaymentStatus)
                         .param("id", payment.id())
                         .update();
@@ -442,8 +451,11 @@ public class PosVoidDiscountService {
                             + "p" + (payment.reference() != null ? " ref=" + payment.reference() : ""));
                 }
                 if ("CASH".equals(payment.tenderType()) && order.terminalId() != null) {
-                    cashierService.getActiveShift(order.terminalId())
-                            .ifPresent(shift -> cashierService.recordCashTender(shift.id(), -payment.amountPesewas()));
+                    // Cash handed back leaves a drawer: an open shift on the till must record it (audit 2026-12-20).
+                    var shift = cashierService.getActiveShift(order.terminalId())
+                            .orElseThrow(() -> ApiException.conflict("shift_required",
+                                    "Open a shift on this till to give the cash back"));
+                    cashierService.recordCashTender(shift.id(), -payment.amountPesewas());
                 }
             }
             for (CheckoutLinkRow l : links) {
@@ -497,6 +509,9 @@ public class PosVoidDiscountService {
                 .param("refunded", isPartial)
                 .param("id", orderId)
                 .update();
+        // A voided bill gives its table back (restaurant audit 2026-12-20); the kitchen-cancel path already did.
+        db.sql("UPDATE restaurant_table SET status = 'AVAILABLE', current_order_id = NULL WHERE current_order_id = :id")
+                .param("id", orderId).update();
 
         List<UUID> openTicketIds = db.sql("""
                 SELECT id FROM restaurant_kds_ticket
@@ -566,6 +581,7 @@ public class PosVoidDiscountService {
             throw ApiException.conflict("order_not_modifiable",
                     "Order is " + order.status() + " and cannot accept discounts");
         }
+        CardReaderGuard.requireNoWaitingSale(db, orderId);
         invalidateOrRejectSplits(orderId);
 
         MerchantPosSettings settings = getSettings(order.merchantId());
@@ -683,6 +699,9 @@ public class PosVoidDiscountService {
         if (order.paidPesewas() >= finalNewTotal) {
             return orderService.settleOrderAsPaid(orderId);
         }
+        // The printed bill no longer matches; the table goes back to occupied until it is printed again.
+        db.sql("UPDATE restaurant_table SET status = 'OCCUPIED' WHERE current_order_id = :o AND status = 'BILL_PRINTED'")
+                .param("o", orderId).update();
         return orderService.getOrder(orderId).orElseThrow();
     }
 
@@ -724,6 +743,64 @@ public class PosVoidDiscountService {
                 }
             }
         }
+    }
+
+    /**
+     * Discounts on a sale the till took while offline. The customer has already paid and left, so the sale is
+     * always recorded: a discount above the manager threshold without a valid manager PIN is logged unapproved,
+     * and the reason comes back for review instead of rejecting the whole sale. Returns null when nothing needs it.
+     */
+    public String logOfflineDiscounts(
+            PosOrderService.PosOrder order,
+            long orderDiscountPesewas,
+            List<PosOrderService.OrderItemInput> items,
+            String discountReason,
+            String managerBadgeNumber,
+            String managerPin,
+            String actor
+    ) {
+        long itemDiscountSum = items == null ? 0L : items.stream()
+                .mapToLong(PosOrderService.OrderItemInput::discountPesewas)
+                .sum();
+        long totalDiscount = Math.addExact(orderDiscountPesewas, itemDiscountSum);
+        if (totalDiscount <= 0) {
+            return null;
+        }
+        String problem = null;
+        String reason = discountReason == null ? "" : discountReason.trim();
+        if (reason.isEmpty()) {
+            reason = "Offline sale: no reason given";
+            problem = "no discount reason";
+        } else if (reason.length() > 500) {
+            reason = reason.substring(0, 500);
+        }
+        MerchantPosSettings settings = getSettings(order.merchantId());
+        long grossBase = Math.addExact(order.subtotalPesewas(), itemDiscountSum);
+        PosCashierService.Cashier manager = null;
+        boolean pinRequired = requiresManagerPin(settings, totalDiscount, grossBase);
+        if (managerPin != null && !managerPin.isBlank()) {
+            try {
+                manager = cashierService.verifyManagerPin(order.merchantId(), managerBadgeNumber, managerPin);
+            } catch (ApiException refused) {
+                // The PIN check runs in its own transaction, so a wrong PIN still counts toward the lockout.
+                if (pinRequired) problem = "manager PIN not accepted";
+            }
+        } else if (pinRequired) {
+            problem = "no manager approval";
+        }
+        if (orderDiscountPesewas > 0) {
+            insertDiscountLog(order.merchantId(), order.branchId(), order.id(), null,
+                    orderDiscountPesewas, reason, actor, manager);
+        }
+        if (itemDiscountSum > 0) {
+            for (PosOrderService.PosOrderItem item : orderService.listOrderItems(order.id())) {
+                if (item.discountPesewas() > 0) {
+                    insertDiscountLog(order.merchantId(), order.branchId(), order.id(), item.id(),
+                            item.discountPesewas(), reason, actor, manager);
+                }
+            }
+        }
+        return problem;
     }
 
     private void insertDiscountLog(

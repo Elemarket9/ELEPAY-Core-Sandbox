@@ -23,16 +23,26 @@ public class ManagedCardTerminalService {
     private final ObjectProvider<ManagedCardTerminal> adapters;
     private final Environment environment;
     private final TransactionTemplate tx;
+    private final com.elepay.common.OpsQueue ops;
+    private volatile String defaultCurrency = "GHS";
 
     ManagedCardTerminalService(JdbcClient db, PosOrderService orders, PosTenderPolicy policy,
                                ObjectProvider<ManagedCardTerminal> adapters, Environment environment,
-                               PlatformTransactionManager transactionManager) {
+                               PlatformTransactionManager transactionManager, com.elepay.common.OpsQueue ops) {
         this.db = db;
         this.orders = orders;
         this.policy = policy;
         this.adapters = adapters;
         this.environment = environment;
         this.tx = new TransactionTemplate(transactionManager);
+        this.ops = ops;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setDefaultCurrency(@org.springframework.beans.factory.annotation.Value("${elepay.currency.default:GHS}") String currency) {
+        if (currency != null && !currency.isBlank()) {
+            this.defaultCurrency = currency.strip().toUpperCase(java.util.Locale.ROOT);
+        }
     }
 
     private Optional<ManagedCardTerminal> adapter(UUID merchant, UUID terminal) {
@@ -85,7 +95,7 @@ public class ManagedCardTerminalService {
             var existing = find(orderId, key).orElse(null);
             if (existing != null) return existing;
             var prior = latest(orderId).orElse(null);
-            if (prior != null && !"DECLINED".equals(prior.state())) {
+            if (prior != null && !"DECLINED".equals(prior.state()) && !"CANCELLED".equals(prior.state())) {
                 throw ApiException.conflict("card_terminal_already_started", "Check the existing reader payment first");
             }
             long amount = Math.subtractExact(order.totalPesewas(), order.paidPesewas());
@@ -98,7 +108,7 @@ public class ManagedCardTerminalService {
                     """).param("id", orderId).query(Boolean.class).single();
             if (hasOtherTender) throw ApiException.conflict("card_terminal_order_busy",
                     "Resolve the split bill or existing checkout before using the card reader");
-            var sale = new ManagedCardTerminal.Sale(UUID.randomUUID(), merchant, terminal, amount, "GHS");
+            var sale = new ManagedCardTerminal.Sale(UUID.randomUUID(), merchant, terminal, amount, defaultCurrency);
             db.sql("""
                     INSERT INTO pos_managed_card_sale(id, order_id, start_key, merchant_id, terminal_id, account_key, amount, currency, state)
                     VALUES (:id, :order, :key, :merchant, :terminal, :account, :amount, :currency, 'WAITING')
@@ -152,21 +162,59 @@ public class ManagedCardTerminalService {
             var attempt = latest(orderId).orElseThrow();
             if (!attempt.sale().id().equals(snapshot.sale().id()) || !"WAITING".equals(attempt.state())) return result(attempt);
             String next = "DECLINED";
+            boolean book = false;
             if (evidence.outcome() == ManagedCardTerminal.Outcome.CAPTURED) {
                 if (!recordTender || !"PENDING".equals(order.status()) || order.paidPesewas() != order.totalPesewas() - attempt.sale().amount()) {
                     next = "REVIEW";
                 } else {
-                    orders.addTenderPayment(orderId, TenderType.EXTERNAL_CARD, attempt.sale().amount(), reference);
                     next = "RECORDED";
+                    book = true;
                 }
             }
             String storedReference = "DECLINED".equals(next) ? null : reference;
+            // Leave WAITING first: while a sale waits, the order refuses every other tender, this one included.
             db.sql("""
                     UPDATE pos_managed_card_sale SET state = :state, provider_reference = :reference, updated_at = now()
                     WHERE id = :id
                     """).param("state", next).param("reference", storedReference, java.sql.Types.VARCHAR)
                     .param("id", attempt.sale().id()).update();
+            if (book) {
+                orders.addTenderPayment(orderId, TenderType.EXTERNAL_CARD, attempt.sale().amount(), reference);
+            }
+            if ("REVIEW".equals(next)) {
+                // The card was charged but the bill could not take it: a person has to refund or apply it.
+                ops.raise("pos_card_reader_review", "high", "pos_order:" + orderId, java.util.Map.of(
+                        "sale", attempt.sale().id().toString(), "amount", attempt.sale().amount(),
+                        "reference", String.valueOf(storedReference)));
+            }
             return result(new Attempt(attempt.sale(), attempt.accountKey(), next, storedReference));
+        }));
+    }
+
+    /**
+     * Cancels a sale still waiting on the reader, so the bill can be paid another way. Only the provider's own
+     * confirmation counts: the reader is asked to cancel, then asked again what happened, and a capture that
+     * slipped in first is recorded as usual instead of being cancelled.
+     */
+    public Result cancel(UUID orderId, UUID merchant, UUID terminal) {
+        var snapshot = latest(orderId).orElseThrow(() -> ApiException.notFound("No reader payment for this order"));
+        if (!merchant.equals(snapshot.sale().merchantId())) throw ApiException.notFound("No reader payment for this order");
+        if (!"WAITING".equals(snapshot.state())) return result(snapshot);
+        var provider = requireAdapter(merchant, terminal);
+        requireSameAccount(snapshot, provider, terminal);
+        if (!provider.cancel(snapshot.sale())) {
+            throw ApiException.conflict("card_terminal_cannot_cancel",
+                    "The reader did not confirm the cancel. Check the reader payment, then try again.");
+        }
+        var after = refresh(orderId, merchant, terminal);
+        if (!"WAITING".equals(after.state())) return after;
+        return Objects.requireNonNull(tx.execute(status -> {
+            lockOrder(orderId);
+            var attempt = latest(orderId).orElseThrow();
+            if (!attempt.sale().id().equals(snapshot.sale().id()) || !"WAITING".equals(attempt.state())) return result(attempt);
+            db.sql("UPDATE pos_managed_card_sale SET state = 'CANCELLED', updated_at = now() WHERE id = :id")
+                    .param("id", attempt.sale().id()).update();
+            return result(new Attempt(attempt.sale(), attempt.accountKey(), "CANCELLED", null));
         }));
     }
 

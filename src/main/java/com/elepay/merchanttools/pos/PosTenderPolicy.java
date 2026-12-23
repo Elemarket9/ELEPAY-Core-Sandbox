@@ -36,7 +36,7 @@ public class PosTenderPolicy {
     @org.springframework.beans.factory.annotation.Autowired
     private org.springframework.beans.factory.ObjectProvider<com.elepay.rails.RailTransactions> railProvider;
 
-    public record AvailableTenders(List<TenderType> tenders, boolean elepayPayments, boolean recordedPayments, List<String> momoNetworks) {}
+    public record AvailableTenders(List<TenderType> tenders, boolean elepayPayments, boolean recordedPayments, List<String> momoNetworks, boolean ussdBillPayments) {}
 
     public static boolean isElepayProcessed(TenderType type) {
         return type != TenderType.CASH && !type.isExternalRecorded();
@@ -72,7 +72,9 @@ public class PosTenderPolicy {
         require(TenderType.GHQR);
     }
 
-    public AvailableTenders available() {
+    public AvailableTenders available() { return available(false); }
+
+    public AvailableTenders available(boolean ussdBillPayments) {
         boolean elepay = elepayPaymentsEnabled();
         boolean recorded = recordedPaymentsEnabled();
         List<TenderType> tenders = new ArrayList<>();
@@ -84,6 +86,6 @@ public class PosTenderPolicy {
         List<String> active = rails == null ? List.of() : networks.stream()
                 .filter(code -> rails.available("charge", "momo", code)).toList();
         if (active.isEmpty()) tenders.remove(TenderType.MOMO);
-        return new AvailableTenders(List.copyOf(tenders), elepay, recorded, active);
+        return new AvailableTenders(List.copyOf(tenders), elepay, recorded, active, elepay && ussdBillPayments);
     }
 }

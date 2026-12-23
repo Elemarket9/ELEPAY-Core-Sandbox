@@ -84,6 +84,23 @@ class RecipientConfirmationIT extends PostgresTestBase {
     }
 
     @Test
+    void aTransferToABankAccountKeepsTheVerifiedNameMaskedInTheWalletHistory() {
+        // Audit 2026-12-20, C7: the history stored the full verified name the lookup masks.
+        var verified = api.call("POST", "/v1/wallet/recipients/lookup", senderToken, null,
+                Map.of("rail", "bank", "bankCode", "GCB", "accountNumber", "1234567812"));
+        assertThat(verified.body().get("status").asString()).isEqualTo("verified");
+        String masked = verified.body().get("verifiedName").asString();
+        String fullName = db.sql("SELECT verified_name FROM recipient_confirmation WHERE id = :id")
+                .param("id", UUID.fromString(verified.body().get("confirmationId").asString())).query(String.class).single();
+        assertThat(fullName).isNotEqualTo(masked);
+        var sent = api.call("POST", "/v1/wallet/transfers/confirmed", senderToken, UUID.randomUUID().toString(),
+                Map.of("confirmationId", verified.body().get("confirmationId").asString(), "amount", 1000));
+        assertThat(sent.status()).as(String.valueOf(sent.body())).isEqualTo(200);
+        String history = api.call("GET", "/v1/wallet/operations", senderToken, null, null).body().toString();
+        assertThat(history).contains(masked).doesNotContain(fullName);
+    }
+
+    @Test
     void failedAndUnavailableExternalVerificationIsExplained() {
         var notFound = api.call("POST", "/v1/wallet/recipients/lookup", senderToken, null,
                 Map.of("rail", "momo", "phone", "0241234560", "network", "mtn"));
@@ -118,6 +135,46 @@ class RecipientConfirmationIT extends PostgresTestBase {
                 Map.of("confirmationId", c2, "amount", 1000));
         assertThat(r2.status()).isEqualTo(409);
         assertThat(r2.body().get("code").asString()).isEqualTo("confirmation_stale");
+    }
+
+    @Test
+    void directTransferRejectsStalePhoneBindingEvenIfConfirmationWasNotRevoked() {
+        var lookup = api.call("POST", "/v1/wallet/recipients/lookup", senderToken, null,
+                Map.of("rail", "wallet", "phone", recipientPhone, "amount", 1000, "currency", "GHS"));
+        UUID confirmation = UUID.fromString(lookup.body().get("confirmationId").asString());
+        // Simulate a stale confirmation surviving a phone reassignment (the posting must independently verify it).
+        db.sql("UPDATE customer SET phone = :phone WHERE id = :id")
+                .param("phone", TestApi.uniquePhone()).param("id", recipient).update();
+        var result = api.call("POST", "/v1/wallet/transfers", senderToken, UUID.randomUUID().toString(),
+                Map.of("confirmationId", confirmation, "recipient", recipient, "amount", 1000, "currency", "GHS"));
+        assertThat(result.status()).isEqualTo(409);
+        assertThat(result.body().get("code").asString()).isEqualTo("confirmation_stale");
+        assertThat(ledger.balance(available(sender))).isEqualTo(15_000);
+        assertThat(ledger.balance(available(recipient))).isZero();
+    }
+
+    @Test
+    void simultaneousLookupRequestsRespectTheSenderQuota() throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(12);
+        try {
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<Integer>> results = new ArrayList<>();
+            for (int i = 0; i < 12; i++) {
+                results.add(pool.submit(() -> {
+                    start.await();
+                    return lookup(senderToken, recipientPhone).status();
+                }));
+            }
+            start.countDown();
+            List<Integer> statuses = new ArrayList<>();
+            for (var f : results) statuses.add(f.get(60, TimeUnit.SECONDS));
+            assertThat(statuses).allMatch(status -> status == 200 || status == 429);
+            assertThat(statuses.stream().filter(status -> status == 200).count()).isEqualTo(10);
+            assertThat(db.sql("SELECT count(*) FROM recipient_lookup WHERE sender_customer_id = :id AND outcome = 'verified'")
+                    .param("id", sender).query(Long.class).single()).isEqualTo(10L);
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test

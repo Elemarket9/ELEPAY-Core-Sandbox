@@ -80,7 +80,7 @@ public class RepaymentSweepService {
             return new SweepResult(null, contractId, salesBatchAmountPesewas, 0L, 0L, 0L, 0L, 0L, 0L, "CLOSED");
         }
 
-        long actualSweep = Math.min(Math.min(totalDebt, calculatedSweep), ledger.balance(borrower));
+        long actualSweep = Math.min(Math.min(totalDebt, calculatedSweep), ledger.lockBalance(borrower));
         if (actualSweep <= 0) return new SweepResult(null, contractId, verifiedSales, 0L, 0L, 0L, 0L, 0L, totalDebt, contract.status());
         long remainingSweep = actualSweep;
 
@@ -157,6 +157,9 @@ public class RepaymentSweepService {
             if ("PAID".equals(inst.status())) {
                 continue;
             }
+            if (pLeft == 0 && iLeft == 0 && fLeft == 0 && penLeft == 0) {
+                break;
+            }
 
             long pDueRem = inst.principalDuePesewas() - inst.principalPaidPesewas();
             long pApply = Math.min(pDueRem, pLeft);
@@ -172,6 +175,10 @@ public class RepaymentSweepService {
 
             long penApply = penLeft;
             penLeft = 0; // penalties credited to earliest active installment
+
+            if (pApply == 0 && iApply == 0 && fApply == 0 && penApply == 0) {
+                continue;
+            }
 
             long newPPaid = inst.principalPaidPesewas() + pApply;
             long newIPaid = inst.interestPaidPesewas() + iApply;

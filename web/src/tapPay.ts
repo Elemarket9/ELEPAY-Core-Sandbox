@@ -1,3 +1,5 @@
+import { config } from "./config";
+
 /** What the server says is on the till's tag right now (POST /v1/public/tap/{token}). */
 export interface TapResult {
   state: "READY" | "WAITING" | "UNAVAILABLE";
@@ -15,8 +17,8 @@ export function tapProof(search: string): { uid: string; counter: string; mac: s
 }
 
 /** How long a phone that tapped early keeps looking for the bill before asking the customer to tap again. */
-export const TAP_WAIT_MS = 120_000;
-export const TAP_POLL_MS = 2_000;
+export const TAP_WAIT_MS = config.tapWaitMs;
+export const TAP_POLL_MS = config.tapPollIntervalMs;
 
 export interface RememberedPayer { phone: string; network: string }
 

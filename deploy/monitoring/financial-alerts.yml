@@ -15,3 +15,20 @@ groups:
         for: 5m
         labels: {severity: warning}
         annotations: {summary: "An unpublished event has waited at least five minutes"}
+  - name: elepay-backups
+    rules:
+      - alert: ElepayBackupArchivingOff
+        expr: elepay_backup_archiving_enabled == 0
+        for: 10m
+        labels: {severity: critical}
+        annotations: {summary: "PostgreSQL WAL archiving is off: the ledger cannot be restored to a point in time"}
+      - alert: ElepayBackupArchiveStale
+        # archive_timeout is 60s, so WAL older than 10 minutes means archiving has stopped reaching the repository.
+        expr: elepay_backup_archiving_enabled == 1 and (elepay_backup_last_archived_age_seconds > 600 or elepay_backup_last_archived_age_seconds < 0)
+        for: 5m
+        labels: {severity: critical}
+        annotations: {summary: "No WAL has reached the off-site backup for 10 minutes; follow docs/runbooks/backup-and-restore.md"}
+      - alert: ElepayBackupArchiveFailing
+        expr: increase(elepay_backup_wal_archive_failures[10m]) > 0
+        labels: {severity: warning}
+        annotations: {summary: "WAL archive pushes are failing (pgBackRest retries); check backup storage and credentials"}

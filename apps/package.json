@@ -26,8 +26,8 @@
     "@expo/fingerprint": {
       "minimatch": "11.0.12"
     },
-    "css-select": {
-      "css-what": "8.1.0"
-    }
+    "css-select": "7.0.0",
+    "domutils": "4.1.2",
+    "plist": "5.0.1"
   }
 }

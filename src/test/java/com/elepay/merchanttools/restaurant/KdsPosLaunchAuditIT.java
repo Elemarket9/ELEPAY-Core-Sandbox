@@ -167,7 +167,8 @@ class KdsPosLaunchAuditIT extends PostgresTestBase {
         assertThat(refused.body().get("code").asString()).isEqualTo("shift_required");
 
         var shift = api.call("POST", "/v1/pos/shifts/open", owner, null, Map.of("terminalId", terminal.toString(),
-                "cashierId", cashier.toString(), "merchantId", merchant.toString(), "openingBalancePesewas", 0));
+                "cashierId", cashier.toString(), "merchantId", merchant.toString(), "openingBalancePesewas", 0,
+                "cashierPin", "4826"));
         assertThat(shift.status()).isEqualTo(200);
         var paid = api.call("POST", "/v1/pos/orders/" + o + "/payments", owner, idem(), cash);
         assertThat(paid.status()).isEqualTo(200);

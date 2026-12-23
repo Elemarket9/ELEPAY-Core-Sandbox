@@ -9,6 +9,7 @@ Validates:
 """
 import json
 import time
+import unittest
 from tests.e2e.framework.assertions import (
     assert_http_status,
     assert_ledger_integrity,
@@ -19,6 +20,10 @@ from tests.e2e.framework.fixtures import local_phone, unique_id, unique_phone, u
 from tests.e2e.framework.runner import OpaqueTestCase
 
 
+@unittest.skip(
+    "FX quote/transfer endpoints are not exposed by FxApi.java "
+    "(international payout routes removed per scripts/verify_fintech_scope.py)"
+)
 class TestFxRemittanceCombo(OpaqueTestCase):
     """Test suite for international remittance quoting, clearing, and multi-currency delivery."""
 

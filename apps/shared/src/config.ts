@@ -61,6 +61,10 @@ export interface MobileConfig {
   currencyCode: string;
   /** Default currency display symbol (e.g. "GH₵"). */
   currencySymbol: string;
+  /** Number of decimal minor units for the configured currency (default 2). */
+  currencyMinorUnits: number;
+  /** Quick-add cash tender buttons in minor units (default [1000, 2000, 5000, 10000]). */
+  cashQuickAddMinorUnits: number[];
   /** Default phone country calling code without leading "+" (e.g. "233"). */
   phoneCountryCode: string;
   /** Expected national significant number length after country code (e.g. 9 for Ghana). */
@@ -134,6 +138,8 @@ function readEnvSnapshot(): Record<string, string | undefined> {
     EXPO_PUBLIC_ELEPAY_WAITER_POLL_INTERVAL_MS: process.env.EXPO_PUBLIC_ELEPAY_WAITER_POLL_INTERVAL_MS,
     EXPO_PUBLIC_ELEPAY_CURRENCY_CODE: process.env.EXPO_PUBLIC_ELEPAY_CURRENCY_CODE,
     EXPO_PUBLIC_ELEPAY_CURRENCY_SYMBOL: process.env.EXPO_PUBLIC_ELEPAY_CURRENCY_SYMBOL,
+    EXPO_PUBLIC_ELEPAY_CURRENCY_MINOR_UNITS: process.env.EXPO_PUBLIC_ELEPAY_CURRENCY_MINOR_UNITS,
+    EXPO_PUBLIC_ELEPAY_CASH_QUICK_ADD_MINOR_UNITS: process.env.EXPO_PUBLIC_ELEPAY_CASH_QUICK_ADD_MINOR_UNITS,
     EXPO_PUBLIC_ELEPAY_PHONE_COUNTRY_CODE: process.env.EXPO_PUBLIC_ELEPAY_PHONE_COUNTRY_CODE,
     EXPO_PUBLIC_ELEPAY_PHONE_NATIONAL_LENGTH: process.env.EXPO_PUBLIC_ELEPAY_PHONE_NATIONAL_LENGTH,
     EXPO_PUBLIC_ELEPAY_DEFAULT_TAX_PERCENT: process.env.EXPO_PUBLIC_ELEPAY_DEFAULT_TAX_PERCENT,
@@ -273,7 +279,7 @@ export function resolveMobileConfig(
 
   const rawTax = readString(env, extra, "EXPO_PUBLIC_ELEPAY_DEFAULT_TAX_PERCENT", "defaultTaxPercent", "0");
   const taxNum = Number(rawTax);
-  const defaultTaxPercent = Number.isFinite(taxNum) && taxNum >= 0 && taxNum <= 100 ? rawTax : "0";
+  const defaultTaxPercent = Number.isFinite(taxNum) && taxNum >= 0 && taxNum <= 50 ? rawTax : "0";
 
   const phoneCountryCode = readString(
     env,
@@ -369,6 +375,33 @@ export function resolveMobileConfig(
 
     currencyCode,
     currencySymbol,
+    currencyMinorUnits: readPositiveInt(
+      env,
+      extra,
+      "EXPO_PUBLIC_ELEPAY_CURRENCY_MINOR_UNITS",
+      "currencyMinorUnits",
+      2,
+      0,
+    ),
+    cashQuickAddMinorUnits: (() => {
+      const raw = pickRaw(
+        env,
+        extra,
+        "EXPO_PUBLIC_ELEPAY_CASH_QUICK_ADD_MINOR_UNITS",
+        "cashQuickAddMinorUnits",
+      );
+      if (Array.isArray(raw)) {
+        const vals = raw.map(Number).filter((n) => Number.isFinite(n) && n > 0).map(Math.floor);
+        if (vals.length > 0) return vals;
+      } else if (typeof raw === "string") {
+        const vals = raw
+          .split(",")
+          .map((p) => Number.parseInt(p.trim(), 10))
+          .filter((n) => Number.isFinite(n) && n > 0);
+        if (vals.length > 0) return vals;
+      }
+      return [1000, 2000, 5000, 10000];
+    })(),
     phoneCountryCode,
     phoneNationalLength: readPositiveInt(
       env,

@@ -140,13 +140,29 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
     public record Item(String clientReference, long amount, Destination destination, String platform,
                        String confirmedName) {}
 
+    /** {@code delivery} is "queued" while a submitted payout waits to be sent to its rail (e.g. the bank link is
+     * busy or paused; it is sent automatically), otherwise null. */
     public record Payout(UUID id, String reference, String clientReference, String ownerType, UUID ownerId,
                          long amount, String status, String verification, String verifiedName, String failureReason,
                          Destination destination, String platform, UUID retryOf, UUID batchId,
-                         OffsetDateTime createdAt, OffsetDateTime completedAt) {}
+                         OffsetDateTime createdAt, OffsetDateTime completedAt, String delivery) {
+        public Payout(UUID id, String reference, String clientReference, String ownerType, UUID ownerId,
+                      long amount, String status, String verification, String verifiedName, String failureReason,
+                      Destination destination, String platform, UUID retryOf, UUID batchId,
+                      OffsetDateTime createdAt, OffsetDateTime completedAt) {
+            this(id, reference, clientReference, ownerType, ownerId, amount, status, verification, verifiedName,
+                    failureReason, destination, platform, retryOf, batchId, createdAt, completedAt, null);
+        }
+    }
+
+    private record Row(Payout payout, UUID railTx) {}
 
     public record Batch(UUID id, String reference, int itemCount, long total, Map<String, Long> statusCounts,
                         List<Payout> items) {}
+
+    private static String cedis(long pesewas) {
+        return "GHS " + java.math.BigDecimal.valueOf(pesewas, 2).toPlainString();
+    }
 
     static String bucket(String ownerType, UUID owner, String bucket) {
         return Ledger.code(ownerType, owner, bucket, Ledger.GHS);
@@ -290,9 +306,26 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
                     .param("reason", "The receiving network did not find this account").param("retry", retryOf).update();
             return null;
         }
-        var reserved = ledger.post(Ledger.Posting.of("payout-reserve", id.toString(), "payout_reservation", List.of(
-                Leg.debit(bucket(ownerType, owner, "available"), item.amount()),
-                Leg.credit(bucket(ownerType, owner, "reserved"), item.amount()))).describedAs(reference));
+        long repay = 0;
+        if ("merchant".equals(ownerType)) {
+            // A chargeback the merchant's balance could not cover is repaid from the balance before any payout.
+            long owed = ledger.lockChargebackOwed(owner);
+            if (owed > 0) {
+                long available = ledger.lockBalance(bucket(ownerType, owner, "available"));
+                if (available - owed < item.amount()) {
+                    throw ApiException.conflict("chargeback_owed", cedis(owed)
+                            + " is owed from a chargeback and is repaid before payouts; you can pay out up to "
+                            + cedis(Math.max(0L, available - owed)));
+                }
+                repay = owed;
+            }
+        }
+        List<Leg> reserveLegs = new ArrayList<>(List.of(
+                Leg.debit(bucket(ownerType, owner, "available"), Math.addExact(item.amount(), repay)),
+                Leg.credit(bucket(ownerType, owner, "reserved"), item.amount())));
+        if (repay > 0) reserveLegs.add(Leg.credit(bucket(ownerType, owner, Ledger.CHARGEBACK_DEBT), repay));
+        var reserved = ledger.post(Ledger.Posting.of("payout-reserve", id.toString(), "payout_reservation", reserveLegs)
+                .describedAs(reference));
         var railTx = rails.create(rail, "payout", "payout", id, item.amount(), new RailTransactions.Request(
                 d.type(), d.type().equals("momo") ? d.accountNumber() : null, d.network(), null, null,
                 "ELEPAY payout " + reference, null, d.accountName(), d.accountNumber(), d.type(), null, null));
@@ -310,6 +343,11 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
     }
 
     /** Submits every reserved item of a batch. Call after the creating transaction commits. */
+    /** {@link #submit} from an afterCommit hook, so each rail step commits on its own (audit 2026-12-20, R1). */
+    public void submitDetached(UUID batchId) {
+        rails.runDetached(() -> submit(batchId));
+    }
+
     public void submit(UUID batchId) {
         if (killSwitchService != null) {
             var ownerRow = db.sql("SELECT owner_type, owner_id FROM payout_batch WHERE id = :b")
@@ -384,7 +422,7 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
                 .query(UUID.class).optional().orElse(null);
         if (originalRailTx != null && rails.paidAfterFailure(originalRailTx)) {
             throw ApiException.conflict("payout_paid_late",
-                    "The network reported this payout paid after it had failed; it cannot be retried");
+                    "The network reported a late success for this payout; it cannot be retried until reconciled");
         }
         requireActiveMerchant(ownerType, owner);
         if (killSwitchService != null) {
@@ -431,12 +469,32 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
                         rs.getObject(8, OffsetDateTime.class))).optional();
     }
 
+    private void assertPayoutInvariant(Locked p) {
+        if (p.amount() <= 0) {
+            throw ApiException.conflict("invalid_payout_amount", "Payout amount must be positive");
+        }
+        record PayoutState(String status, long amount) {}
+        PayoutState still = db.sql("SELECT status, amount FROM payout WHERE id = :id")
+                .param("id", p.id())
+                .query((rs, i) -> new PayoutState(rs.getString(1), rs.getLong(2)))
+                .optional()
+                .orElseThrow(() -> ApiException.notFound("Payout disappeared under lock"));
+        if (!Objects.equals(still.status(), p.status()) || still.amount() != p.amount()) {
+            ops.raise("payout_completion_invariant_failed", "high", "payout:" + p.reference(),
+                    Map.of("expectedStatus", String.valueOf(p.status()), "actualStatus", String.valueOf(still.status()),
+                           "expectedAmount", p.amount(), "actualAmount", still.amount()));
+            throw ApiException.conflict("payout_state_changed",
+                    "Payout state changed under the completion lock; aborting to avoid double movement");
+        }
+    }
+
     @EventListener
     @Transactional
     void onSucceeded(RailEvents.Succeeded event) {
         if (!event.purpose().equals("payout")) return;
         var p = lock(event.purposeId()).orElseThrow();
         if (!Set.of("reserved", "submitted").contains(p.status())) return;
+        assertPayoutInvariant(p);
         String clearing = ledger.openStripedSystem(Ledger.clearing(event.rail()), "clearing", Ledger.GHS, true, p.id());
         var posted = ledger.post(Ledger.Posting.of("payout-complete", p.id().toString(), "payout_completion", List.of(
                 Leg.debit(bucket(p.ownerType(), p.owner(), "reserved"), p.amount()),
@@ -446,12 +504,29 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
         publish(p, "payout.succeeded", null);
     }
 
+    /**
+     * The rail reported paying a different amount. The money stays reserved, because it may have left: an operator
+     * rechecks the rail from the open rail transactions list, and its exact answer completes or releases the payout.
+     */
+    @EventListener
+    @Transactional
+    void onMismatch(RailEvents.Mismatch event) {
+        if (!event.purpose().equals("payout")) return;
+        var p = lock(event.purposeId()).orElseThrow();
+        if (!Set.of("reserved", "submitted").contains(p.status())) return;
+        ops.raise("payout_amount_mismatch", "high", "payout:" + p.reference(), Map.of(
+                "payout", p.id().toString(), "railTx", event.railTxId().toString(), "expected", p.amount(),
+                "reported", String.valueOf(event.reportedAmount()), "currency", String.valueOf(event.reportedCurrency()),
+                "action", "The money stays reserved. Recheck this payout's rail transaction from the operations console."));
+    }
+
     @EventListener
     @Transactional
     void onFailed(RailEvents.Failed event) {
         if (!event.purpose().equals("payout")) return;
         var p = lock(event.purposeId()).orElseThrow();
         if (!Set.of("reserved", "submitted").contains(p.status())) return;
+        assertPayoutInvariant(p);
         var posted = ledger.post(Ledger.Posting.of("payout-release", p.id().toString(), "payout_release", List.of(
                 Leg.debit(bucket(p.ownerType(), p.owner(), "reserved"), p.amount()),
                 Leg.credit(bucket(p.ownerType(), p.owner(), "available"), p.amount()))).describedAs(p.reference()));
@@ -559,6 +634,7 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
             ops.raise("payout_return_unexpected", "high", "payout:" + p.reference(), Map.of("status", p.status()));
             return;
         }
+        assertPayoutInvariant(p);
         String clearing = ledger.openStripedSystem(Ledger.clearing(event.rail()), "clearing", Ledger.GHS, true, p.id());
         var posted = ledger.post(Ledger.Posting.of("payout-return", p.id().toString(), "payout_return", List.of(
                 Leg.debit(clearing, p.amount()),
@@ -571,6 +647,33 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
         ops.raise("payout_returned", "medium", "payout:" + p.reference(), Map.of("amount", p.amount(),
                 "reason", String.valueOf(event.reason()), "note", "Funds are back in the owner's available balance"));
         publish(p, "payout.returned", event.reason());
+    }
+
+    @EventListener
+    @Transactional
+    void onBankReturned(RailEvents.BankReturned event) {
+        var p = lock(event.payoutId()).orElseThrow();
+        var prior=db.sql("SELECT bank_returned_amount FROM payout WHERE id=:id AND rail_tx=:railTx")
+                .param("id",p.id()).param("railTx",event.railTxId()).query(Long.class).single();
+        if (!"succeeded".equals(p.status()) || event.amount()<=0 || event.amount()>p.amount()-prior
+                || prior+event.amount()!=event.cumulative())
+            throw new IllegalStateException("Bank return does not bind to the original payout balance");
+        String clearing = ledger.openStripedSystem(Ledger.clearing(event.rail()),"clearing",Ledger.GHS,true,p.id());
+        var posted=ledger.post(Ledger.Posting.of("bank-payout-return",event.rail()+":"+event.returnId(),
+                "payout_return",List.of(Leg.debit(clearing,event.amount()),
+                Leg.credit(bucket(p.ownerType(),p.owner(),"available"),event.amount()))).describedAs(p.reference()));
+        boolean full=event.cumulative()==p.amount();
+        db.sql("""
+                UPDATE payout SET bank_returned_amount=:amount,status=CASE WHEN :full THEN 'returned' ELSE status END,
+                    return_tx=CASE WHEN :full THEN :tx ELSE return_tx END,
+                    failure_reason=CASE WHEN :full THEN :reason ELSE failure_reason END WHERE id=:id
+                """).param("amount",event.cumulative()).param("full",full).param("tx",posted.transactionId())
+                .param("reason",event.reason()).param("id",p.id()).update();
+        if (velocityService!=null) velocityService.releaseOutflow(event.amount(),p.createdAt());
+        if (full) publish(p,"payout.returned",event.reason());
+        else outbox.publish("payout",p.reference(),"payout.partially_returned",Map.of(
+                "payout",p.reference(),"amount",event.amount(),"cumulative",event.cumulative(),"reason",event.reason()),
+                p.ownerType().equals("merchant") ? Set.of(p.owner()) : Set.of());
     }
 
     private void publish(Locked p, String type, String reason) {
@@ -602,42 +705,57 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
     }
 
     public List<Payout> forOwner(String ownerType, UUID owner, int limit) {
-        return db.sql(SELECT + " WHERE owner_type = :t AND owner_id = :o ORDER BY created_at DESC LIMIT :l")
-                .param("t", ownerType).param("o", owner).param("l", Math.max(1, Math.min(limit, 500))).query(this::map).list();
+        return withDelivery(db.sql(SELECT + " WHERE owner_type = :t AND owner_id = :o ORDER BY created_at DESC LIMIT :l")
+                .param("t", ownerType).param("o", owner).param("l", Math.max(1, Math.min(limit, 500))).query(this::map).list());
     }
 
     public Optional<Payout> forOwnerByReference(String ownerType, UUID owner, String reference) {
         return db.sql(SELECT + " WHERE owner_type = :t AND owner_id = :o AND reference = :r")
-                .param("t", ownerType).param("o", owner).param("r", reference).query(this::map).optional();
+                .param("t", ownerType).param("o", owner).param("r", reference).query(this::map).optional().map(r -> withDelivery(List.of(r)).get(0));
     }
 
     public List<Payout> withdrawalsForOwner(String ownerType, UUID owner) {
-        return db.sql(SELECT + " " + """
+        return withDelivery(db.sql(SELECT + " " + """
                  WHERE owner_type = :t AND owner_id = :o
                    AND (starts_with(client_reference, 'withdrawal-') OR starts_with(client_reference, 'auto-withdrawal-'))
                  ORDER BY created_at DESC, reference DESC LIMIT 500""")
-                .param("t", ownerType).param("o", owner).query(this::map).list();
+                .param("t", ownerType).param("o", owner).query(this::map).list());
     }
 
     private List<Payout> list(String where, Object value, int limit) {
-        return db.sql(SELECT + " WHERE " + where + " ORDER BY created_at, reference LIMIT :l")
-                .param("x", value).param("l", limit).query(this::map).list();
+        return withDelivery(db.sql(SELECT + " WHERE " + where + " ORDER BY created_at, reference LIMIT :l")
+                .param("x", value).param("l", limit).query(this::map).list());
     }
 
     private static final String SELECT = """
             SELECT id, reference, client_reference, owner_type, owner_id, amount, status, verification, verified_name,
-                   failure_reason, destination::text, platform, retry_of, batch_id, created_at, completed_at FROM payout""";
+                   failure_reason, destination::text, platform, retry_of, batch_id, created_at, completed_at, rail_tx
+            FROM payout""";
 
-    private Payout map(java.sql.ResultSet rs, int i) throws java.sql.SQLException {
-        return new Payout(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3), rs.getString(4),
+    private Row map(java.sql.ResultSet rs, int i) throws java.sql.SQLException {
+        return new Row(new Payout(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3), rs.getString(4),
                 rs.getObject(5, UUID.class), rs.getLong(6), rs.getString(7), rs.getString(8), rs.getString(9),
                 rs.getString(10), json.readValue(rs.getString(11), Destination.class), rs.getString(12),
                 rs.getObject(13, UUID.class), rs.getObject(14, UUID.class), rs.getObject(15, OffsetDateTime.class),
-                rs.getObject(16, OffsetDateTime.class));
+                rs.getObject(16, OffsetDateTime.class)), rs.getObject(17, UUID.class));
+    }
+
+    /** One rail lookup for the whole list: marks submitted payouts that are still waiting to be sent. */
+    private List<Payout> withDelivery(List<Row> rows) {
+        var candidates = rows.stream().filter(r -> "submitted".equals(r.payout().status()) && r.railTx() != null)
+                .map(Row::railTx).toList();
+        var waiting = rails.waitingToBeSent(candidates);
+        return rows.stream().map(r -> {
+            var p = r.payout();
+            if (r.railTx() == null || !waiting.contains(r.railTx()) || !"submitted".equals(p.status())) return p;
+            return new Payout(p.id(), p.reference(), p.clientReference(), p.ownerType(), p.ownerId(), p.amount(),
+                    p.status(), p.verification(), p.verifiedName(), p.failureReason(), p.destination(), p.platform(),
+                    p.retryOf(), p.batchId(), p.createdAt(), p.completedAt(), "queued");
+        }).toList();
     }
 
     public Optional<Payout> payout(String reference) {
-        return db.sql(SELECT + " WHERE reference = :r").param("r", reference).query(this::map).optional();
+        return db.sql(SELECT + " WHERE reference = :r").param("r", reference).query(this::map).optional().map(r -> withDelivery(List.of(r)).get(0));
     }
 
     public Optional<String> findPayoutReference(UUID payoutId) {
@@ -660,6 +778,34 @@ public class Payouts implements PayoutMerchantResolver, com.elepay.common.MoneyC
         if (payoutId == null) return Optional.empty();
         return db.sql("SELECT owner_id FROM payout WHERE id = :id AND owner_type = 'merchant'")
                 .param("id", payoutId).query(UUID.class).optional();
+    }
+
+    /**
+     * Sum of a merchant's payouts and withdrawals on every channel (web, API, batch, USSD) created in the
+     * last {@code windowHours}, leaving out rejected, failed and returned items. Counted toward the large payout
+     * approval so a large payout split into smaller ones still needs a second administrator.
+     */
+    public long sumRecentMerchantOutflow(UUID merchantId, long windowHours) {
+        return db.sql("""
+                SELECT COALESCE(SUM(amount), 0)::bigint
+                FROM payout
+                WHERE owner_type = 'merchant'
+                  AND owner_id = :merchantId
+                  AND status NOT IN ('rejected', 'failed', 'returned')
+                  AND created_at >= now() - make_interval(hours => :hours)""")
+                .param("merchantId", merchantId)
+                .param("hours", (int) Math.max(1, Math.min(windowHours, 24 * 31)))
+                .query(Long.class)
+                .single();
+    }
+
+    /** Serializes one merchant's outflow decisions for this transaction, then returns {@link #sumRecentMerchantOutflow}. */
+    long lockAndSumRecentMerchantOutflow(UUID merchantId, long windowHours) {
+        db.sql("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))")
+                .param("key", "merchant-outflow:" + merchantId)
+                .query((rs, row) -> Boolean.TRUE)
+                .single();
+        return sumRecentMerchantOutflow(merchantId, windowHours);
     }
 
     public boolean isRetryEligible(String reference) {

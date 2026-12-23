@@ -220,4 +220,47 @@ public class PostgresDurableMessageBroker implements DurableMessageBroker {
                 lagMs
         );
     }
+
+    private com.elepay.common.ScheduledJobLock jobLock;
+    private int retentionDays = 7;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setRetentionConfig(
+            @org.springframework.beans.factory.annotation.Value("${elepay.ingestion.retention-days:7}") int retentionDays,
+            @org.springframework.beans.factory.annotation.Autowired(required = false)
+            com.elepay.common.ScheduledJobLock jobLock) {
+        this.retentionDays = Math.max(1, retentionDays);
+        this.jobLock = jobLock;
+    }
+
+    @org.springframework.scheduling.annotation.Scheduled(
+            fixedDelayString = "${elepay.ingestion.cleanup-ms:900000}",
+            initialDelayString = "${elepay.ingestion.cleanup-ms:900000}")
+    void pruneCompletedEvents() {
+        if (jobLock != null) {
+            jobLock.runIfLeader("ingestion-event-cleanup", this::pruneCompletedEventsBatched);
+        } else {
+            pruneCompletedEventsBatched();
+        }
+    }
+
+    int pruneCompletedEventsBatched() {
+        int total = 0;
+        for (int batch = 0; batch < 20; batch++) {
+            int deleted = db.sql("""
+                    DELETE FROM ingestion_event
+                    WHERE ctid IN (
+                        SELECT ctid FROM ingestion_event
+                        WHERE status = 'COMPLETED'
+                          AND completed_at IS NOT NULL
+                          AND completed_at < now() - make_interval(days => :days)
+                        LIMIT 10000
+                    )""")
+                    .param("days", retentionDays)
+                    .update();
+            total += deleted;
+            if (deleted < 10_000) break;
+        }
+        return total;
+    }
 }

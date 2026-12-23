@@ -52,9 +52,29 @@ export interface WebConfig {
   // Pagination & Export Limits
   walletOperationsLimit: number;
   merchantOrdersPageSize: number;
+  marketplaceCheckoutsLimit: number;
+  marketplacePayoutsLimit: number;
+  guestTableMaxQtyPerItem: number;
+  maxUploadBytes: number;
   opsRevenueSweepsLimit: number;
   opsMmlExportDays: number;
   opsMmlExportLimit: number;
+
+  // Additional Polling & Timeout Intervals (ms)
+  waiterPollIntervalMs: number;
+  guestTablePollIntervalMs: number;
+  floorPlanBillPollIntervalMs: number;
+  tapWaitMs: number;
+  tapPollIntervalMs: number;
+  offlineSalesRetryMs: number;
+  checkoutCallbackWaitMs: number;
+  kybUploadTimeoutMs: number;
+  kybObjectUrlRevokeMs: number;
+  auditVerifyTimeoutMs: number;
+  fraudTrainTimeoutMs: number;
+
+  // POS Cash Quick-Add Denominations (minor units)
+  cashQuickAddMinorUnits: number[];
 }
 
 type EnvRecord = Record<string, string | boolean | undefined>;
@@ -78,6 +98,16 @@ function envPositiveInt(env: EnvRecord, key: string, fallback: number): number {
   if (typeof raw !== "string") return fallback;
   const parsed = Number.parseInt(raw.trim(), 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function envPositiveIntList(env: EnvRecord, key: string, fallback: number[]): number[] {
+  const raw = env[key];
+  if (typeof raw !== "string") return fallback;
+  const values = raw
+    .split(",")
+    .map((part) => Number.parseInt(part.trim(), 10))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  return values.length > 0 ? values : fallback;
 }
 
 function envBool(env: EnvRecord, key: string, fallback: boolean): boolean {
@@ -156,9 +186,27 @@ export function buildConfig(env: EnvRecord): WebConfig {
 
     walletOperationsLimit: envPositiveInt(env, "VITE_WALLET_OPERATIONS_LIMIT", 200),
     merchantOrdersPageSize: envPositiveInt(env, "VITE_MERCHANT_ORDERS_PAGE_SIZE", 50),
+    marketplaceCheckoutsLimit: envPositiveInt(env, "VITE_MARKETPLACE_CHECKOUTS_LIMIT", 50),
+    marketplacePayoutsLimit: envPositiveInt(env, "VITE_MARKETPLACE_PAYOUTS_LIMIT", 100),
+    guestTableMaxQtyPerItem: envPositiveInt(env, "VITE_GUEST_TABLE_MAX_QTY_PER_ITEM", 20),
+    maxUploadBytes: envPositiveInt(env, "VITE_MAX_UPLOAD_BYTES", 5 * 1024 * 1024),
     opsRevenueSweepsLimit: envPositiveInt(env, "VITE_OPS_REVENUE_SWEEPS_LIMIT", 20),
     opsMmlExportDays: envPositiveInt(env, "VITE_OPS_MML_EXPORT_DAYS", 30),
     opsMmlExportLimit: envPositiveInt(env, "VITE_OPS_MML_EXPORT_LIMIT", 5_000),
+
+    waiterPollIntervalMs: envPositiveInt(env, "VITE_WAITER_POLL_INTERVAL_MS", 4_000),
+    guestTablePollIntervalMs: envPositiveInt(env, "VITE_GUEST_TABLE_POLL_INTERVAL_MS", 5_000),
+    floorPlanBillPollIntervalMs: envPositiveInt(env, "VITE_FLOOR_PLAN_BILL_POLL_INTERVAL_MS", 15_000),
+    tapWaitMs: envPositiveInt(env, "VITE_TAP_WAIT_MS", 120_000),
+    tapPollIntervalMs: envPositiveInt(env, "VITE_TAP_POLL_INTERVAL_MS", 2_000),
+    offlineSalesRetryMs: envPositiveInt(env, "VITE_OFFLINE_SALES_RETRY_MS", 30_000),
+    checkoutCallbackWaitMs: envPositiveInt(env, "VITE_CHECKOUT_CALLBACK_WAIT_MS", 6_000),
+    kybUploadTimeoutMs: envPositiveInt(env, "VITE_KYB_UPLOAD_TIMEOUT_MS", 120_000),
+    kybObjectUrlRevokeMs: envPositiveInt(env, "VITE_KYB_OBJECT_URL_REVOKE_MS", 60_000),
+    auditVerifyTimeoutMs: envPositiveInt(env, "VITE_AUDIT_VERIFY_TIMEOUT_MS", 60_000),
+    fraudTrainTimeoutMs: envPositiveInt(env, "VITE_FRAUD_TRAIN_TIMEOUT_MS", 180_000),
+
+    cashQuickAddMinorUnits: envPositiveIntList(env, "VITE_CASH_QUICK_ADD_MINOR_UNITS", [1000, 2000, 5000, 10000]),
   };
 }
 

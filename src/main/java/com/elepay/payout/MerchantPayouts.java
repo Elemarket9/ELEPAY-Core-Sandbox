@@ -43,13 +43,57 @@ public class MerchantPayouts {
         this.liveSettings = platformSettings;
     }
 
+    /** Tests set console values directly instead of going through maker-checker. */
+    void useSettingValues(com.elepay.common.SettingValues values) {
+        this.testSettings = values;
+    }
+
+    private com.elepay.common.SettingValues testSettings;
+
     private com.elepay.common.SettingValues settingValues() {
+        if (testSettings != null) return testSettings;
         return liveSettings != null ? liveSettings : com.elepay.common.SettingValues.DEFAULTS;
     }
 
     /** Payouts at or above this need a second administrator (Settings → Payouts). */
-    private long largePayoutPesewas() {
+    long largePayoutPesewas() {
         return settingValues().getLong(PayoutSettings.LARGE_PAYOUT);
+    }
+
+    /** Hours of earlier payouts that count toward the large payout approval (Settings → Payouts). */
+    long largePayoutWindowHours() {
+        return settingValues().getLong(PayoutSettings.LARGE_PAYOUT_WINDOW_HOURS);
+    }
+
+    /** The merchant's payouts on every channel within the large payout window. */
+    public long recentOutflowPesewas(UUID merchantId) {
+        return payouts.sumRecentMerchantOutflow(merchantId, largePayoutWindowHours());
+    }
+
+    static final String RUNNING_TOTAL_CODE = "payout_total_requires_approval";
+
+    /** True when this amount, alone or added to the merchant's recent payouts, reaches the large payout amount. */
+    static boolean reachesLargePayout(long recentPesewas, long amountPesewas, long largePesewas) {
+        return amountPesewas >= largePesewas || recentPesewas >= largePesewas - amountPesewas;
+    }
+
+    /**
+     * Re-checks the running total inside the payout transaction under a per-merchant lock, so two requests
+     * sent at once can't both stay under the large payout amount. The request's own entry point turns
+     * {@link #RUNNING_TOTAL_CODE} into a dual-control proposal.
+     */
+    private void requireUnderRunningTotal(UUID merchantId, long amountPesewas, boolean makerCheckerApproved) {
+        if (makerCheckerApproved || !dualControl.enforced()) return;
+        long recent = payouts.lockAndSumRecentMerchantOutflow(merchantId, largePayoutWindowHours());
+        if (reachesLargePayout(recent, amountPesewas, largePayoutPesewas())) {
+            throw ApiException.conflict(RUNNING_TOTAL_CODE,
+                    "This payout and the merchant's recent payouts together reach the large payout amount, "
+                            + "so a second administrator must approve it");
+        }
+    }
+
+    private static boolean isRunningTotalStop(ApiException e) {
+        return RUNNING_TOTAL_CODE.equals(e.code());
     }
 
     MerchantPayouts(Payouts payouts, MerchantAccess access, Idempotency idempotency, JdbcClient db,
@@ -81,7 +125,7 @@ public class MerchantPayouts {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    payouts.submit(batchId);
+                    payouts.submitDetached(batchId);
                 }
             });
         } else {
@@ -98,13 +142,23 @@ public class MerchantPayouts {
                     "payout_key_required",
                     "Secret keys (sk_live) cannot initiate payouts or withdrawals alone; use a dedicated payout_live key");
         }
+        Map<String, Object> proposal = Map.of("merchantId", merchantId.toString(), "amount", request.amount(),
+                "destinationId", request.destinationId().toString(), "idempotencyKey", key);
         if (request.amount() >= largePayoutPesewas()) {
-            dualControl.hold("LARGE_PAYOUT", "withdrawal", merchantId.toString(), merchantId,
-                    Map.of("merchantId", merchantId.toString(), "amount", request.amount(),
-                            "destinationId", request.destinationId().toString(), "idempotencyKey", key),
+            dualControl.hold("LARGE_PAYOUT", "withdrawal", merchantId.toString(), merchantId, proposal,
                     "large withdrawal", a.actor());
+        } else if (reachesLargePayout(recentOutflowPesewas(merchantId), request.amount(), largePayoutPesewas())) {
+            dualControl.hold("LARGE_PAYOUT", "withdrawal", merchantId.toString(), merchantId, proposal,
+                    "withdrawal that takes recent payouts past the large payout amount", a.actor());
         }
-        return executeWithdrawal(merchantId, key, request, a.actor().subject());
+        try {
+            return executeWithdrawal(merchantId, key, request, a.actor().subject());
+        } catch (ApiException e) {
+            if (!isRunningTotalStop(e)) throw e;
+            dualControl.hold("LARGE_PAYOUT", "withdrawal", merchantId.toString(), merchantId, proposal,
+                    "withdrawal that takes recent payouts past the large payout amount", a.actor());
+            throw e;
+        }
     }
 
     public Payouts.Batch executeWithdrawal(UUID merchantId, String key, Withdrawal request, String actor) {
@@ -127,6 +181,18 @@ public class MerchantPayouts {
                         throw new ApiException(org.springframework.http.HttpStatus.FORBIDDEN,
                                 "destination_cooling_off_active",
                                 "Settlement destination is in 24-hour cooling-off lock until " + dest.coolingOffUntil());
+                    }
+                    if (actor != null && actor.startsWith("ussd:")) {
+                        // USSD can't take a second approval, so it refuses instead, counting every channel.
+                        long dailyLimit = largePayoutPesewas();
+                        long recentUsed = payouts.lockAndSumRecentMerchantOutflow(merchantId, largePayoutWindowHours());
+                        if (recentUsed >= dailyLimit || request.amount() > dailyLimit - recentUsed) {
+                            throw new ApiException(org.springframework.http.HttpStatus.FORBIDDEN,
+                                    "ussd_daily_limit_exceeded",
+                                    "Daily USSD withdrawal limit reached. Withdraw larger amounts in the ELEPAY app or web dashboard.");
+                        }
+                    } else {
+                        requireUnderRunningTotal(merchantId, request.amount(), makerCheckerApproved);
                     }
                     // Withdrawals carry no ELEPAY fee.
                     return payouts.create("merchant", merchantId, List.of(new Payouts.Item(
@@ -165,16 +231,26 @@ public class MerchantPayouts {
             }
         }
         long largePayout = largePayoutPesewas();
+        Map<String, Object> proposal = Map.of("merchantId", merchantId.toString(),
+                "totalAmount", batchTotal,
+                "maxItemAmount", maxItem,
+                "idempotencyKey", key,
+                "request", request);
         if (maxItem >= largePayout || batchTotal >= largePayout) {
-            dualControl.hold("LARGE_PAYOUT", "payout-batch", merchantId.toString(), merchantId,
-                    Map.of("merchantId", merchantId.toString(),
-                            "totalAmount", batchTotal,
-                            "maxItemAmount", maxItem,
-                            "idempotencyKey", key,
-                            "request", request),
+            dualControl.hold("LARGE_PAYOUT", "payout-batch", merchantId.toString(), merchantId, proposal,
                     "large payout batch", a.actor());
+        } else if (reachesLargePayout(recentOutflowPesewas(merchantId), batchTotal, largePayout)) {
+            dualControl.hold("LARGE_PAYOUT", "payout-batch", merchantId.toString(), merchantId, proposal,
+                    "payout batch that takes recent payouts past the large payout amount", a.actor());
         }
-        return executeBatch(merchantId, key, request, a.actor().subject());
+        try {
+            return executeBatch(merchantId, key, request, a.actor().subject());
+        } catch (ApiException e) {
+            if (!isRunningTotalStop(e)) throw e;
+            dualControl.hold("LARGE_PAYOUT", "payout-batch", merchantId.toString(), merchantId, proposal,
+                    "payout batch that takes recent payouts past the large payout amount", a.actor());
+            throw e;
+        }
     }
 
     /**
@@ -185,6 +261,12 @@ public class MerchantPayouts {
     @PostMapping(value = "/payout-batches/pain001", consumes = {"application/xml", "text/xml"})
     public Payouts.Batch batchFromPain001(@PathVariable UUID merchantId, @RequestHeader("Idempotency-Key") String key,
                                           @RequestBody String pain001) {
+        var a = access.require(merchantId, PAYOUT);
+        if (a.actor().isApiKey() && !a.actor().isPayoutKey()) {
+            throw new ApiException(org.springframework.http.HttpStatus.FORBIDDEN,
+                    "payout_key_required",
+                    "Secret keys (sk_live) cannot initiate payouts or withdrawals alone; use a dedicated payout_live key");
+        }
         var file = com.elepay.rails.iso20022.Pain001Reader.read(pain001);
         if (file.instructions().size() > payouts.maxBatch()) {
             throw ApiException.badRequest("batch_too_large",
@@ -244,11 +326,15 @@ public class MerchantPayouts {
         if (enforceBatchDestinationAllowlist) {
             validateBatchDestinations(merchantId, request.items());
         }
+        long batchTotal = request.items().stream().mapToLong(ItemInput::amount).reduce(0L, Math::addExact);
         Payouts.Batch batch = tx.execute(s -> idempotency.execute("payout-batch:" + merchantId, key, request,
-                Payouts.Batch.class, () -> payouts.create("merchant", merchantId, request.items().stream()
-                        .map(i -> new Payouts.Item(i.reference(), i.amount(),
-                                new Payouts.Destination(i.type(), i.network(), i.accountNumber(), i.accountName()),
-                                i.platform(), null)).toList(), request.description(), actor, makerCheckerApproved)));
+                Payouts.Batch.class, () -> {
+                    requireUnderRunningTotal(merchantId, batchTotal, makerCheckerApproved);
+                    return payouts.create("merchant", merchantId, request.items().stream()
+                            .map(i -> new Payouts.Item(i.reference(), i.amount(),
+                                    new Payouts.Destination(i.type(), i.network(), i.accountNumber(), i.accountName()),
+                                    i.platform(), null)).toList(), request.description(), actor, makerCheckerApproved);
+                }));
         submitAfterCommit(batch.id());
         return payouts.batch(batch.id());
     }
@@ -326,15 +412,25 @@ public class MerchantPayouts {
             validateDestinationAllowlist(merchantId, row.type(), row.network(), row.accountNumber(),
                     row.accountName(), java.time.OffsetDateTime.now());
         }
+        Map<String, Object> proposal = Map.of("merchantId", merchantId.toString(),
+                "reference", reference,
+                "amount", row.amount(),
+                "idempotencyKey", key);
         if (row.amount() >= largePayoutPesewas()) {
-            dualControl.hold("LARGE_PAYOUT", "payout-retry", merchantId.toString(), merchantId,
-                    Map.of("merchantId", merchantId.toString(),
-                            "reference", reference,
-                            "amount", row.amount(),
-                            "idempotencyKey", key),
+            dualControl.hold("LARGE_PAYOUT", "payout-retry", merchantId.toString(), merchantId, proposal,
                     "large payout retry", a.actor());
+        } else if (reachesLargePayout(recentOutflowPesewas(merchantId), row.amount(), largePayoutPesewas())) {
+            dualControl.hold("LARGE_PAYOUT", "payout-retry", merchantId.toString(), merchantId, proposal,
+                    "payout retry that takes recent payouts past the large payout amount", a.actor());
         }
-        return executeRetry(merchantId, reference, key, a.actor().subject());
+        try {
+            return executeRetry(merchantId, reference, key, a.actor().subject());
+        } catch (ApiException e) {
+            if (!isRunningTotalStop(e)) throw e;
+            dualControl.hold("LARGE_PAYOUT", "payout-retry", merchantId.toString(), merchantId, proposal,
+                    "payout retry that takes recent payouts past the large payout amount", a.actor());
+            throw e;
+        }
     }
 
     public Payouts.Batch executeRetry(UUID merchantId, String reference, String key, String actor) {
@@ -343,14 +439,15 @@ public class MerchantPayouts {
 
     Payouts.Batch executeRetry(UUID merchantId, String reference, String key, String actor,
                               boolean makerCheckerApproved) {
-        record RetryRow(String clientRef, String type, String network, String accountNumber, String accountName) {}
+        record RetryRow(String clientRef, String type, String network, String accountNumber, String accountName,
+                        long amount) {}
         var row = db.sql("""
                 SELECT client_reference, destination->>'type', destination->>'network',
-                       destination->>'accountNumber', destination->>'accountName'
+                       destination->>'accountNumber', destination->>'accountName', amount
                 FROM payout WHERE reference = :r AND owner_type = 'merchant' AND owner_id = :m""")
                 .param("r", reference).param("m", merchantId)
                 .query((rs, i) -> new RetryRow(rs.getString(1), rs.getString(2), rs.getString(3),
-                        rs.getString(4), rs.getString(5)))
+                        rs.getString(4), rs.getString(5), rs.getLong(6)))
                 .optional().orElseThrow(() -> ApiException.notFound("Payout not found"));
         boolean isWithdrawal = row.clientRef() != null && row.clientRef().contains("withdrawal-");
         if (isWithdrawal || enforceBatchDestinationAllowlist) {
@@ -359,7 +456,10 @@ public class MerchantPayouts {
         }
         Payouts.Batch batch = tx.execute(s -> idempotency.execute("payout-retry:" + merchantId, key,
                 java.util.Map.of("reference", reference), Payouts.Batch.class,
-                () -> payouts.retry("merchant", merchantId, reference, actor, makerCheckerApproved)));
+                () -> {
+                    requireUnderRunningTotal(merchantId, row.amount(), makerCheckerApproved);
+                    return payouts.retry("merchant", merchantId, reference, actor, makerCheckerApproved);
+                }));
         submitAfterCommit(batch.id());
         return payouts.batch(batch.id());
     }

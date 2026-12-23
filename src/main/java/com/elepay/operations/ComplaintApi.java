@@ -1,6 +1,7 @@
 package com.elepay.operations;
 
 import com.elepay.common.ApiException;
+import com.elepay.common.Idempotency;
 import com.elepay.identity.Actor;
 import com.elepay.identity.Duty;
 import jakarta.validation.Valid;
@@ -9,10 +10,12 @@ import jakarta.validation.constraints.Size;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -22,11 +25,14 @@ class ComplaintApi {
     private final ConsumerComplaints complaints;
     private final DeviceEvents events;
     private final JdbcClient db;
+    private final Idempotency idempotency;
 
     private final com.elepay.common.Audit audit;
 
-    ComplaintApi(ConsumerComplaints complaints, DeviceEvents events, JdbcClient db, com.elepay.common.Audit audit) {
+    ComplaintApi(ConsumerComplaints complaints, DeviceEvents events, JdbcClient db, com.elepay.common.Audit audit,
+                 Idempotency idempotency) {
         this.audit = audit;
+        this.idempotency = idempotency;
         this.complaints = complaints;
         this.events = events;
         this.db = db;
@@ -40,7 +46,9 @@ class ComplaintApi {
     record StatusRequest(@NotBlank String status, @Size(max = 2000) String resolution) {}
 
     @PostMapping("/v1/complaints")
-    public ConsumerComplaints.Complaint open(@Valid @RequestBody OpenRequest request) {
+    @Transactional
+    public ConsumerComplaints.Complaint open(@Valid @RequestBody OpenRequest request,
+            @RequestHeader(name = "Idempotency-Key", required = false) String key) {
         Actor actor = Actor.current();
         UUID customerId;
         String userId;
@@ -55,7 +63,13 @@ class ComplaintApi {
                     .orElseThrow(() -> ApiException.notFound("Active customer wallet not found"));
             userId = customerId.toString();
         }
-        return complaints.open(customerId, userId, request.type(), request.description(), actor.subject());
+        if (key == null) {
+            return complaints.open(customerId, userId, request.type(), request.description(), actor.subject());
+        }
+        String scope = "complaint:open:" + Idempotency.sha256(actor.subject());
+        return idempotency.execute(scope, key, new OpenRequest(request.type(), request.description(), customerId),
+                ConsumerComplaints.Complaint.class,
+                () -> complaints.open(customerId, userId, request.type(), request.description(), actor.subject()));
     }
 
     @PostMapping("/v1/complaints/{id}/status")
@@ -94,17 +108,22 @@ class ComplaintApi {
                         String resolution, boolean fromDispute, String openedBy, java.time.OffsetDateTime createdAt,
                         java.time.OffsetDateTime statusAt) {}
 
-    /** The complaints queue, oldest first so nobody waits longest unseen. */
+    /** Active complaints oldest first; finished-only history shows recent decisions first. */
     @GetMapping("/v1/ops/complaints")
-    public java.util.List<ComplaintRow> complaintQueue(@RequestParam(defaultValue = "true") boolean openOnly) {
+    public java.util.List<ComplaintRow> complaintQueue(@RequestParam(defaultValue = "true") boolean openOnly,
+                                                       @RequestParam(defaultValue = "false") boolean finishedOnly) {
         Actor.current().require(Duty.COMPLAINTS, Duty.SUPPORT, Duty.VIEW_RISK);
         return db.sql("""
                 SELECT p.id, p.customer_id, c.display_name, p.complaint_type, p.type_description, p.status,
                        p.resolution_description, p.dispute_id IS NOT NULL, p.opened_by, p.created_at, p.status_at
                 FROM consumer_complaint p LEFT JOIN customer c ON c.id = p.customer_id
-                WHERE NOT :openOnly OR p.status NOT IN ('RESOLVED', 'CLOSED')
-                ORDER BY p.status IN ('RESOLVED', 'CLOSED'), p.created_at LIMIT 200""")
-                .param("openOnly", openOnly)
+                WHERE (:finishedOnly AND p.status IN ('RESOLVED', 'CLOSED'))
+                   OR (NOT :finishedOnly AND (NOT :openOnly OR p.status NOT IN ('RESOLVED', 'CLOSED')))
+                ORDER BY p.status IN ('RESOLVED', 'CLOSED'),
+                         CASE WHEN :finishedOnly THEN p.status_at END DESC,
+                         p.created_at, p.id
+                LIMIT 200""")
+                .param("openOnly", openOnly).param("finishedOnly", finishedOnly)
                 .query((rs, i) -> new ComplaintRow(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class), rs.getString(3),
                         rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7), rs.getBoolean(8),
                         rs.getString(9), rs.getObject(10, java.time.OffsetDateTime.class),
