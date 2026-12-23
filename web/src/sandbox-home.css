@@ -348,7 +348,7 @@
   margin-bottom: 20px;
 }
 
-.sb-tab {
+button.sb-tab {
   appearance: none;
   border: 0;
   background: transparent;
@@ -359,14 +359,20 @@
   padding: 8px 10px;
   border-radius: var(--radius-xs);
   cursor: pointer;
+  box-shadow: none;
   transition: background-color 140ms var(--ease), color 140ms var(--ease), box-shadow 140ms var(--ease);
 }
 
-.sb-tab:hover {
+button.sb-tab:hover,
+button.sb-tab:focus-visible {
+  background: rgba(15, 23, 20, 0.04);
   color: var(--ink);
+  box-shadow: none;
 }
 
-.sb-tab.is-active {
+button.sb-tab.is-active,
+button.sb-tab.is-active:hover,
+button.sb-tab.is-active:focus-visible {
   background: var(--surface);
   color: var(--ink);
   box-shadow: var(--shadow-xs);
