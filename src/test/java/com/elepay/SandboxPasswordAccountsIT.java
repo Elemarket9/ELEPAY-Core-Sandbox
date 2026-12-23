@@ -195,8 +195,9 @@ class SandboxPasswordAccountsIT extends PostgresTestBase {
         http.post().uri(pos+"/terminals/pair").headers(h -> h.setBearerAuth(owner))
                 .body(Map.of("serialNumber",serial,"pairingCode",terminal.get("pairingCode").asString()))
                 .retrieve().toBodilessEntity();
+        String cashierPin = "576334";
         String cashier = http.post().uri(pos+"/cashiers/register").headers(h -> h.setBearerAuth(owner))
-                .body(Map.of("merchantId",shop,"name","Sandbox Cashier","badgeNumber","IT-"+id,"pin","576334"))
+                .body(Map.of("merchantId",shop,"name","Sandbox Cashier","badgeNumber","IT-"+id,"pin",cashierPin))
                 .retrieve().body(JsonNode.class).get("id").asString();
         String pay = pos+"/orders/"+orderId+"/register-cash";
         long due = http.get().uri(pos+"/orders/"+orderId).headers(h -> h.setBearerAuth(owner))
@@ -206,7 +207,7 @@ class SandboxPasswordAccountsIT extends PostgresTestBase {
         assertThat(http.post().uri(pay).headers(h -> h.setBearerAuth(owner)).header("Idempotency-Key", UUID.randomUUID().toString())
                 .body(cash).<Integer>exchange((req,res) -> res.getStatusCode().value())).isEqualTo(409);
         http.post().uri(pos+"/shifts/open").headers(h -> h.setBearerAuth(owner))
-                .body(Map.of("merchantId",shop,"terminalId",terminalId,"cashierId",cashier,"openingBalancePesewas",2000))
+                .body(Map.of("merchantId",shop,"terminalId",terminalId,"cashierId",cashier,"openingBalancePesewas",2000,"cashierPin",cashierPin))
                 .retrieve().toBodilessEntity();
         var paid = http.post().uri(pay).headers(h -> h.setBearerAuth(owner)).header("Idempotency-Key",cashKey)
                 .body(cash).retrieve().body(JsonNode.class);
