@@ -23,15 +23,20 @@ public class PaymentRoutes {
     static final Set<String> CHANNELS = Set.of("momo", "card", "bank", "ghqr");
 
     public record Route(String channel, String network, String mainRail, String backupRail, int costBps, long costFixed,
-                        boolean enabled, int version, String updatedBy, OffsetDateTime updatedAt) {}
+                        boolean enabled, int version, String updatedBy, OffsetDateTime updatedAt, String mainContract, String backupContract) {}
 
     /** What a maker asks for. {@code expectedVersion} is the version they were looking at; 0 for a new route. */
     record Change(String channel, String network, String mainRail, String backupRail, int costBps, long costFixed,
-                  boolean enabled, int expectedVersion) {}
+                  boolean enabled, int expectedVersion, String mainContract, String backupContract) {
+        Change(String channel, String network, String mainRail, String backupRail, int costBps, long costFixed,
+               boolean enabled,int expectedVersion) {
+            this(channel,network,mainRail,backupRail,costBps,costFixed,enabled,expectedVersion,null,null);
+        }
+    }
 
     public record HistoryEntry(int version, String mainRail, String backupRail, int costBps, long costFixed,
                                boolean enabled, String approvedBy, String proposedBy, UUID proposalId, String reason,
-                               OffsetDateTime changedAt) {}
+                               OffsetDateTime changedAt, String mainContract, String backupContract) {}
 
     private final JdbcClient db;
     private final Audit audit;
@@ -41,15 +46,23 @@ public class PaymentRoutes {
         this.audit = audit;
     }
 
-    /** Mobile money is routed per network; every other channel has one route, named after the channel. */
+    /** Mobile money and bank payments are routed per institution; other channels have one route. */
     static String networkKey(String channel, String network) {
-        if (!"momo".equals(channel)) return channel;
+        if (!"momo".equals(channel) && !"bank".equals(channel)) return channel;
+        if ("bank".equals(channel) && (network == null || network.isBlank())) return "bank";
         return network == null ? "" : network.trim().toLowerCase(Locale.ROOT);
     }
 
     /** The route in force, or empty when none was approved or it was switched off. */
     Optional<Route> active(String channel, String network) {
-        return find(channel, networkKey(channel, network)).filter(Route::enabled);
+        return configured(channel,network).filter(Route::enabled);
+    }
+
+    Optional<Route> configured(String channel,String network) {
+        String key = networkKey(channel,network);
+        var exact = find(channel,key);
+        if (exact.isPresent() || !"bank".equals(channel) || "bank".equals(key)) return exact;
+        return find("bank","bank");
     }
 
     Optional<Route> find(String channel, String network) {
@@ -70,25 +83,28 @@ public class PaymentRoutes {
                         rs.getString("backup_rail"), rs.getInt("cost_bps"), rs.getLong("cost_fixed"),
                         rs.getBoolean("enabled"), rs.getString("approved_by"), rs.getString("proposed_by"),
                         rs.getObject("proposal_id", UUID.class), rs.getString("reason"),
-                        rs.getObject("changed_at", OffsetDateTime.class)))
+                        rs.getObject("changed_at", OffsetDateTime.class),rs.getString("main_contract"),rs.getString("backup_contract")))
                 .list();
     }
 
     /** Applies an approved, validated change. Refused if the route changed since the proposal was made. */
     @Transactional
     Route apply(Change c, String approvedBy, String proposedBy, UUID proposalId, String reason) {
-        int next = c.expectedVersion() + 1;
+        if ((c.mainContract()!=null || c.backupContract()!=null || ("bank".equals(c.channel()) && !"bank".equals(c.network()))) &&
+                (proposalId==null || approvedBy==null || proposedBy==null || approvedBy.equals(proposedBy)))
+            throw ApiException.conflict("approval_required","ISO bank route changes require distinct maker and checker");
+        int next = Math.addExact(c.expectedVersion(),1);
         // Insert a first version, or replace exactly the version the maker saw; anything else changes no row.
         int changed = c.expectedVersion() == 0
                 ? bind(db.sql("""
                         INSERT INTO payment_route (channel, network, main_rail, backup_rail, cost_bps, cost_fixed,
-                                                   enabled, version, updated_by)
-                        VALUES (:c, :n, :main, :backup, :bps, :fixed, :enabled, :next, :by)
+                                                   enabled, version, updated_by, main_contract, backup_contract)
+                        VALUES (:c, :n, :main, :backup, :bps, :fixed, :enabled, :next, :by,:mc,:bc)
                         ON CONFLICT (channel, network) DO NOTHING"""), c, next, approvedBy).update()
                 : bind(db.sql("""
                         UPDATE payment_route SET main_rail = :main, backup_rail = :backup, cost_bps = :bps,
                                cost_fixed = :fixed, enabled = :enabled, version = :next, updated_by = :by,
-                               updated_at = now()
+                               updated_at = now(), main_contract=:mc, backup_contract=:bc
                         WHERE channel = :c AND network = :n AND version = :next - 1"""), c, next, approvedBy).update();
         if (changed != 1) {
             throw ApiException.conflict("route_changed",
@@ -96,8 +112,8 @@ public class PaymentRoutes {
         }
         bind(db.sql("""
                 INSERT INTO payment_route_history (id, channel, network, version, main_rail, backup_rail, cost_bps,
-                                                   cost_fixed, enabled, approved_by, proposed_by, proposal_id, reason)
-                VALUES (:id, :c, :n, :next, :main, :backup, :bps, :fixed, :enabled, :by, :maker, :proposal, :reason)"""),
+                                                   cost_fixed, enabled, approved_by, proposed_by, proposal_id, reason, main_contract, backup_contract)
+                VALUES (:id, :c, :n, :next, :main, :backup, :bps, :fixed, :enabled, :by, :maker, :proposal, :reason,:mc,:bc)"""),
                 c, next, approvedBy)
                 .param("id", UUID.randomUUID()).param("maker", proposedBy).param("proposal", proposalId)
                 .param("reason", reason).update();
@@ -111,12 +127,12 @@ public class PaymentRoutes {
     private static JdbcClient.StatementSpec bind(JdbcClient.StatementSpec sql, Change c, int next, String by) {
         return sql.param("c", c.channel()).param("n", c.network()).param("main", c.mainRail())
                 .param("backup", c.backupRail()).param("bps", c.costBps()).param("fixed", c.costFixed())
-                .param("enabled", c.enabled()).param("next", next).param("by", by);
+                .param("enabled", c.enabled()).param("next", next).param("by", by).param("mc",c.mainContract()).param("bc",c.backupContract());
     }
 
     private static Route map(java.sql.ResultSet rs, int i) throws java.sql.SQLException {
         return new Route(rs.getString("channel"), rs.getString("network"), rs.getString("main_rail"),
                 rs.getString("backup_rail"), rs.getInt("cost_bps"), rs.getLong("cost_fixed"), rs.getBoolean("enabled"),
-                rs.getInt("version"), rs.getString("updated_by"), rs.getObject("updated_at", OffsetDateTime.class));
+                rs.getInt("version"), rs.getString("updated_by"), rs.getObject("updated_at", OffsetDateTime.class),rs.getString("main_contract"),rs.getString("backup_contract"));
     }
 }

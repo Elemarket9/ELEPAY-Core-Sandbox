@@ -27,7 +27,7 @@ import org.springframework.transaction.annotation.Transactional;
  * idempotent ledger keys, and refund rail finality listeners.
  */
 @Service
-class CheckoutRefundService {
+class CheckoutRefundService implements com.elepay.common.MoneyControlsReport {
     private final JdbcClient db;
     private final Ledger ledger;
     private final Outbox outbox;
@@ -58,6 +58,19 @@ class CheckoutRefundService {
         this.ops = ops;
         this.customers = customers;
         this.store = store;
+    }
+
+    @Override
+    public String moneyComponentName() {
+        return "CheckoutRefundService";
+    }
+
+    @Override
+    public List<String> missingMoneyControls() {
+        List<String> missing = new ArrayList<>();
+        if (killSwitch == null) missing.add("KillSwitchService");
+        if (transferLimits == null) missing.add("TransferLimits");
+        return missing;
     }
 
     @Transactional
@@ -110,7 +123,10 @@ class CheckoutRefundService {
             }
         }
         List<Leg> legs = CheckoutStore.takeLegs(ledger, c, a, t);
-        legs.add(Leg.credit(toWallet ? CustomerDirectory.available(c.customerId()) : Ledger.REFUNDS_IN_FLIGHT, amount));
+        String refundsInFlight = toWallet
+                ? CustomerDirectory.available(c.customerId())
+                : ledger.openStripedSystem(Ledger.REFUNDS_IN_FLIGHT, "refunds_in_flight", Ledger.GHS, false, id);
+        legs.add(Leg.credit(refundsInFlight, amount));
         var posted = ledger.post(Ledger.Posting.of("refund", ledgerKey, "refund", legs)
                 .relatedTo(c.journalTx()).describedAs(refundRef)
                 .withMetadata(Map.of("checkout", c.reference(), "line", String.valueOf(line))));
@@ -189,9 +205,27 @@ class CheckoutRefundService {
 
     /** The refund reached the customer: the funds kept in refunds_in_flight leave through the rail. */
     private void completeRefund(String rail, UUID railTxId, UUID refundId, CompletingRefund refund) {
+        if (refund.amount() <= 0) {
+            throw ApiException.conflict("invalid_refund_amount", "Refund amount must be positive");
+        }
+        record RefundState(String status, long amount) {}
+        RefundState still = db.sql("SELECT status, amount FROM refund WHERE id = :id")
+                .param("id", refundId)
+                .query((rs, i) -> new RefundState(rs.getString(1), rs.getLong(2)))
+                .optional()
+                .orElseThrow(() -> ApiException.notFound("Refund disappeared under lock"));
+        if (!Objects.equals(still.status(), refund.status()) || still.amount() != refund.amount()) {
+            ops.raise("refund_completion_invariant_failed", "high", "refund:" + refund.reference(),
+                    Map.of("expectedStatus", String.valueOf(refund.status()), "actualStatus", String.valueOf(still.status()),
+                           "expectedAmount", refund.amount(), "actualAmount", still.amount()));
+            throw ApiException.conflict("refund_state_changed",
+                    "Refund state changed under the completion lock; aborting to avoid double movement");
+        }
         String clearing = ledger.openStripedSystem(Ledger.clearing(rail), "clearing", Ledger.GHS, true, refundId);
-        var posted = ledger.post(Ledger.Posting.of("refund-completion", railTxId.toString(), "refund_completion",
-                List.of(Leg.debit(Ledger.REFUNDS_IN_FLIGHT, refund.amount()), Leg.credit(clearing, refund.amount()))));
+        List<Leg> legs = new java.util.ArrayList<>(
+                ledger.debitStripeOrAcrossStripes(Ledger.REFUNDS_IN_FLIGHT, refundId, refund.amount()));
+        legs.add(Leg.credit(clearing, refund.amount()));
+        var posted = ledger.post(Ledger.Posting.of("refund-completion", railTxId.toString(), "refund_completion", legs));
         db.sql("UPDATE refund SET status = 'completed', completion_tx = :tx WHERE id = :id")
                 .param("tx", posted.transactionId()).param("id", refundId).update();
         outbox.publish("refund", refund.reference(), "refund.completed", Map.of(
@@ -314,8 +348,9 @@ class CheckoutRefundService {
             return;
         }
         String clearing = ledger.openStripedSystem(Ledger.clearing(event.rail()), "clearing", Ledger.GHS, true, event.purposeId());
+        String refundsInFlight = ledger.openStripedSystem(Ledger.REFUNDS_IN_FLIGHT, "refunds_in_flight", Ledger.GHS, false, event.purposeId());
         ledger.post(Ledger.Posting.of("refund-return", event.railTxId().toString(), "refund_return",
-                List.of(Leg.debit(clearing, amount), Leg.credit(Ledger.REFUNDS_IN_FLIGHT, amount)))
+                List.of(Leg.debit(clearing, amount), Leg.credit(refundsInFlight, amount)))
                 .describedAs("Returned refund " + reference));
         db.sql("UPDATE refund SET status = 'failed', completion_tx = NULL WHERE id = :id")
                 .param("id", event.purposeId()).update();
@@ -350,7 +385,7 @@ class CheckoutRefundService {
         }
         if (store.refundPaidAfterFailure(row.id())) {
             throw ApiException.conflict("refund_paid_late",
-                    "An earlier attempt of this refund was paid after it had failed; operations must settle it");
+                    "The rail reported a late success for an earlier refund attempt; operations must reconcile it");
         }
         Checkout c = store.load(row.checkoutId(), false);
         UUID newRailTx = store.railRefund(c, row.id(), row.amount());

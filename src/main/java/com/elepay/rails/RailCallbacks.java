@@ -47,6 +47,9 @@ class RailCallbacks {
 
     @PostMapping("/v1/rails/{rail}/callbacks")
     public Map<String, String> callback(@PathVariable String rail, @RequestBody String body, HttpServletRequest request) {
+        if (railRegistry != null && !railRegistry.contains(rail)) {
+            throw ApiException.notFound("Unknown payment rail");
+        }
         Map<String, String> headers = new TreeMap<>();
         for (String name : Collections.list(request.getHeaderNames())) {
             headers.put(name.toLowerCase(Locale.ROOT), request.getHeader(name));

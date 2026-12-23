@@ -83,4 +83,22 @@ class KillSwitchRedisOrderingTest {
         ks.setGlobalFrozen(false, null, "ops");
         verify(values).set(KillSwitchService.REDIS_GLOBAL_KEY, "false");
     }
+
+    @Test
+    void whitespacePaddedLicensedModuleIsStillDetectedAndRedisOutageFailsClosed() {
+        org.assertj.core.api.Assertions.assertThat(KillSwitchService.isLicensedModule(" lending ")).isTrue();
+        org.assertj.core.api.Assertions.assertThat(com.elepay.security.MakerCheckerService.licensedModuleEnabled(
+                "MODULE_ENABLE", java.util.Map.of("module", " lending "))).isEqualTo("lending");
+        org.assertj.core.api.Assertions.assertThat(com.elepay.security.MakerCheckerService.licensedModuleEnabled(
+                "KILL_SWITCH_CHANGE", java.util.Map.of("target", " module ", "frozen", false, "module", " credit "))).isEqualTo("credit");
+
+        KillSwitchService ks = service();
+        org.springframework.test.util.ReflectionTestUtils.setField(ks, "controlsUnreadable", false);
+        when(values.get(KillSwitchService.REDIS_MODULE_PREFIX + "checkout")).thenReturn("true");
+        org.assertj.core.api.Assertions.assertThat(ks.isModuleEnabled(" checkout ")).isTrue();
+        when(values.get(KillSwitchService.REDIS_MODULE_PREFIX + "lending")).thenReturn("true");
+        org.assertj.core.api.Assertions.assertThat(ks.isModuleEnabled(" lending ")).isTrue();
+        when(values.get(KillSwitchService.REDIS_MODULE_PREFIX + "lending")).thenThrow(new RuntimeException("redis down"));
+        org.assertj.core.api.Assertions.assertThat(ks.isModuleEnabled("lending")).isFalse();
+    }
 }

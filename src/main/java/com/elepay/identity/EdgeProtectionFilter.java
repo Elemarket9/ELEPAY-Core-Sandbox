@@ -51,6 +51,7 @@ public class EdgeProtectionFilter extends OncePerRequestFilter {
 
     private final boolean enabled;
     private final long maxBodyBytes;
+    private long kybMaxBodyBytes = 8L * 1024L * 1024L;
     private final int maxUriLength;
     private final TokenBucketRateLimiter perClient;
     private final Semaphore inFlight;
@@ -62,6 +63,11 @@ public class EdgeProtectionFilter extends OncePerRequestFilter {
     private final AbusePenaltyBox penaltyBox;
     @Nullable private final MeterRegistry meters;
     private final String trustedProxies;
+
+    @Autowired(required = false)
+    void setKybMaxBodyBytes(@Value("${elepay.edge.kyb-max-body-bytes:8388608}") long kybMaxBodyBytes) {
+        this.kybMaxBodyBytes = Math.max(0L, kybMaxBodyBytes);
+    }
 
     public EdgeProtectionFilter(boolean enabled,
                                 long maxBodyBytes,
@@ -150,14 +156,15 @@ public class EdgeProtectionFilter extends OncePerRequestFilter {
             return;
         }
 
+        String path = RequestPaths.normalized(request);
+        long bodyLimit = effectiveMaxBodyBytes(request.getMethod(), path);
         long declared = request.getContentLengthLong();
-        if (declared > maxBodyBytes) {
+        if (declared > bodyLimit) {
             penaltyBox.strike(client, 3);
             reject(response, 413, "payload_too_large", "Request body is too large.", 0, "body_too_large");
             return;
         }
 
-        String path = RequestPaths.normalized(request);
         boolean callbackExempt = exemptCallbacksFromShedding && isRailCallback(request.getMethod(), path);
         if (!callbackExempt && !penaltyBox.isExempt(client) && !perClient.tryAcquire("edge:" + client)) {
             penaltyBox.strike(client, 1);
@@ -184,7 +191,7 @@ public class EdgeProtectionFilter extends OncePerRequestFilter {
             }
         }
 
-        CappedRequest capped = new CappedRequest(request, maxBodyBytes);
+        CappedRequest capped = new CappedRequest(request, bodyLimit);
         try {
             chain.doFilter(capped, response);
         } catch (ServletException | IOException | RuntimeException e) {
@@ -207,6 +214,7 @@ public class EdgeProtectionFilter extends OncePerRequestFilter {
         int weight = switch (response.getStatus()) {
             case 401 -> 4;
             case 403 -> 2;
+            case 422 -> callbackExempt ? 2 : 0;
             case 404, 405 -> 1;
             default -> 0;
         };
@@ -214,6 +222,22 @@ public class EdgeProtectionFilter extends OncePerRequestFilter {
             long ban = penaltyBox.strike(client, weight);
             if (ban > 0) count("ban_issued");
         }
+    }
+
+    private static final java.util.regex.Pattern KYB_UPLOAD_PATH =
+            java.util.regex.Pattern.compile("^/v1/merchants/[^/]+/kyb/documents$");
+
+    /** Shared matcher for KYB document uploads (POST /v1/merchants/{id}/kyb/documents). */
+    public static boolean isKybUpload(String method, String path) {
+        return "POST".equalsIgnoreCase(method) && path != null && KYB_UPLOAD_PATH.matcher(path).matches();
+    }
+
+    /** Route-scoped body size limit: allows 5 MB base64 KYB document uploads while capping all other routes at maxBodyBytes. */
+    long effectiveMaxBodyBytes(String method, String path) {
+        if (isKybUpload(method, path)) {
+            return Math.max(maxBodyBytes, kybMaxBodyBytes);
+        }
+        return maxBodyBytes;
     }
 
     /** Signed inbound rail/partner callback routes exempt from general load shedding. */

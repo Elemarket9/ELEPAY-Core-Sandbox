@@ -45,8 +45,9 @@ public class CellRoutingFilter extends OncePerRequestFilter {
             HttpServletResponse response,
             FilterChain filterChain) throws ServletException, IOException {
         try {
-            UUID merchantId = extractMerchantId(request.getRequestURI());
-            String cellId = cellRouter.resolveCell(merchantId);
+            String cellId = cellsEnabled
+                    ? cellRouter.resolveCell(extractMerchantId(request.getRequestURI()))
+                    : DataSourceRouteContext.DEFAULT_CELL_ID;
             if (cellId == null || cellId.isBlank()) {
                 cellId = DataSourceRouteContext.DEFAULT_CELL_ID;
             }

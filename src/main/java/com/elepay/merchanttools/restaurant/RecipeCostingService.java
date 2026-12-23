@@ -200,9 +200,15 @@ public class RecipeCostingService {
 
         Recipe recipe = recipeOpt.get();
         List<RecipeIngredient> ingredients = listRecipeIngredients(recipe.id());
+        // The ingredient list makes yieldQuantity portions, as in calculateRecipeCost: one portion uses
+        // quantityRequired / yield (restaurant audit 2026-12-20).
+        BigDecimal yield = recipe.yieldQuantity() != null && recipe.yieldQuantity().compareTo(BigDecimal.ZERO) > 0
+                ? recipe.yieldQuantity()
+                : BigDecimal.ONE;
 
         for (RecipeIngredient ing : ingredients) {
-            BigDecimal totalIngredientQty = ing.quantityRequired().multiply(dishQuantity);
+            BigDecimal totalIngredientQty = ing.quantityRequired().multiply(dishQuantity)
+                    .divide(yield, 4, RoundingMode.HALF_UP);
             stockService.deductStock(
                     warehouseId,
                     ing.ingredientVariantId(),

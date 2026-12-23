@@ -16,7 +16,6 @@ import org.springframework.transaction.annotation.Transactional;
 public class PosNfcPaymentService {
 
     private static final Pattern MASKED_PAN_PATTERN = Pattern.compile("^\\d{6}\\*{4,9}\\d{4}$");
-    private static final String GHS_NUMERIC_CURRENCY = "0936";
 
     private final JdbcClient db;
     private final MerchantToolAccess access;
@@ -27,6 +26,21 @@ public class PosNfcPaymentService {
     private final EmvTlvParser emvTlvParser;
     private final PosCheckoutGateway checkoutGateway;
     private final PaymentCustody custody;
+    private volatile String defaultCurrency = "GHS";
+    private volatile String numericCurrency = "0936";
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setCurrencyConfig(
+            @org.springframework.beans.factory.annotation.Value("${elepay.currency.default:GHS}") String currency,
+            @org.springframework.beans.factory.annotation.Value("${elepay.currency.numeric:0936}") String numeric) {
+        if (currency != null && !currency.isBlank()) {
+            this.defaultCurrency = currency.strip().toUpperCase(Locale.ROOT);
+        }
+        if (numeric != null && !numeric.isBlank()) {
+            String digits = numeric.strip();
+            this.numericCurrency = digits.length() == 3 ? "0" + digits : digits;
+        }
+    }
 
     public PosNfcPaymentService(
             JdbcClient db,
@@ -117,6 +131,7 @@ public class PosNfcPaymentService {
                 .orElseThrow(() -> ApiException.notFound("Order not found"));
         PosOrderService.PosOrder lockedOrder = orderService.getOrder(order.id())
                 .orElseThrow(() -> ApiException.notFound("Order not found"));
+        CardReaderGuard.requireNoWaitingSale(db, order.id());
 
         PosTerminalService.PosTerminal terminal = terminalService.getTerminal(req.terminalId())
                 .orElseThrow(() -> ApiException.notFound("Terminal not found"));
@@ -140,6 +155,11 @@ public class PosNfcPaymentService {
         }
         if (req.amountPesewas() > remaining) {
             throw ApiException.badRequest("amount_exceeds_balance", "NFC tap amount exceeds remaining order balance");
+        }
+        // A tap is not tied to a share, so with a split plan the paid shares would never add up and the bill would
+        // stay part-paid for good.
+        if (orderService.splitCount(lockedOrder.id()) > 0) {
+            throw ApiException.badRequest("split_key_required", "Order has active split bills; pay each share by its splitKey");
         }
 
         long openLinkedAmount = db.sql("""
@@ -172,17 +192,18 @@ public class PosNfcPaymentService {
         }
 
         String currency = (req.currency() == null || req.currency().isBlank())
-                ? "GHS"
+                ? defaultCurrency
                 : req.currency().trim().toUpperCase(Locale.ROOT);
-        if (!"GHS".equals(currency)) {
-            throw ApiException.badRequest("unsupported_currency", "Only GHS (0936) is supported for POS NFC tap");
+        if (!defaultCurrency.equals(currency)) {
+            throw ApiException.badRequest("unsupported_currency",
+                    "Only " + defaultCurrency + " (" + numericCurrency + ") is supported for POS NFC tap");
         }
 
         // 1. Strict EMV BER-TLV decode + PCI redaction gate (rejects raw PAN/Track2/PIN)
         EmvTlvParser.ParsedEmvPayload emv = emvTlvParser.parseStrictlyRedacted(req.emvTlvHex());
-        if (!GHS_NUMERIC_CURRENCY.equals(emv.currencyNumeric())) {
+        if (!numericCurrency.equals(emv.currencyNumeric())) {
             throw ApiException.badRequest("emv_currency_mismatch",
-                    "EMV currency tag 5F2A must be 0936 (GHS)");
+                    "EMV currency tag 5F2A must be " + numericCurrency + " (" + defaultCurrency + ")");
         }
         if (emv.amountMinorUnits() != req.amountPesewas()) {
             throw ApiException.badRequest("emv_amount_mismatch",

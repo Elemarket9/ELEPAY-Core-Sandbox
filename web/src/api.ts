@@ -1,4 +1,4 @@
-import { getToken } from "./auth";
+import { DEV_KEY, getToken, NATIVE_KEY, USER_KEY } from "./auth";
 import { config, resolveApiUrl } from "./config";
 
 export class ApiError extends Error {
@@ -108,9 +108,9 @@ async function request<T>(path: string, options: CallOptions, check?: string): P
   if (!response.ok) {
     if (response.status === 401 && !options.anonymous && !options.preserveAuthOn401) {
       try {
-        sessionStorage.removeItem("elepay.nativeToken");
-        sessionStorage.removeItem("elepay.authUser");
-        sessionStorage.removeItem("elepay.devToken");
+        sessionStorage.removeItem(NATIVE_KEY);
+        sessionStorage.removeItem(USER_KEY);
+        sessionStorage.removeItem(DEV_KEY);
       } catch {
         // ignore storage errors
       }

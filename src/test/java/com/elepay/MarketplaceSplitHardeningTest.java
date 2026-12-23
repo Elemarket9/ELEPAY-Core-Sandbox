@@ -64,6 +64,8 @@ class MarketplaceSplitHardeningTest {
         Mockito.when(mockPos.listOrderItems(orderId)).thenReturn(items);
 
         var split = new RestaurantSplitBillService(mockPos).splitBySeat(orderId);
+        assertThat(split.seatBills().get(0).allocatedDiscountPesewas()).isEqualTo(1_200L);
+        assertThat(split.seatBills().get(1).allocatedDiscountPesewas()).isEqualTo(800L);
         long sumSeatBills = split.seatBills().stream()
                 .mapToLong(RestaurantSplitBillService.SeatBill::totalDuePesewas)
                 .sum();

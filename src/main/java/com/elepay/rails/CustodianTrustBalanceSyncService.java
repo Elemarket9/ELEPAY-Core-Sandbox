@@ -65,7 +65,8 @@ public class CustodianTrustBalanceSyncService {
         backstop.recordReconciledBalance(
                 snapshot.availableBalancePesewas(),
                 snapshot.bankStatementReference(),
-                effectiveActor
+                effectiveActor,
+                snapshot.asOf() == null ? null : snapshot.asOf().atOffset(java.time.ZoneOffset.UTC)
         );
         CustodianBankBackstopService.CustodianSafeguardReport report = backstop.verifyTrustSafeguarding(Ledger.GHS);
 

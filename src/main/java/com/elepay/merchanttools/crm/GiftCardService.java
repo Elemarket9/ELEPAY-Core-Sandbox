@@ -42,10 +42,18 @@ public class GiftCardService {
 
     private final JdbcClient db;
     private final SecretCodeHasher codeHasher;
+    private volatile String defaultCurrency = "GHS";
 
     public GiftCardService(JdbcClient db, SecretCodeHasher codeHasher) {
         this.db = db;
         this.codeHasher = java.util.Objects.requireNonNull(codeHasher, "codeHasher");
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setDefaultCurrency(@org.springframework.beans.factory.annotation.Value("${elepay.currency.default:GHS}") String currency) {
+        if (currency != null && !currency.isBlank()) {
+            this.defaultCurrency = currency.strip().toUpperCase(java.util.Locale.ROOT);
+        }
     }
 
     public record GiftCardSummary(
@@ -86,7 +94,7 @@ public class GiftCardService {
 
         UUID id = UUID.randomUUID();
         String pinHash = codeHasher.hash(PIN_PURPOSE, binding(merchantId, cardCode), rawPin);
-        String curr = currency != null ? currency : "GHS";
+        String curr = currency != null ? currency : defaultCurrency;
 
         db.sql("""
             INSERT INTO crm_gift_card
@@ -121,7 +129,7 @@ public class GiftCardService {
                 rs.getObject("expires_at", OffsetDateTime.class),
                 rs.getInt("pin_failed_attempts"),
                 rs.getObject("pin_locked_until", OffsetDateTime.class)
-        }).single();
+        }).optional().orElseThrow(() -> com.elepay.common.ApiException.notFound("Gift card not found"));
 
         UUID cardId = (UUID) card[0];
         String expectedHash = (String) card[1];

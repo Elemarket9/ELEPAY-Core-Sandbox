@@ -1,6 +1,8 @@
 package com.elepay.merchanttools.inventory;
 
 import com.elepay.common.ApiException;
+import com.elepay.common.Idempotency;
+import com.elepay.common.IdempotencyKeyPolicy;
 import com.elepay.merchanttools.MerchantToolAccess;
 import static com.elepay.merchanttools.MerchantToolAccess.Resource.*;
 import java.math.BigDecimal;
@@ -9,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
@@ -21,6 +24,8 @@ public class InventoryController {
     private final BatchTrackingService batchService;
     private final StockTransferService transferService;
     private final PurchaseOrderService poService;
+    private final Idempotency idempotency;
+    private final IdempotencyKeyPolicy keyPolicy;
 
     public InventoryController(
             MerchantToolAccess access,
@@ -29,7 +34,9 @@ public class InventoryController {
             StockService stockService,
             BatchTrackingService batchService,
             StockTransferService transferService,
-            PurchaseOrderService poService
+            PurchaseOrderService poService,
+            Idempotency idempotency,
+            IdempotencyKeyPolicy keyPolicy
     ) {
         this.access = access;
         this.warehouseService = warehouseService;
@@ -38,6 +45,8 @@ public class InventoryController {
         this.batchService = batchService;
         this.transferService = transferService;
         this.poService = poService;
+        this.idempotency = idempotency;
+        this.keyPolicy = keyPolicy;
     }
 
     // Warehouse endpoints
@@ -68,10 +77,16 @@ public class InventoryController {
     public record CreateProductRequest(UUID merchantId, UUID categoryId, String name, String description, String brand) {}
 
     @PostMapping("/products")
-    public ProductCatalogService.Product createProduct(@RequestBody CreateProductRequest req) {
+    @Transactional
+    public ProductCatalogService.Product createProduct(@RequestBody CreateProductRequest req,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key) {
         access.manage(req.merchantId());
         if (req.categoryId() != null) access.belongs(req.merchantId(), CATEGORY, req.categoryId());
-        return catalogService.createProduct(req.merchantId(), req.categoryId(), req.name(), req.description(), req.brand());
+        java.util.function.Supplier<ProductCatalogService.Product> create = () -> catalogService.createProduct(
+                req.merchantId(), req.categoryId(), req.name(), req.description(), req.brand());
+        // A keyed retry after a lost response returns the product already created instead of a duplicate.
+        return key == null ? create.get() : idempotency.execute(
+                "product-create:" + req.merchantId(), key, req, ProductCatalogService.Product.class, create);
     }
 
     public record CreateVariantRequest(
@@ -81,14 +96,17 @@ public class InventoryController {
     ) {}
 
     @PostMapping("/variants")
-    public ProductCatalogService.Variant createVariant(@RequestBody CreateVariantRequest req) {
+    @Transactional
+    public ProductCatalogService.Variant createVariant(@RequestBody CreateVariantRequest req,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key) {
         access.manage(req.merchantId());
         access.belongs(req.merchantId(), PRODUCT, req.productId());
-        return catalogService.createVariant(
+        java.util.function.Supplier<ProductCatalogService.Variant> create = () -> catalogService.createVariant(
                 req.merchantId(), req.productId(), req.sku(), req.barcode(),
                 req.variantName(), req.attributesJson(), req.costPricePesewas(),
-                req.retailPricePesewas(), req.trackInventory()
-        );
+                req.retailPricePesewas(), req.trackInventory());
+        return key == null ? create.get() : idempotency.execute(
+                "variant-create:" + req.merchantId(), key, req, ProductCatalogService.Variant.class, create);
     }
 
     @GetMapping("/categories/merchant/{merchantId}")
@@ -143,13 +161,19 @@ public class InventoryController {
     ) {}
 
     @PostMapping("/stock/adjust")
-    public StockService.Stock adjustStock(@RequestBody StockAdjustmentRequest req) {
+    @Transactional
+    public StockService.Stock adjustStock(@RequestBody StockAdjustmentRequest req,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key) {
         UUID merchant = access.manage(WAREHOUSE, req.warehouseId());
         access.belongs(merchant, VARIANT, req.variantId());
-        return stockService.adjustStock(
+        java.util.function.Supplier<StockService.Stock> apply = () -> stockService.adjustStock(
                 req.warehouseId(), req.variantId(), req.quantityChange(),
-                req.movementType(), req.referenceId(), req.notes()
-        );
+                req.movementType(), req.referenceId(), req.notes());
+        // Older integrations may omit the header for now (see IdempotencyKeyPolicy). A keyed adjustment and its
+        // stock movement commit together.
+        key = keyPolicy.check(key, "stock-adjustment", merchant);
+        return key == null ? apply.get() : idempotency.execute(
+                "stock-adjustment:" + merchant, key, req, StockService.Stock.class, apply);
     }
 
     @GetMapping("/stock/alerts/{merchantId}")

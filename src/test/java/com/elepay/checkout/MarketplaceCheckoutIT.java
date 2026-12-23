@@ -20,6 +20,7 @@ class MarketplaceCheckoutIT extends PostgresTestBase {
     @Autowired Ledger ledger;
     @Autowired JdbcClient db;
     @Autowired SimulatedRail simulated;
+    @Autowired org.springframework.context.ApplicationEventPublisher events;
 
     TestApi api;
     String ops, mpOwner, aOwner, bOwner, dOwner, customerToken;
@@ -197,7 +198,9 @@ class MarketplaceCheckoutIT extends PostgresTestBase {
         assertThat(ledger.integrity().ok()).isTrue();
 
         // Each merchant sees only its own settlements; refunds and settlement changes are audited.
-        assertThat(api.call("GET", "/v1/merchants/" + merchantA + "/settlements", aOwner, null, null).body()).hasSize(1);
+        var settlements = api.call("GET", "/v1/merchants/" + merchantA + "/settlements", aOwner, null, null).body();
+        assertThat(settlements).hasSize(1);
+        assertThat(settlements.get(0).get("currency").asString()).isEqualTo("GHS");
         assertThat(api.call("GET", "/v1/merchants/" + merchantA + "/settlements", bOwner, null, null).status()).isEqualTo(404);
         assertThat(db.sql("SELECT count(*) FROM audit_log WHERE action = 'refund.created' AND subject = :s")
                 .param("s", "checkout:" + reference).query(Long.class).single()).isEqualTo(1);
@@ -306,6 +309,58 @@ class MarketplaceCheckoutIT extends PostgresTestBase {
                 .body().get("status").asString()).isEqualTo("paid");
         assertThat(bal("merchant", merchantA, "pending")).isGreaterThan(pendingA);
         assertThat(api.call("POST", recheck, ops, null, null).status()).isEqualTo(409);
+    }
+
+    @Test
+    void aCheckoutHeldForAnAmountMismatchCannotBeResetUntilTheRailIsRechecked() {
+        String reference = createThreeWayCheckout();
+        api.call("POST", "/v1/public/checkouts/" + reference + "/pay", null, UUID.randomUUID().toString(),
+                Map.of("method", "momo", "phone", "0245550003", "network", "mtn"));
+        String railRef = db.sql("""
+                SELECT t.reference FROM rail_transaction t JOIN payment_attempt p ON p.rail_tx = t.id
+                JOIN checkout c ON c.id = p.checkout_id WHERE c.reference = :r""").param("r", reference)
+                .query(String.class).single();
+        assertThat(callbackOutcome(railRef, "succeeded", 1L)).isEqualTo("held:mismatch");
+
+        var reset = api.call("POST", "/v1/merchants/" + marketplace + "/checkouts/" + reference + "/reset-payment", mpOwner, null, null);
+        assertThat(reset.status()).as(String.valueOf(reset.body())).isEqualTo(409);
+        assertThat(reset.body().get("code").asString()).isEqualTo("rail_in_flight");
+
+        simulated.settle(railRef, true);
+        var settled = api.call("POST", "/v1/ops/rails/" + railRef + "/recheck", ops, null, null);
+        assertThat(settled.body().get("status").asString()).isEqualTo("succeeded");
+        assertThat(api.call("GET", "/v1/public/checkouts/" + reference + "/status", null, null, null)
+                .body().get("status").asString()).isEqualTo("paid");
+    }
+
+    @Test
+    void aLateChargeConfirmedOnAnAlreadyPaidCheckoutIsHeldForRefundNotLost() {
+        String reference = createThreeWayCheckout();
+        api.call("POST", "/v1/public/checkouts/" + reference + "/pay", null, UUID.randomUUID().toString(),
+                Map.of("method", "momo", "phone", "0245550003", "network", "mtn"));
+        var row = db.sql("""
+                SELECT t.id, t.reference, p.id FROM rail_transaction t JOIN payment_attempt p ON p.rail_tx = t.id
+                JOIN checkout c ON c.id = p.checkout_id WHERE c.reference = :r""").param("r", reference)
+                .query((rs, n) -> new Object[]{rs.getObject(1, UUID.class), rs.getString(2), rs.getObject(3, UUID.class)}).single();
+        // The first attempt is given up on (as a reset would), and the customer then pays by wallet.
+        db.sql("UPDATE payment_attempt SET status = 'failed' WHERE id = :id").param("id", row[2]).update();
+        db.sql("UPDATE checkout SET status = 'open' WHERE reference = :r").param("r", reference).update();
+        api.call("POST", "/v1/wallet/topups", customerToken, "fund-late-" + customer,
+                Map.of("amount", 20000, "method", "momo", "phone", "0245550005", "network", "mtn"));
+        api.call("POST", "/v1/ops/rails/recover", ops, null, null);
+        var paid = api.call("POST", "/v1/checkouts/" + reference + "/pay/wallet", customerToken, UUID.randomUUID().toString(), null);
+        assertThat(paid.body().get("status").asString()).as(String.valueOf(paid.body())).isEqualTo("paid");
+        long suspenseBefore = ledger.balance(Ledger.SUSPENSE);
+
+        // Now the first charge is confirmed after all.
+        events.publishEvent(new com.elepay.rails.RailEvents.Succeeded((UUID) row[0], "sandbox", "charge", "checkout",
+                (UUID) row[2], 15000L, 0L));
+
+        assertThat(ledger.balance(Ledger.SUSPENSE) - suspenseBefore).isEqualTo(15000L);
+        assertThat(db.sql("SELECT count(*) FROM ops_item WHERE kind = 'checkout_double_payment' AND subject = :s")
+                .param("s", "checkout:" + reference).query(Long.class).single()).isEqualTo(1);
+        assertThat(db.sql("SELECT status FROM payment_attempt WHERE id = :id").param("id", row[2])
+                .query(String.class).single()).isEqualTo("failed");
     }
 
     @Test

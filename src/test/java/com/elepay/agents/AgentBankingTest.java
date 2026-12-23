@@ -38,6 +38,9 @@ public class AgentBankingTest extends PostgresTestBase {
     @Autowired
     private Ledger ledger;
 
+    @Autowired
+    private org.springframework.jdbc.core.simple.JdbcClient db;
+
     @Test
     @DisplayName("Domain 11: Authorized Agent Banking Platform - Onboarding, Float, Cash-In, Cash-Out, Commissions, Daily Payout, Portal")
     void testAgentBankingPlatform() {
@@ -51,7 +54,10 @@ public class AgentBankingTest extends PostgresTestBase {
                 uniquePhone, "Shop 4, Kasoa High Street", "Kasoa", "Central Region",
                 5.5342, -0.4219, "4321", "TIER_2"
         );
-        var agent = onboardingService.registerAgent(reg);
+        var registered = onboardingService.registerAgent(reg);
+        assertThat(registered.status()).as("new agents wait for verification").isEqualTo("PENDING_VERIFICATION");
+        db.sql("UPDATE agent_profile SET status = 'ACTIVE' WHERE id = ?").param(registered.id()).update();
+        var agent = onboardingService.getAgentById(registered.id()).orElseThrow();
         assertThat(agent.status()).isEqualTo("ACTIVE");
         assertThat(agent.agentCode()).startsWith("AGT-");
         assertThat(agent.kycTier()).isEqualTo("TIER_2");

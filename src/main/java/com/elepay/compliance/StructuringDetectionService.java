@@ -44,11 +44,31 @@ public class StructuringDetectionService {
     private final int minTxnCount;                // Minimum 3 transactions
 
     private com.elepay.common.SettingValues liveSettings;
+    private AlertPrioritizationService alertPrioritization;
+    private tools.jackson.databind.ObjectMapper json = new tools.jackson.databind.ObjectMapper();
+    private volatile String defaultCurrency = "GHS";
 
     /** Business thresholds are console settings (maker-checker), not environment variables. */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setPlatformSettings(com.elepay.common.PlatformSettings platformSettings) {
         this.liveSettings = platformSettings;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setDefaultCurrency(@org.springframework.beans.factory.annotation.Value("${elepay.currency.default:GHS}") String currency) {
+        if (currency != null && !currency.isBlank()) {
+            this.defaultCurrency = currency.strip().toUpperCase(java.util.Locale.ROOT);
+        }
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setAlertPrioritizationService(AlertPrioritizationService alertPrioritization) {
+        this.alertPrioritization = alertPrioritization;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setObjectMapper(tools.jackson.databind.ObjectMapper json) {
+        if (json != null) this.json = json;
     }
 
     private Duration rollingWindow() {
@@ -101,21 +121,23 @@ public class StructuringDetectionService {
     public StructuringAlert evaluateCustomerTransactions(UUID customerId, List<TransactionRecord> transactions,
                                                          String subjectType) {
         Objects.requireNonNull(customerId, "customerId cannot be null");
-        if (transactions == null || transactions.size() < minTxnCount()) {
+        int minCount = Math.max(2, minTxnCount());
+        if (transactions == null || transactions.size() < minCount) {
             return null;
         }
 
         Instant now = Instant.now();
         Instant windowStart = now.minus(rollingWindow());
 
-        // Filter transactions in rolling window for currency GHS
+        String cur = defaultCurrency;
+        // Filter transactions in rolling window for configured monitoring currency
         List<TransactionRecord> windowTxns = transactions.stream()
                 .filter(t -> t.customerId().equals(customerId))
                 .filter(t -> t.timestamp().isAfter(windowStart))
-                .filter(t -> "GHS".equalsIgnoreCase(t.currency()))
+                .filter(t -> cur.equalsIgnoreCase(t.currency()))
                 .toList();
 
-        if (windowTxns.size() < minTxnCount()) {
+        if (windowTxns.size() < minCount) {
             return null;
         }
 
@@ -134,7 +156,7 @@ public class StructuringDetectionService {
         }
 
         // Smurfing Pattern 1: Multiple individual transactions clustered just below the threshold
-        boolean patternJustBelowThreshold = subThresholdCount >= 2;
+        boolean patternJustBelowThreshold = subThresholdCount >= minCount;
         // Smurfing Pattern 2: Aggregate volume exceeds CTR reporting threshold while each individual tx < threshold
         boolean patternAggregateExceeded = totalPesewas >= reportingThresholdPesewas()
                 && windowTxns.stream().allMatch(t -> t.amountPesewas() < reportingThresholdPesewas());
@@ -173,20 +195,30 @@ public class StructuringDetectionService {
 
         if (db != null) {
             // No catch: a structuring case that was not stored must not look as if it was.
-            {
-                String evidence = String.format("{\"threshold\":%d,\"total\":%d,\"txnCount\":%d,\"txns\":%s}",
-                        reportingThresholdPesewas(), totalPesewas, windowTxns.size(), matchedTxnIds.toString());
-                db.sql("""
-                    INSERT INTO compliance_case
-                    (id, case_number, case_type, customer_id, subject_type, priority, priority_score, exposure_amount_pesewas, confidence_score, triggered_rule, status, evidence_payload, created_at, updated_at)
-                    VALUES (?, ?, 'STRUCTURING', ?, ?, 'HIGH', 75.0, ?, ?, 'SMURFING_ROLLING_WINDOW', 'OPEN', ?, now(), now())
-                    """)
-                    .params(caseId, caseNumber, customerId, subjectType == null ? "customer" : subjectType,
-                            totalPesewas, confidence, evidence)
-                    .update();
-            }
+            String evidence = serializeEvidence(reportingThresholdPesewas(), totalPesewas, windowTxns.size(), matchedTxnIds);
+            AlertPrioritizationService prioritizer = alertPrioritization != null
+                    ? alertPrioritization : new AlertPrioritizationService(null);
+            var breakdown = prioritizer.calculateScore("HIGH", totalPesewas, confidence, now);
+            db.sql("""
+                INSERT INTO compliance_case
+                (id, case_number, case_type, customer_id, subject_type, priority, priority_score, exposure_amount_pesewas, confidence_score, triggered_rule, status, evidence_payload, created_at, updated_at)
+                VALUES (?, ?, 'STRUCTURING', ?, ?, ?, ?, ?, ?, 'SMURFING_ROLLING_WINDOW', 'OPEN', ?, now(), now())
+                """)
+                .params(caseId, caseNumber, customerId, subjectType == null ? "customer" : subjectType,
+                        breakdown.calculatedTier().name(), breakdown.totalScore(),
+                        totalPesewas, confidence, evidence)
+                .update();
         }
 
         return alert;
+    }
+
+    String serializeEvidence(long threshold, long total, int txnCount, List<UUID> txnIds) {
+        return json.writeValueAsString(java.util.Map.of(
+                "threshold", threshold,
+                "total", total,
+                "txnCount", txnCount,
+                "txns", txnIds.stream().map(UUID::toString).toList()
+        ));
     }
 }

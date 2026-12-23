@@ -30,5 +30,12 @@ class PqcKeyGeneratorTest {
         assertThat(kem.keyId()).isEqualTo(p.getProperty("KEM_KEY_ID"));
         byte[] sealed = HybridKem.seal(KemSuite.HYBRID_X25519_MLKEM768, kem.publicKeys(), new byte[] {7}, null);
         assertThat(HybridKem.open(CryptoSuites.defaults(), kem, sealed, null)).containsExactly(7);
+
+        assertThat(p.getProperty("ELEPAY_AUTH_TOKEN_ALGORITHM")).isEqualTo("ML-DSA-65");
+        var tokPriv = PqcKeys.privateKey(PqcKeys.Component.MLDSA65, p.getProperty("ELEPAY_AUTH_TOKEN_SIGNING_KEY"));
+        var tokPub = PqcKeys.publicKey(PqcKeys.Component.MLDSA65, p.getProperty("NATIVE_TOKEN_MLDSA65_PUBLIC"));
+        assertThat(PqcKeys.derivePublic(PqcKeys.Component.MLDSA65, tokPriv).getEncoded()).isEqualTo(tokPub.getEncoded());
+        assertThat(PqcKeys.keyId(tokPub.getEncoded())).isEqualTo(p.getProperty("NATIVE_TOKEN_KEY_ID"));
+        assertThat(PqcKeys.fingerprint(tokPub.getEncoded())).isEqualTo(p.getProperty("NATIVE_TOKEN_KEY_FINGERPRINT"));
     }
 }

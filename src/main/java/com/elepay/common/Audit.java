@@ -58,6 +58,15 @@ public class Audit {
 
     @Transactional(propagation = Propagation.REQUIRED)
     public Entry recordEntry(String actor, String action, String subject, Map<String, ?> details) {
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        OffsetDateTime createdAt = OffsetDateTime.ofInstant(now, ZoneOffset.UTC);
+        String rawJson = json.writeValueAsString(details != null ? details : Map.of());
+
+        // Normalize payload through jsonb representation BEFORE acquiring the global chain lock.
+        String canonicalPayload = db.sql("SELECT CAST(:d AS jsonb)::text")
+                .param("d", rawJson).query(String.class).single();
+        String timestampStr = createdAt.toString();
+
         db.sql("SELECT pg_advisory_xact_lock(hashtext('elepay_audit_log_chain'))")
                 .query((rs, i) -> (Object) null)
                 .optional();
@@ -72,15 +81,6 @@ public class Audit {
                 ORDER BY id DESC LIMIT 1""")
                 .query(String.class).optional().orElse(GENESIS_HASH);
 
-        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
-        OffsetDateTime createdAt = OffsetDateTime.ofInstant(now, ZoneOffset.UTC);
-        String rawJson = json.writeValueAsString(details != null ? details : Map.of());
-
-        // Normalize payload through jsonb representation to guarantee exact string match on read
-        String canonicalPayload = db.sql("SELECT CAST(:d AS jsonb)::text")
-                .param("d", rawJson).query(String.class).single();
-
-        String timestampStr = createdAt.toString();
         String entryHash = keys.mac(canonicalV2(prevHash, nextId, action, actor, subject, canonicalPayload, timestampStr));
 
         db.sql("""

@@ -46,6 +46,21 @@ public class FxTreasuryRevaluationService {
         this.ledger = ledger;
     }
 
+    private int currencyExponent(String code) {
+        return jdbc.sql("SELECT exponent FROM currency WHERE code = :c")
+                .param("c", code)
+                .query(Integer.class)
+                .optional()
+                .orElseGet(() -> {
+                    try {
+                        int digits = java.util.Currency.getInstance(code).getDefaultFractionDigits();
+                        return Math.max(0, digits);
+                    } catch (IllegalArgumentException e) {
+                        throw ApiException.badRequest("unknown_currency", "Unsupported currency " + code);
+                    }
+                });
+    }
+
     /**
      * Records a daily mark-to-market position snapshot and calculates unrealized gain/loss against historical cost.
      *
@@ -77,7 +92,13 @@ public class FxTreasuryRevaluationService {
             throw ApiException.badRequest("invalid_rate", "BoG mid rate must be strictly positive");
         }
 
-        long revaluedGhsAmount = Math.multiplyExact(positionBalance, bogMidRateE4) / 10_000L;
+        int srcExp = currencyExponent(currency);
+        int ghsExp = currencyExponent(Ledger.GHS);
+        long revaluedGhsAmount = java.math.BigDecimal.valueOf(positionBalance)
+                .multiply(java.math.BigDecimal.valueOf(bogMidRateE4))
+                .movePointRight(ghsExp - srcExp - 4)
+                .setScale(0, java.math.RoundingMode.HALF_UP)
+                .longValueExact();
         long unrealizedGainLoss = Math.subtractExact(revaluedGhsAmount, historicalCostGhs);
 
         UUID id = UUID.randomUUID();

@@ -1,10 +1,33 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import QRCode from "qrcode";
 import { api, ApiError, newKey } from "../api";
+import { config } from "../config";
 import { formatMoney } from "../money";
 import type { PosOrder, PosOrderItem } from "./posHelpers";
 import { buildTableBill, type TableBill } from "./tableWorkflow";
+import { UssdDialCard, type UssdDial } from "./PosTenderPanel";
+
+/** True only when an async bill/USSD response still belongs to the currently open bill preview. */
+export function isCurrentBillDialRequest(
+  activeSeq: number,
+  requestSeq: number,
+  activeOrderId: string | null,
+  requestOrderId: string,
+): boolean {
+  return activeSeq === requestSeq && activeOrderId === requestOrderId;
+}
+
+/** Disable printing and mark-printed while a pay-by-phone USSD code is still being prepared. */
+export function billPrintActionsDisabled(
+  billDialBusy: boolean,
+  busyId: string | null,
+): { printDisabled: boolean; markPrintedDisabled: boolean } {
+  return {
+    printDisabled: billDialBusy,
+    markPrintedDisabled: busyId !== null || billDialBusy,
+  };
+}
 
 export interface FloorPlan {
   id: string;
@@ -69,6 +92,21 @@ function statusLabel(status: TableStatus): string {
   }
 }
 
+type FloorRead = { state: "loading" | "ready" } | { state: "failed"; message: string };
+
+export function FloorReadStatus({ read, empty, retry }: { read: FloorRead; empty: boolean; retry: () => void }) {
+  if (read.state === "loading") return <p className="muted" role="status">Loading floor plan and tables…</p>;
+  if (read.state === "failed") return <p className="notice error" role="alert">
+    Could not load the floor plan and tables. {read.message}{" "}
+    <button type="button" className="secondary small" onClick={retry}>Retry floor plan</button>
+  </p>;
+  return empty ? <div className="panel" style={{ marginBottom: "1rem" }}>
+    <p className="muted" style={{ margin: 0 }}>
+      No floor plan yet. Add your sections (e.g. Inside, Terrace) and then add your tables below.
+    </p>
+  </div> : null;
+}
+
 export function FloorPlanView({ merchantId, branchId, canManageBranches = false }: FloorPlanViewProps) {
   const [branchChoices,setBranchChoices] = useState<{id:string;name:string;active:boolean}[]>([]);
   const [newTableBranch,setNewTableBranch] = useState("");
@@ -76,9 +114,18 @@ export function FloorPlanView({ merchantId, branchId, canManageBranches = false 
   const [tables, setTables] = useState<DiningTable[]>([]);
   const [billRequests, setBillRequests] = useState<ReadonlySet<string>>(new Set());
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [floorRead, setFloorRead] = useState<FloorRead>({ state: "loading" });
+  const [floorRevision, setFloorRevision] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [billPreview, setBillPreview] = useState<{ table: DiningTable; bill: TableBill } | null>(null);
+  // Dial to pay on the printed bill: offered only when the till may take USSD bill payments.
+  const [billDialOffered, setBillDialOffered] = useState(false);
+  const [billDial, setBillDial] = useState<UssdDial | null>(null);
+  const [billDialError, setBillDialError] = useState<string | null>(null);
+  const [billDialBusy, setBillDialBusy] = useState(false);
+  const billPreviewSeqRef = useRef(0);
+  const activeBillOrderIdRef = useRef<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [dialog, setDialog] = useState<TableActionDialog | null>(null);
   const [selectedTargetId, setSelectedTargetId] = useState<string>("");
@@ -86,12 +133,12 @@ export function FloorPlanView({ merchantId, branchId, canManageBranches = false 
   const [guestCode, setGuestCode] = useState<{ tableId: string; tableNumber: string; url: string; image: string } | null>(null);
 
   async function makeGuestCode(t: DiningTable) {
-    if (!window.confirm(`Make a new QR code for table ${t.tableNumber}? A code you printed before for this table stops working.`)) return;
+    if (!window.confirm(`Make a new QR code for table ${tableLabel(t)}? A code you printed before for this table stops working.`)) return;
     setError(null);
     setBusyId(t.id);
     try {
       const link = await api<{ tableId: string; tableNumber: string; url: string }>(`/v1/restaurant/tables/${t.id}/guest-link`, { method: "POST" });
-      setGuestCode({ ...link, image: await QRCode.toDataURL(link.url, { margin: 2, width: 320 }) });
+      setGuestCode({ ...link, tableNumber: tableLabel(t), image: await QRCode.toDataURL(link.url, { margin: 2, width: 320 }) });
     } catch (e) { setError(errorMessage(e)); } finally { setBusyId(null); }
   }
 
@@ -143,6 +190,7 @@ export function FloorPlanView({ merchantId, branchId, canManageBranches = false 
 
   useEffect(() => {
     let cancelled = false;
+    setFloorRead({ state: "loading" });
     Promise.all([
       api<FloorPlan[]>(`/v1/restaurant/floor-plans/merchant/${merchantId}`),
       api<DiningTable[]>(tablesPath),
@@ -151,16 +199,16 @@ export function FloorPlanView({ merchantId, branchId, canManageBranches = false 
         if (!cancelled) {
           setPlans(p);
           setTables(t);
-          setLoadError(null);
+          setFloorRead({ state: "ready" });
         }
       })
       .catch((err) => {
-        if (!cancelled) setLoadError(errorMessage(err));
+        if (!cancelled) setFloorRead({ state: "failed", message: errorMessage(err) });
       });
     return () => {
       cancelled = true;
     };
-  }, [merchantId, tablesPath]);
+  }, [merchantId, tablesPath, floorRevision]);
 
   // Requests are independent from table status and may arrive from another device.
   useEffect(() => {
@@ -186,7 +234,7 @@ export function FloorPlanView({ merchantId, branchId, canManageBranches = false 
       }
     }
     void refreshBillRequests();
-    const interval = window.setInterval(() => void refreshBillRequests(), 15000);
+    const interval = window.setInterval(() => void refreshBillRequests(), config.floorPlanBillPollIntervalMs);
     return () => {
       active = false;
       window.clearInterval(interval);
@@ -198,6 +246,12 @@ export function FloorPlanView({ merchantId, branchId, canManageBranches = false 
     for (const p of plans) map.set(p.id, p.name);
     return map;
   }, [plans]);
+
+  function tableLabel(t: DiningTable) {
+    if (!canManageBranches) return t.tableNumber;
+    const name = t.branchId ? branchChoices.find(b=>b.id===t.branchId)?.name ?? "Inactive or unknown branch" : "Unassigned";
+    return t.tableNumber + " · " + name;
+  }
 
   const dialogCandidates = useMemo(() => {
     if (!dialog) return [];
@@ -304,20 +358,46 @@ export function FloorPlanView({ merchantId, branchId, canManageBranches = false 
     }
   }
 
+  function clearBillPreview() {
+    billPreviewSeqRef.current += 1;
+    activeBillOrderIdRef.current = null;
+    setBillPreview(null);
+    setBillDial(null);
+    setBillDialError(null);
+    setBillDialBusy(false);
+    setBillDialOffered(false);
+  }
+
   async function previewBill(t: DiningTable) {
     if (!t.currentOrderId || busyId) return;
     setError(null);
     setNotice(null);
-    setBillPreview(null);
+    clearBillPreview();
+    const requestOrderId = t.currentOrderId;
     setBusyId(t.id);
     try {
       const [order, items] = await Promise.all([
-        api<PosOrder>(`/v1/pos/orders/${t.currentOrderId}`),
-        api<PosOrderItem[]>(`/v1/pos/orders/${t.currentOrderId}/items`),
+        api<PosOrder>(`/v1/pos/orders/${requestOrderId}`),
+        api<PosOrderItem[]>(`/v1/pos/orders/${requestOrderId}/items`),
       ]);
       const bill = buildTableBill(order, items);
       if (!bill) { setError("This table has no unpaid bill to print."); return; }
+      const seq = billPreviewSeqRef.current + 1;
+      billPreviewSeqRef.current = seq;
+      activeBillOrderIdRef.current = bill.orderId;
       setBillPreview({ table: t, bill });
+      setBillDial(null);
+      setBillDialError(null);
+      setBillDialBusy(false);
+      api<{ ussdBillPayments?: boolean; elepayPayments?: boolean }>("/v1/pos/tenders/available")
+        .then((tenders) => {
+          if (!isCurrentBillDialRequest(billPreviewSeqRef.current, seq, activeBillOrderIdRef.current, bill.orderId)) return;
+          setBillDialOffered(tenders.elepayPayments === true && tenders.ussdBillPayments === true);
+        })
+        .catch(() => {
+          if (!isCurrentBillDialRequest(billPreviewSeqRef.current, seq, activeBillOrderIdRef.current, bill.orderId)) return;
+          setBillDialOffered(false);
+        });
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -325,8 +405,33 @@ export function FloorPlanView({ merchantId, branchId, canManageBranches = false 
     }
   }
 
+  async function addBillDial() {
+    if (!billPreview || billDialBusy) return;
+    const seq = billPreviewSeqRef.current;
+    const orderId = billPreview.bill.orderId;
+    setBillDialBusy(true);
+    setBillDialError(null);
+    try {
+      const result = await api<{ ussd?: UssdDial }>(`/v1/pos/orders/${orderId}/digital-checkout/ussd`,
+        { method: "POST" });
+      if (!isCurrentBillDialRequest(billPreviewSeqRef.current, seq, activeBillOrderIdRef.current, orderId)) return;
+      if (!result.ussd) throw new Error("Pay by phone is not available for this bill.");
+      setBillDial(result.ussd);
+    } catch (err) {
+      if (!isCurrentBillDialRequest(billPreviewSeqRef.current, seq, activeBillOrderIdRef.current, orderId)) return;
+      const code = err instanceof ApiError ? err.code : undefined;
+      setBillDialError(code === "split_key_required"
+        ? "This bill is split. Give each guest their own pay-by-phone code from the till."
+        : errorMessage(err));
+    } finally {
+      if (isCurrentBillDialRequest(billPreviewSeqRef.current, seq, activeBillOrderIdRef.current, orderId)) {
+        setBillDialBusy(false);
+      }
+    }
+  }
+
   async function markBillPrinted() {
-    if (!billPreview || busyId) return;
+    if (!billPreview || busyId || billDialBusy) return;
     const { table: t, bill } = billPreview;
     setError(null);
     setBusyId(t.id);
@@ -334,10 +439,10 @@ export function FloorPlanView({ merchantId, branchId, canManageBranches = false 
       await api(`/v1/restaurant/tables/${t.id}/print-bill?expectedOrderId=${encodeURIComponent(bill.orderId)}`,
         { method: "POST" });
       setNotice(`Bill marked printed for ${t.tableNumber}.`);
-      setBillPreview(null);
+      clearBillPreview();
       await reloadTables();
     } catch (err) {
-      setBillPreview(null);
+      clearBillPreview();
       setError(errorMessage(err));
     } finally {
       setBusyId(null);
@@ -394,7 +499,7 @@ export function FloorPlanView({ merchantId, branchId, canManageBranches = false 
         <div className="modal-backdrop" id="table-bill-preview">
           <section className="modal-content" role="dialog" aria-modal="true" aria-labelledby="table-bill-title">
             <div className="table-bill-paper">
-              <h2 id="table-bill-title">Table bill · {billPreview.table.tableNumber}</h2>
+              <h2 id="table-bill-title">Table bill · {tableLabel(billPreview.table)}</h2>
               <p>Order {billPreview.bill.orderNumber} · Unpaid bill, not a receipt</p>
               <table className="grid">
                 <thead><tr><th>Item</th><th>Quantity</th><th className="num">Amount</th></tr></thead>
@@ -411,13 +516,23 @@ export function FloorPlanView({ merchantId, branchId, canManageBranches = false 
                 {billPreview.bill.paidPesewas > 0 && <><dt>Already paid</dt><dd>{formatMoney(billPreview.bill.paidPesewas)}</dd></>}
                 <dt><strong>Balance due</strong></dt><dd><strong>{formatMoney(billPreview.bill.balancePesewas)}</strong></dd>
               </dl>
+              {billDial && <UssdDialCard dial={billDial} compact />}
             </div>
             <div className="table-bill-actions">
               <p className="small muted">Open your browser’s print dialog. Mark it printed only after it comes out.</p>
+              {billDialOffered && !billDial && (
+                <p className="small">
+                  <button type="button" className="link" disabled={billDialBusy} onClick={() => void addBillDial()}>
+                    {billDialBusy ? "Preparing pay-by-phone code…" : "Add a pay-by-phone code"}
+                  </button>{" "}
+                  <span className="muted">so guests can pay from the bill with any phone. Adding items afterwards needs the code cancelled first.</span>
+                </p>
+              )}
+              {billDialError && <p className="notice error small">{billDialError}</p>}
               <div className="flex-row">
-                <button type="button" autoFocus onClick={() => window.print()}>Print bill</button>
-                <button type="button" className="secondary" disabled={busyId !== null} onClick={() => void markBillPrinted()}>Mark printed</button>
-                <button type="button" className="secondary" onClick={() => setBillPreview(null)}>Close</button>
+                <button type="button" autoFocus disabled={billPrintActionsDisabled(billDialBusy, busyId).printDisabled} onClick={() => window.print()}>Print bill</button>
+                <button type="button" className="secondary" disabled={billPrintActionsDisabled(billDialBusy, busyId).markPrintedDisabled} onClick={() => void markBillPrinted()}>Mark printed</button>
+                <button type="button" className="secondary" onClick={clearBillPreview}>Close</button>
               </div>
             </div>
           </section>
@@ -447,13 +562,10 @@ export function FloorPlanView({ merchantId, branchId, canManageBranches = false 
         </div>
       )}
 
-      {plans.length === 0 && (
-        <div className="panel" style={{ marginBottom: "1rem" }}>
-          <p className="muted" style={{ margin: 0 }}>
-            No floor plan yet. Add your sections (e.g. Inside, Terrace) and then add your tables below.
-          </p>
-        </div>
-      )}
+      <FloorReadStatus read={floorRead} empty={plans.length === 0} retry={() => {
+        setFloorRead({ state: "loading" });
+        setFloorRevision((n) => n + 1);
+      }} />
 
       {plans.map((p) => {
         const mine = tables.filter((t) => t.sectionId === p.id);
@@ -481,7 +593,7 @@ export function FloorPlanView({ merchantId, branchId, canManageBranches = false 
                   return (
                     <div key={t.id} className={`dining-table ${t.status.toLowerCase()}`}>
                       <div className="flex-between">
-                        <strong style={{ fontSize: "1rem" }}>{t.tableNumber}</strong>
+                        <strong style={{ fontSize: "1rem" }}>{tableLabel(t)}</strong>
                         <span className={`tag ${statusTagClass(t.status)}`}>{statusLabel(t.status)}</span>
                       </div>
                       {t.status === "OCCUPIED" && t.currentOrderId && billRequests.has(t.currentOrderId) && (
@@ -489,7 +601,7 @@ export function FloorPlanView({ merchantId, branchId, canManageBranches = false 
                       )}
                       <span className="small muted">{t.capacity} seats</span>
                       {canManageBranches && branchChoices.length>0 && <label>Branch
-                        <select aria-label={`Branch for ${t.tableNumber}`} value={t.branchId??""}
+                        <select aria-label={`Branch for ${tableLabel(t)}`} value={t.branchId??""}
                           disabled={!!busyId||!!t.currentOrderId} onChange={e=>void assignBranch(t,e.target.value)}>
                           <option value="" disabled>Select branch</option>
                           {t.branchId&&!branchChoices.some(b=>b.id===t.branchId)&&<option value={t.branchId}>Inactive branch</option>}
@@ -505,7 +617,7 @@ export function FloorPlanView({ merchantId, branchId, canManageBranches = false 
                         value={t.status}
                         disabled={isBusy}
                         onChange={(e) => void setStatus(t, e.target.value as TableStatus)}
-                        aria-label={`Status of ${t.tableNumber}`}
+                        aria-label={`Status of ${tableLabel(t)}`}
                       >
                         <option value="AVAILABLE">Available</option>
                         <option value="OCCUPIED">Occupied</option>
@@ -611,7 +723,7 @@ export function FloorPlanView({ merchantId, branchId, canManageBranches = false 
                   >
                     {dialogCandidates.map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.tableNumber} ({sectionNames.get(c.sectionId) ?? "Floor"} · {c.capacity} seats · {statusLabel(c.status)})
+                        {tableLabel(c)} ({sectionNames.get(c.sectionId) ?? "Floor"} · {c.capacity} seats · {statusLabel(c.status)})
                       </option>
                     ))}
                   </select>

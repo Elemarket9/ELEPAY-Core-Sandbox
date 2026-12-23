@@ -98,7 +98,7 @@ grp = grp["id"] if isinstance(grp, dict) else str(uuid.uuid4())
 term = ok(req("POST", "/v1/pos/terminals/register", A, {"merchantId": mA, "serialNumber": f"SN{S}", "model": "T2", "connectionType": "WIFI"}), "term")["id"]
 ok(req("POST", "/v1/pos/cashiers/register", A, {"merchantId": mA, "name": "Kofi", "pin": "4826", "badgeNumber": f"B{S}"}), "cashier")
 cashier = ok(req("POST", "/v1/pos/cashiers/auth", A, {"merchantId": mA, "badgeNumber": f"B{S}", "pin": "4826"}), "auth")["id"]
-shift = ok(req("POST", "/v1/pos/shifts/open", A, {"terminalId": term, "cashierId": cashier, "merchantId": mA, "openingBalancePesewas": 0}), "shift")["id"]
+shift = ok(req("POST", "/v1/pos/shifts/open", A, {"terminalId": term, "cashierId": cashier, "merchantId": mA, "openingBalancePesewas": 0, "cashierPin": "4826"}), "shift")["id"]
 cart = ok(req("POST", "/v1/pos/carts/hold", A, {"terminalId": term, "cashierId": cashier, "merchantId": mA, "customerName": "x", "cartPayloadJson": "{}", "totalPesewas": 0}), "cart")
 cart = cart["id"] if isinstance(cart, dict) and "id" in cart else str(uuid.uuid4())
 item = {"variantId": var, "itemName": "Jollof", "quantity": 1, "unitPricePesewas": 5000, "discountPesewas": 0, "taxPesewas": 0, "course": "MAIN"}

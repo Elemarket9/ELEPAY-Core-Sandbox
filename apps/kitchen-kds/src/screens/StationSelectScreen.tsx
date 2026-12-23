@@ -107,9 +107,17 @@ export function StationSelectScreen({ client, device, onSelect, onUnpair }: Prop
             }
           >
             <Text style={styles.stationBtnText}>{s.name}</Text>
-            <Text style={styles.stationMeta}>{s.output}</Text>
+            <Text style={styles.stationMeta}>
+              {s.output === "BOTH" ? "Screen & Printer" : s.output === "PRINTER" ? "Printer" : "Screen"}
+            </Text>
           </Pressable>
         ))}
+
+        {!loading && !error && stations.length === 0 && (
+          <Text style={styles.emptyStationsHint}>
+            No individual stations configured yet. Start with All orders (Expo / Pass), or create stations like Grill or Bar in Restaurant Manager → Kitchen Setup.
+          </Text>
+        )}
 
         <Pressable style={styles.unpairBtn} onPress={onUnpair}>
           <Text style={styles.unpairText}>Unpair this device</Text>
@@ -178,6 +186,7 @@ const styles = StyleSheet.create({
   },
   stationBtnText: { color: "#fff", fontSize: 16, fontWeight: "700" },
   stationMeta: { color: colors.kdsMuted, fontSize: 12, fontWeight: "600" },
+  emptyStationsHint: { color: colors.kdsMuted, fontSize: 13, lineHeight: 19, marginTop: 4, marginBottom: 4 },
   unpairBtn: { marginTop: spacing.md, alignItems: "center", padding: 8 },
   unpairText: { color: colors.gold, fontSize: 13, fontWeight: "700" },
 });

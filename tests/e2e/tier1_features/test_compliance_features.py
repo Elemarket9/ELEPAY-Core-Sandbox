@@ -28,7 +28,7 @@ class TestComplianceFeatures(OpaqueTestCase):
             expected_status=200,
         )
         self.assertEqual(lookup.body.get("status"), "verified")
-        self.assertEqual(lookup.body.get("verifiedName"), "Ama Mensah")
+        self.assertEqual(lookup.body.get("verifiedName"), "Ama M***")
         self.assertIsNotNone(lookup.body.get("confirmationId"))
         self.assertIsNotNone(lookup.body.get("expiresAt"))
 

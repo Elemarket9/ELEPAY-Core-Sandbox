@@ -67,7 +67,29 @@ public class ZeroTrustTransportCheck {
         p.addAll(databaseProblems(env));
         p.addAll(redisProblems(env));
         p.addAll(custodianProblems(env));
+        p.addAll(postQuantumTransportProblems(env));
         p.addAll(nativeTokenProblems(env, Instant.now()));
+        return p;
+    }
+
+    static List<String> postQuantumTransportProblems(Environment env) {
+        List<String> p = new ArrayList<>();
+        String provider = env.getProperty("elepay.crypto.tls.provider", "hybrid-pq").trim();
+        if (!"hybrid-pq".equalsIgnoreCase(provider)) {
+            p.add("elepay.crypto.tls.provider must be hybrid-pq in production (refusing classical-only TLS downgrade '"
+                    + provider + "')");
+        }
+        String namedGroups = env.getProperty("elepay.crypto.tls.named-groups",
+                com.elepay.security.pqc.CryptoSuites.DEFAULT_TLS_NAMED_GROUPS).trim();
+        try {
+            new com.elepay.security.pqc.CryptoSuites(
+                    com.elepay.security.pqc.CryptoSuites.DEFAULT_SIGNATURE_SUITE,
+                    com.elepay.security.pqc.CryptoSuites.DEFAULT_KEM_SUITE,
+                    namedGroups,
+                    "");
+        } catch (IllegalStateException e) {
+            p.add("elepay.crypto.tls.named-groups is invalid for post-quantum TLS: " + e.getMessage());
+        }
         return p;
     }
 
@@ -134,11 +156,20 @@ public class ZeroTrustTransportCheck {
 
     static List<String> liveDatabaseTlsProblems(DataSource ds) {
         try {
-            Boolean ssl = JdbcClient.create(ds)
-                    .sql("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
-                    .query(Boolean.class).optional().orElse(Boolean.FALSE);
-            return Boolean.TRUE.equals(ssl) ? List.of()
-                    : List.of("The database connection is not encrypted (pg_stat_ssl.ssl = false); refusing to start");
+            record SslStatus(boolean ssl, String version) {}
+            var status = JdbcClient.create(ds)
+                    .sql("SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
+                    .query((rs, i) -> new SslStatus(rs.getBoolean(1), rs.getString(2)))
+                    .optional().orElse(new SslStatus(false, null));
+            if (!status.ssl()) {
+                return List.of("The database connection is not encrypted (pg_stat_ssl.ssl = false); refusing to start");
+            }
+            String version = status.version() == null ? "" : status.version().trim();
+            if (!version.isEmpty() && !version.equals("TLSv1.2") && !version.equals("TLSv1.3")) {
+                return List.of("The database connection negotiated insecure TLS version '" + version
+                        + "' (requires TLSv1.2 or TLSv1.3); refusing to start");
+            }
+            return List.of();
         } catch (RuntimeException e) {
             return List.of("Could not verify the database connection is encrypted (" + e.getClass().getSimpleName()
                     + "); refusing to start");
@@ -183,6 +214,17 @@ public class ZeroTrustTransportCheck {
     static List<String> nativeTokenProblems(Environment env, Instant now) {
         List<String> p = new ArrayList<>();
         String n = "elepay.auth.native-token.";
+        String alg = env.getProperty(n + "algorithm", Es256TokenSignerFactory.ALGORITHM).trim();
+        if (alg.isEmpty()) {
+            alg = Es256TokenSignerFactory.ALGORITHM;
+        }
+        if (!JwksService.SUPPORTED_ALGORITHMS.contains(alg)) {
+            p.add(n + "algorithm must be one of " + JwksService.SUPPORTED_ALGORITHMS + ", got '" + alg + "'");
+        }
+        String prevAlg = env.getProperty(n + "previous-algorithm", "").trim();
+        if (!prevAlg.isEmpty() && !JwksService.SUPPORTED_ALGORITHMS.contains(prevAlg)) {
+            p.add(n + "previous-algorithm must be one of " + JwksService.SUPPORTED_ALGORITHMS + ", got '" + prevAlg + "'");
+        }
         String inline = env.getProperty(n + "signing-key", "");
         String path = env.getProperty(n + "signing-key-path", "");
         if (inline.isBlank() && path.isBlank()) {

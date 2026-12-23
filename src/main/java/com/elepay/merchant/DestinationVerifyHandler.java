@@ -22,11 +22,15 @@ class DestinationVerifyHandler implements ApprovedActionHandler {
     @Override
     public void execute(MakerCheckerService.Proposal proposal) {
         UUID merchant = UUID.fromString(String.valueOf(proposal.payload().get("merchantId")));
+        if (!merchant.equals(proposal.merchantId())) {
+            throw com.elepay.common.ApiException.conflict("proposal_merchant_mismatch",
+                    "This verification names a different merchant from the one approved");
+        }
         UUID destination = UUID.fromString(String.valueOf(proposal.payload().get("destinationId")));
         db.sql("""
                 UPDATE settlement_destination SET verification = 'verified', verified_by = :by,
                        verified_name = coalesce(verified_name, account_name),
-                       oob_verification_status = 'confirmed', updated_at = now()
+                       updated_at = now()
                 WHERE id = :d AND owner_type = 'merchant' AND owner_id = :m AND status = 'active'""")
                 .param("by", "ops:" + proposal.reviewedBy()).param("d", destination).param("m", merchant).update();
     }

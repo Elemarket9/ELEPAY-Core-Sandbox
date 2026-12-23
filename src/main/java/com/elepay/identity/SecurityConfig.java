@@ -42,6 +42,13 @@ import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandl
 @Configuration
 class SecurityConfig {
 
+    static final String[] PUBLIC_GET_PATHS = {
+            "/", "/index.html", "/assets/**", "/pay/**", "/table/**", "/receipt/**", "/favicon.svg",
+            "/merchant", "/merchant/**", "/restaurant-manager", "/restaurant-manager/apply",
+            "/ops", "/ops/**", "/help", "/login", "/app", "/app/**", "/developer", "/developer/**",
+            "/kitchen", "/kitchen/**", "/kitchen-sw.js", "/kitchen.webmanifest"
+    };
+
     @Bean
     FilterRegistrationBean<EdgeProtectionFilter> edgeProtectionFilterRegistration(EdgeProtectionFilter filter) {
         var reg = new FilterRegistrationBean<>(filter);
@@ -203,13 +210,11 @@ class SecurityConfig {
                             .requestMatchers(HttpMethod.POST,
                                     "/v1/auth/register", "/v1/auth/login", "/v1/auth/verify", "/v1/auth/verify-security-key",
                                     "/v1/auth/resend", "/v1/auth/forgot-password", "/v1/auth/reset-password").permitAll()
-                            .requestMatchers(HttpMethod.GET, "/v3/api-docs", "/v3/api-docs/**").permitAll()
+                            .requestMatchers(HttpMethod.GET, "/v3/api-docs", "/v3/api-docs/**").hasAnyRole("ops", "ops_admin", "technical_ops", "main_admin")
                             .requestMatchers(HttpMethod.POST, "/v1/rails/*/callbacks/**").permitAll()
                             .requestMatchers(HttpMethod.POST, "/v1/fx/partners/*/callbacks", "/v1/fx/partners/*/inbound").permitAll()
                             .requestMatchers(HttpMethod.POST, "/v1/ussd/**").permitAll()
-                            .requestMatchers(HttpMethod.GET, "/", "/index.html", "/assets/**", "/pay/**", "/favicon.svg",
-                                    "/merchant", "/merchant/**", "/ops", "/ops/**", "/help", "/app", "/app/**", "/developer", "/developer/**",
-                                    "/kitchen", "/kitchen/**", "/kitchen-sw.js", "/kitchen.webmanifest").permitAll()
+                            .requestMatchers(HttpMethod.GET, PUBLIC_GET_PATHS).permitAll()
                             // Auditors look and never change: refused here so no endpoint has to remember it.
                             .requestMatchers(SecurityConfig::isAuditorWrite).denyAll()
                             .anyRequest().authenticated();

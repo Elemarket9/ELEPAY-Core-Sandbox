@@ -1,8 +1,15 @@
+import { CatalogReadStatus, catalogReadState } from "./CatalogReadStatus";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { matchesCustomerSearch } from "./customerSearch";
 import { api, ApiError, newKey } from "./api";
 import { config } from "./config";
 import { useApiQuery } from "./useApiQuery";
 import { InvoicePreview } from "./InvoicePreview";
+import { confirmedConversion, definiteConversionError, quoteConversionNotice, type QuoteConversion } from "./quoteConversion";
+import {
+  clearPendingInvoicePayment, invoicePaymentNotRecorded, invoicePaymentStorageKey, readPendingInvoicePayment,
+  type InvoicePaymentMethod, type PendingInvoicePayment,
+} from "./invoicePaymentRetry";
 import { formatMoney, parseMoney } from "./money";
 import {
   buildPosOrderPayload,
@@ -11,6 +18,7 @@ import {
   DiningTable as PosDiningTable,
   formatKdsStatusLabel,
   HeldCart,
+  MAX_TAX_PERCENT,
   isFeatureNotEnabled,
   KdsTicketSummary,
   ORDER_TYPES,
@@ -22,6 +30,7 @@ import {
   PosReceipt,
   PosShift,
   PosTerminal,
+  taxPercentToBps,
 } from "./pos/posHelpers";
 import { PosTerminalBar } from "./pos/PosTerminalBar";
 import { canParkKitchenTableOrder, tableCashBlockReason } from "./pos/tableWorkflow";
@@ -80,7 +89,7 @@ export interface CatalogRow {
   trackInventory: boolean; onHand: number; reorderPoint: number;
 }
 interface Category { id: string; name: string }
-interface Warehouse { id: string; code: string; name: string }
+interface Warehouse { id: string; code: string; name: string; isActive: boolean }
 /** A paid till sale whose stock was not taken off (see StockService.UnrecordedSale). */
 export interface UnrecordedSale { orderId: string; problem: string; branchId: string | null; itemsJson: string; createdAt: string }
 
@@ -106,107 +115,208 @@ function itemLabel(r: CatalogRow) {
   return r.variantName && r.variantName !== "Standard" ? `${r.productName} (${r.variantName})` : r.productName;
 }
 
-/** The merchant's stock location; created once as "Main store" if the merchant has none yet. */
-async function mainWarehouse(merchantId: string): Promise<Warehouse> {
-  const list = await api<Warehouse[]>(`/v1/inventory/warehouses/merchant/${merchantId}`);
-  if (list.length) return list[0];
+/** One active location can be selected automatically; multiple locations need an explicit choice. */
+export function stockLocation(warehouses: Warehouse[] | null, selected: string): string | null {
+  const active = warehouses?.filter((w) => w.isActive) ?? [];
+  if (selected) return active.find((w) => w.id === selected)?.id ?? null;
+  return active.length === 1 ? active[0].id : null;
+}
+
+function StockLocationField({ warehouses, value, onChange, disabled }: {
+  warehouses: Warehouse[]; value: string; onChange: (id: string) => void; disabled: boolean;
+}) {
+  return <label>Stock location<select value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)} required>
+    <option value="">Choose where to update stock</option>
+    {warehouses.filter((w) => w.isActive).map((w) => <option key={w.id} value={w.id}>{w.name} ({w.code})</option>)}
+  </select></label>;
+}
+
+async function createFirstWarehouse(merchantId: string): Promise<Warehouse> {
   return api<Warehouse>("/v1/inventory/warehouses", { body: { merchantId, code: "MAIN", name: "Main store", address: null } });
+}
+
+/**
+ * One "Add product" attempt. Each step keeps its own retry key, and finished steps keep their result, so a retry
+ * after a lost response finishes the product without a second product, variant or opening stock movement.
+ */
+export interface NewProductDraft {
+  sku: string;
+  productKey: string; variantKey: string; stockKey: string;
+  categoryId?: string | null; productId?: string; variantId?: string; stockDone?: boolean; done?: boolean;
+  /** Steps sent without a clear answer; their inputs must not change before the retry. */
+  pending: { product?: boolean; variant?: boolean; stock?: boolean };
+}
+
+export function newProductDraft(makeKey: () => string): NewProductDraft {
+  return { sku: `SKU-${makeKey().slice(0, 8).toUpperCase()}`, productKey: makeKey(), variantKey: makeKey(),
+    stockKey: makeKey(), pending: {} };
+}
+
+/** True when a write may have been saved even though no success response arrived. */
+function uncertainWrite(err: unknown): boolean {
+  return !(err instanceof ApiError) || err.status === 408 || err.status >= 500
+    || err.code === "invalid_response" || err.code === "idempotency_in_progress";
+}
+
+/** Which "Add product" inputs are fixed by steps that were saved or may have been saved. */
+export function lockedProductFields(draft: NewProductDraft | null) {
+  const product = !!draft && (!!draft.productId || !!draft.pending.product);
+  const variant = !!draft && (!!draft.variantId || !!draft.pending.variant);
+  const stock = !!draft && (!!draft.stockDone || !!draft.pending.stock);
+  return { product, variant, stock, started: product || variant || stock };
 }
 
 export function InventoryAndStock({ merchantId }: { merchantId: string }) {
   const [rows, reload, loadError, loading] = useLoad<CatalogRow[]>(`/v1/inventory/catalog/merchant/${merchantId}`, []);
   const [categories, reloadCategories] = useLoad<Category[]>(`/v1/inventory/categories/merchant/${merchantId}`, []);
+  const warehouses = useApiQuery<Warehouse[]>(`/v1/inventory/warehouses/merchant/${merchantId}`);
+  const [openingWarehouseId, setOpeningWarehouseId] = useState("");
+  const [adjustWarehouseId, setAdjustWarehouseId] = useState("");
+  const openingLocation = stockLocation(warehouses.data, openingWarehouseId);
+  const adjustmentLocation = stockLocation(warehouses.data, adjustWarehouseId);
+  const firstLocation = warehouses.data?.length === 0;
   const [unrecorded] = useLoad<UnrecordedSale[]>(`/v1/inventory/stock/unrecorded-sales/${merchantId}`, []);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [adding, setAdding] = useState(false);
   const [form, setForm] = useState({ name: "", category: "", sku: "", barcode: "", cost: "", price: "", stock: "", reorder: "" });
-  const [adjust, setAdjust] = useState<{ row: CatalogRow; qty: string; reason: "RECEIVED" | "DAMAGED" | "LOST" | "ADJUSTMENT" } | null>(null);
+  const [adjust, setAdjust] = useState<{ row: CatalogRow; qty: string; key: string; reason: "RECEIVED" | "DAMAGED" | "LOST" | "ADJUSTMENT" } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [adjustmentUnconfirmed, setAdjustmentUnconfirmed] = useState(false);
+  const [productDraft, setProductDraft] = useState<NewProductDraft | null>(null);
+  const locked = lockedProductFields(productDraft);
 
   const shown = rows.filter((r) => `${itemLabel(r)} ${r.sku} ${r.barcode ?? ""} ${r.categoryName ?? ""}`.toLowerCase().includes(search.toLowerCase()));
+  const catalogState = catalogReadState(loading, loadError, rows.length, shown.length);
   const low = rows.filter((r) => r.trackInventory && Number(r.onHand) <= Number(r.reorderPoint));
 
   async function addProduct(e: React.FormEvent) {
-    e.preventDefault(); setError(null); setNotice(null);
+    e.preventDefault(); if (busy || adjustmentUnconfirmed) return; setError(null); setNotice(null);
+    if (!openingLocation && !firstLocation) { setError("Choose an active stock location"); return; }
     const price = money(form.price), cost = form.cost ? money(form.cost) : 0;
     const stock = form.stock ? Number(form.stock) : 0, reorder = form.reorder ? Number(form.reorder) : 0;
     if (!price) { setError("Enter a selling price like 25.00"); return; }
     if (cost === null) { setError("Enter a cost price like 12.50, or leave it empty"); return; }
     if (!Number.isFinite(stock) || stock < 0 || !Number.isFinite(reorder) || reorder < 0) { setError("Stock and reorder level must be zero or more"); return; }
+    // Copy the draft so each finished step is kept even if a later step fails.
+    const draft: NewProductDraft = productDraft ? { ...productDraft, pending: { ...productDraft.pending } } : newProductDraft(newKey);
+    const keep = () => setProductDraft({ ...draft, pending: { ...draft.pending } });
+    let step: "product" | "variant" | "stock" | null = null;
     setBusy(true);
     try {
-      let categoryId: string | null = null;
-      const catName = form.category.trim();
-      if (catName) {
-        const existing = categories.find((c) => c.name.toLowerCase() === catName.toLowerCase());
-        categoryId = existing ? existing.id : (await api<Category>("/v1/inventory/categories", { body: { merchantId, name: catName } })).id;
+      const warehouseId = openingLocation ?? (await createFirstWarehouse(merchantId)).id;
+      if (firstLocation) warehouses.reload();
+      if (draft.categoryId === undefined) {
+        const catName = form.category.trim();
+        const existing = catName ? categories.find((c) => c.name.toLowerCase() === catName.toLowerCase()) : undefined;
+        draft.categoryId = !catName ? null : existing ? existing.id
+          : (await api<Category>("/v1/inventory/categories", { body: { merchantId, name: catName } })).id;
       }
-      const product = await api<{ id: string }>("/v1/inventory/products", { body: { merchantId, categoryId, name: form.name.trim(), description: null, brand: null } });
-      const sku = form.sku.trim() || `SKU-${newKey().slice(0, 8).toUpperCase()}`;
-      const variant = await api<{ id: string }>("/v1/inventory/variants", { body: { merchantId, productId: product.id, sku,
-        barcode: form.barcode.trim() || null, variantName: "Standard", attributesJson: "{}", costPricePesewas: cost, retailPricePesewas: price, trackInventory: true } });
-      const wh = await mainWarehouse(merchantId);
-      if (stock > 0) await api("/v1/inventory/stock/adjust", { body: { warehouseId: wh.id, variantId: variant.id, quantityChange: stock,
-        movementType: "RECEIVED", referenceId: null, notes: "Opening stock" } });
-      await api("/v1/inventory/stock/reorder-point", { body: { warehouseId: wh.id, variantId: variant.id, reorderPoint: reorder } });
+      if (!draft.productId) {
+        step = "product"; draft.pending.product = true;
+        draft.productId = (await api<{ id: string }>("/v1/inventory/products", { body: { merchantId, categoryId: draft.categoryId,
+          name: form.name.trim(), description: null, brand: null }, idempotencyKey: draft.productKey })).id;
+        draft.pending.product = false;
+      }
+      if (!draft.variantId) {
+        step = "variant"; draft.pending.variant = true;
+        draft.variantId = (await api<{ id: string }>("/v1/inventory/variants", { body: { merchantId, productId: draft.productId,
+          sku: form.sku.trim() || draft.sku, barcode: form.barcode.trim() || null, variantName: "Standard", attributesJson: "{}",
+          costPricePesewas: cost, retailPricePesewas: price, trackInventory: true }, idempotencyKey: draft.variantKey })).id;
+        draft.pending.variant = false;
+      }
+      if (stock > 0 && !draft.stockDone) {
+        step = "stock"; draft.pending.stock = true;
+        await api("/v1/inventory/stock/adjust", { body: { warehouseId, variantId: draft.variantId, quantityChange: stock,
+          movementType: "RECEIVED", referenceId: null, notes: "Opening stock" }, idempotencyKey: draft.stockKey });
+        draft.stockDone = true; draft.pending.stock = false;
+      }
+      step = null;
+      // Setting a reorder level replaces the value, so repeating it is harmless.
+      await api("/v1/inventory/stock/reorder-point", { body: { warehouseId, variantId: draft.variantId, reorderPoint: reorder } });
+      setProductDraft(null);
       setForm({ name: "", category: "", sku: "", barcode: "", cost: "", price: "", stock: "", reorder: "" });
       setAdding(false); setNotice(`${form.name.trim()} added.`);
       await Promise.all([reload(), reloadCategories()]);
-    } catch (err) { setError(message(err)); } finally { setBusy(false); }
+    } catch (err) {
+      if (firstLocation) warehouses.reload();
+      // A refused step was not saved: its inputs can change and it can be sent again.
+      if (step && !uncertainWrite(err)) draft.pending[step] = false;
+      const started = lockedProductFields(draft).started;
+      if (started) keep(); else setProductDraft(null);
+      setError(started
+        ? `${message(err)} Parts of ${form.name.trim()} are saved. Fix anything still editable and retry to finish this product, rather than adding it again.`
+        : message(err));
+    } finally { setBusy(false); }
   }
 
   async function saveAdjustment(e: React.FormEvent) {
-    e.preventDefault(); if (!adjust) return; setError(null);
+    e.preventDefault(); if (!adjust || busy || !adjustmentLocation) return; setError(null); setNotice(null);
     const qty = Number(adjust.qty);
     if (!Number.isFinite(qty) || qty <= 0) { setError("Enter a quantity greater than zero"); return; }
     const change = adjust.reason === "RECEIVED" ? qty : -qty;
     setBusy(true);
     try {
-      const wh = await mainWarehouse(merchantId);
-      await api("/v1/inventory/stock/adjust", { body: { warehouseId: wh.id, variantId: adjust.row.variantId,
-        quantityChange: change, movementType: adjust.reason, referenceId: null, notes: null } });
+      await api("/v1/inventory/stock/adjust", { body: { warehouseId: adjustmentLocation, variantId: adjust.row.variantId,
+        quantityChange: change, movementType: adjust.reason, referenceId: null, notes: null },
+        idempotencyKey: adjust.key });
+      setAdjustmentUnconfirmed(false);
       setNotice(`Stock updated for ${itemLabel(adjust.row)}.`); setAdjust(null); await reload();
-    } catch (err) { setError(message(err)); } finally { setBusy(false); }
+    } catch (err) {
+      const uncertain = !(err instanceof ApiError) || err.status === 408 || err.status >= 500
+        || err.code === "invalid_response" || err.code === "idempotency_in_progress";
+      if (uncertain || adjustmentUnconfirmed) {
+        setAdjustmentUnconfirmed(true);
+        setError("Couldn't confirm this stock update. Retry this same update; don't enter it again as a new one.");
+      } else {
+        setError(message(err));
+      }
+    } finally { setBusy(false); }
   }
 
   return (
     <div>
       <div className="flex-between">
         <h3>Inventory &amp; stock</h3>
-        <button onClick={() => { setAdding(!adding); setError(null); }}>{adding ? "Close" : "Add product"}</button>
+        <button disabled={busy || adjustmentUnconfirmed || locked.started} onClick={() => { setAdding(!adding); setProductDraft(null); setOpeningWarehouseId(""); setError(null); }}>{adding ? "Close" : "Add product"}</button>
       </div>
-      {loadError && <p className="error">{loadError}</p>}
       {error && <p className="error">{error}</p>}
       {notice && <p className="notice ok">{notice}</p>}
+      {(adding || adjust) && warehouses.loading && <p role="status">Loading stock locations…</p>}
+      {(adding || adjust) && warehouses.error && <p className="error" role="alert">Stock locations unavailable. <button type="button" className="small secondary" onClick={warehouses.reload}>Retry</button></p>}
+      {(adding || adjust) && warehouses.data && !warehouses.data.some((w) => w.isActive) && (!firstLocation || !adding) &&
+        <p className="notice warn">No active stock location is available.</p>}
       {unrecorded.length > 0 && (
         <div className="notice warn" role="alert">
           <p>{unrecorded.length === 1 ? "1 paid sale" : `${unrecorded.length} paid sales`} did not reduce your stock. Check these items and use Update stock to correct them.</p>
           <ul>{unrecorded.slice(0, 10).map((u) => <li key={`${u.orderId}-${u.problem}-${u.createdAt}`}>{unrecordedSaleLine(u)}</li>)}</ul>
         </div>
       )}
-      {low.length > 0 && <p className="notice warn">Running low: {low.map((r) => `${itemLabel(r)} (${Number(r.onHand)} left)`).join(", ")}</p>}
+      {!loadError && !loading && low.length > 0 && <p className="notice warn">Running low: {low.map((r) => `${itemLabel(r)} (${Number(r.onHand)} left)`).join(", ")}</p>}
       {adding && (
         <form className="panel" onSubmit={addProduct}>
           <div className="grid-2">
-            <label>Product name<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} required maxLength={128} /></label>
-            <label>Category<input list="inv-categories" value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} placeholder="e.g. Drinks" /></label>
-            <label>Selling price ({config.defaultCurrencySymbol})<input inputMode="decimal" value={form.price} onChange={(e) => setForm({ ...form, price: e.target.value })} required /></label>
-            <label>Cost price ({config.defaultCurrencySymbol})<input inputMode="decimal" value={form.cost} onChange={(e) => setForm({ ...form, cost: e.target.value })} /></label>
-            <label>Opening stock<input inputMode="decimal" value={form.stock} onChange={(e) => setForm({ ...form, stock: e.target.value })} placeholder="0" /></label>
+            <label>Product name<input value={form.name} disabled={busy || locked.product} onChange={(e) => setForm({ ...form, name: e.target.value })} required maxLength={128} /></label>
+            <label>Category<input list="inv-categories" value={form.category} disabled={busy || locked.product} onChange={(e) => setForm({ ...form, category: e.target.value })} placeholder="e.g. Drinks" /></label>
+            <label>Selling price ({config.defaultCurrencySymbol})<input inputMode="decimal" value={form.price} disabled={busy || locked.variant} onChange={(e) => setForm({ ...form, price: e.target.value })} required /></label>
+            <label>Cost price ({config.defaultCurrencySymbol})<input inputMode="decimal" value={form.cost} disabled={busy || locked.variant} onChange={(e) => setForm({ ...form, cost: e.target.value })} /></label>
+            <label>Opening stock<input inputMode="decimal" value={form.stock} disabled={busy || locked.stock} onChange={(e) => setForm({ ...form, stock: e.target.value })} placeholder="0" /></label>
             <label>Warn me when stock is at or below<input inputMode="decimal" value={form.reorder} onChange={(e) => setForm({ ...form, reorder: e.target.value })} placeholder="0" /></label>
-            <label>SKU (optional)<input value={form.sku} onChange={(e) => setForm({ ...form, sku: e.target.value })} maxLength={64} /></label>
-            <label>Barcode (optional)<input value={form.barcode} onChange={(e) => setForm({ ...form, barcode: e.target.value })} maxLength={64} /></label>
+            <label>SKU (optional)<input value={form.sku} disabled={busy || locked.variant} onChange={(e) => setForm({ ...form, sku: e.target.value })} maxLength={64} /></label>
+            <label>Barcode (optional)<input value={form.barcode} disabled={busy || locked.variant} onChange={(e) => setForm({ ...form, barcode: e.target.value })} maxLength={64} /></label>
           </div>
           <datalist id="inv-categories">{categories.map((c) => <option key={c.id} value={c.name} />)}</datalist>
-          <button type="submit" disabled={busy}>{busy ? "Saving…" : "Save product"}</button>
+          {firstLocation && <p className="muted">Opening stock will start in your new Main store.</p>}
+          {warehouses.data && !firstLocation && <StockLocationField warehouses={warehouses.data} value={openingLocation ?? ""}
+            onChange={setOpeningWarehouseId} disabled={busy || locked.stock} />}
+          <button type="submit" disabled={busy || adjustmentUnconfirmed || (!openingLocation && !firstLocation)}>{busy ? "Saving…" : locked.started ? "Finish saving product" : "Save product"}</button>
         </form>
       )}
       <input placeholder="Search by name, SKU, barcode or category" value={search} onChange={(e) => setSearch(e.target.value)} style={{ margin: ".8rem 0" }} />
-      {loading ? <p className="muted">Loading…</p> : rows.length === 0 ? <p className="muted">No products yet. Add your first product to start tracking stock and selling at the register.</p> : (
+      {catalogState !== "ready" ? <CatalogReadStatus state={catalogState} onRetry={() => void reload()} /> : (
         <table className="grid">
-          <thead><tr><th>Product</th><th>Category</th><th>SKU</th><th>Price</th><th>Cost</th><th>In stock</th><th /></tr></thead>
+          <thead><tr><th>Product</th><th>Category</th><th>SKU</th><th>Price</th><th>Cost</th><th>Available across locations</th><th /></tr></thead>
           <tbody>
             {shown.map((r) => (
               <tr key={r.variantId}>
@@ -216,7 +326,7 @@ export function InventoryAndStock({ merchantId }: { merchantId: string }) {
                 <td>{formatMoney(r.retailPricePesewas)}</td>
                 <td className="small">{formatMoney(r.costPricePesewas)}</td>
                 <td>{Number(r.onHand)}{r.trackInventory && Number(r.onHand) <= Number(r.reorderPoint) && <span className="tag warn" style={{ marginLeft: ".4rem" }}>low</span>}</td>
-                <td><button className="secondary small" onClick={() => setAdjust({ row: r, qty: "", reason: "RECEIVED" })}>Update stock</button></td>
+                <td><button className="secondary small" disabled={busy || adjustmentUnconfirmed} onClick={() => { setAdjustWarehouseId(""); setAdjust({ row: r, qty: "", key: newKey(), reason: "RECEIVED" }); }}>Update stock</button></td>
               </tr>
             ))}
           </tbody>
@@ -224,18 +334,20 @@ export function InventoryAndStock({ merchantId }: { merchantId: string }) {
       )}
       {adjust && (
         <form className="panel" onSubmit={saveAdjustment} style={{ marginTop: "1rem" }}>
-          <h4>Update stock: {itemLabel(adjust.row)} (now {Number(adjust.row.onHand)})</h4>
+          <h4>Update stock: {itemLabel(adjust.row)}</h4>
+          {warehouses.data && <StockLocationField warehouses={warehouses.data} value={adjustmentLocation ?? ""}
+            onChange={setAdjustWarehouseId} disabled={busy || adjustmentUnconfirmed} />}
           <label>What happened
-            <select value={adjust.reason} onChange={(e) => setAdjust({ ...adjust, reason: e.target.value as typeof adjust.reason })}>
+            <select value={adjust.reason} disabled={busy || adjustmentUnconfirmed} onChange={(e) => setAdjust({ ...adjust, reason: e.target.value as typeof adjust.reason })}>
               <option value="RECEIVED">Received new stock (adds)</option>
               <option value="DAMAGED">Damaged (removes)</option>
               <option value="LOST">Lost or stolen (removes)</option>
               <option value="ADJUSTMENT">Count correction (removes)</option>
             </select>
           </label>
-          <label>Quantity<input inputMode="decimal" value={adjust.qty} onChange={(e) => setAdjust({ ...adjust, qty: e.target.value })} required /></label>
-          <button type="submit" disabled={busy}>Save</button>
-          <button type="button" className="secondary" onClick={() => setAdjust(null)}>Cancel</button>
+          <label>Quantity<input inputMode="decimal" value={adjust.qty} disabled={busy || adjustmentUnconfirmed} onChange={(e) => setAdjust({ ...adjust, qty: e.target.value })} required /></label>
+          <button type="submit" disabled={busy || !adjustmentLocation}>{adjustmentUnconfirmed ? "Retry stock update" : "Save"}</button>
+          <button type="button" className="secondary" disabled={busy || adjustmentUnconfirmed} onClick={() => setAdjust(null)}>Cancel</button>
         </form>
       )}
     </div>
@@ -248,7 +360,6 @@ const TAX_KEY = (merchantId: string) => `elepay.pos.taxPercent.${merchantId}`;
 
 export function PosRegister({ merchant }: { merchant: MerchantRef }) {
   const [catalog, reloadCatalog, loadError] = useLoad<CatalogRow[]>(`/v1/inventory/catalog/merchant/${merchant.id}`, []);
-  const [tables, reloadTables] = useLoad<PosDiningTable[]>(`/v1/restaurant/tables/merchant/${merchant.id}`, []);
   const [moduleDisabled, setModuleDisabled] = useState(false);
   const disablePos = useCallback(() => setModuleDisabled(true), []);
 
@@ -260,6 +371,10 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
   const [selectedCategory, setSelectedCategory] = useState<string>("ALL");
   const [cart, setCart] = useState<PosCartLine[]>([]);
   const [orderType, setOrderType] = useState<OrderType>("STANDARD");
+  const tablesQuery = useApiQuery<PosDiningTable[]>(orderType === "DINE_IN"
+    ? `/v1/restaurant/tables/merchant/${merchant.id}` : null);
+  const tables = tablesQuery.data ?? [];
+  const reloadTables = tablesQuery.reload;
   const [tableId, setTableId] = useState<string>("");
   const [tableOrder, setTableOrder] = useState<PosOrder | null>(null);
   const [tableCash, setTableCash] = useState("");
@@ -366,7 +481,7 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
 
   const discountP = discount.trim() ? money(discount) : 0;
   const taxRate = Number(taxPercent);
-  const taxValid = Number.isFinite(taxRate) && taxRate >= 0 && taxRate <= 100;
+  const taxValid = Number.isFinite(taxRate) && taxRate >= 0 && taxRate <= MAX_TAX_PERCENT;
   const { subtotal, effectiveDiscount, tax, total } = computeCartTotals(cart, discountP, taxRate);
   const categories = useMemo(
     () => Array.from(new Set(catalog.map((r) => r.categoryName).filter((c): c is string => Boolean(c)))).sort(),
@@ -424,7 +539,7 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
     if (selectedTableOrderId) throw new Error("This table already has an order. Load its existing bill.");
     if (discountP === null) throw new Error("Enter the discount like 5.00");
     if (discountP > subtotal) throw new Error("Discount cannot exceed the item subtotal.");
-    if (!taxValid) throw new Error("Tax must be between 0 and 100%");
+    if (!taxValid) throw new Error(`Tax must be between 0 and ${MAX_TAX_PERCENT}%`);
     if (effectiveDiscount > 0 && !discountReason.trim()) {
       throw new Error("Enter a discount reason before creating the order");
     }
@@ -439,6 +554,7 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
         lines: cart,
         discountPesewas: effectiveDiscount,
         taxPesewas: tax,
+        taxBps: taxPercentToBps(taxRate),
         discountReason: effectiveDiscount > 0 ? discountReason.trim() : null,
         managerBadgeNumber: effectiveDiscount > 0 ? (discountManagerBadge.trim() || null) : null,
         managerPin: effectiveDiscount > 0 ? (discountManagerPin.trim() || null) : null,
@@ -992,7 +1108,7 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
             {orderType === "DINE_IN" && (
               <label style={{ margin: 0 }}>
                 Table
-                <select value={tableId} disabled={!!order || busy} onChange={(e) => { setTableOrder(null); setTableId(e.target.value); }}>
+                <select value={tableId} disabled={!!order || busy || tablesQuery.loading || !!tablesQuery.error} onChange={(e) => { setTableOrder(null); setTableId(e.target.value); }}>
                   <option value="">-- Select a table to continue --</option>
                   {tables.map((t) => (
                     <option key={t.id} value={t.id}>
@@ -1003,6 +1119,15 @@ export function PosRegister({ merchant }: { merchant: MerchantRef }) {
               </label>
             )}
           </div>
+
+          {orderType === "DINE_IN" && (
+            <div className="flex-row" style={{ marginBottom: "0.75rem" }}>
+              <button type="button" className="small secondary" disabled={busy || tablesQuery.loading}
+                onClick={() => { setTableOrder(null); setTableCash(""); reloadTables(); }}>Refresh tables</button>
+              {tablesQuery.loading && <span className="small muted" role="status">Loading current tables…</span>}
+              {tablesQuery.error && <span className="small" role="alert">Could not refresh tables. Try again.</span>}
+            </div>
+          )}
 
           {parkedNotice && <p className="notice ok" role="status">
             Order <strong>{parkedNotice.orderNumber}</strong> stayed open on table {parkedNotice.tableNumber}. Select that table and load its bill to continue.
@@ -1470,7 +1595,7 @@ interface Invoice { id: string; invoiceNumber: string; customerName: string; iss
 interface Quote { id: string; quoteNumber: string; customerName: string; issueDate: string; expiryDate: string; totalPesewas: number; status: string; convertedInvoiceId: string | null }
 interface DocLine { description: string; quantity: string; price: string; tax: string }
 
-export function InvoicesAndQuotes({ merchantId }: { merchantId: string }) {
+export function InvoicesAndQuotes({ merchantId, callerSubject }: { merchantId: string; callerSubject?: string }) {
   const invoicesQuery = useApiQuery<Invoice[]>(`/v1/invoicing/invoices/merchant/${merchantId}`);
   const quotesQuery = useApiQuery<Quote[]>(`/v1/invoicing/quotes/merchant/${merchantId}`);
   const invoices = invoicesQuery.data ?? [];
@@ -1482,59 +1607,157 @@ export function InvoicesAndQuotes({ merchantId }: { merchantId: string }) {
   const [lines, setLines] = useState<DocLine[]>([{ description: "", quantity: "1", price: "", tax: config.defaultTaxPercent }]);
   const [invoiceView, setInvoiceView] = useState<{ merchantId: string; invoiceId: string } | null>(null);
   const invoiceViewTrigger = useRef<HTMLButtonElement | null>(null);
-  const [payment, setPayment] = useState<{ invoice: Invoice; amount: string; method: "CASH" | "BANK" | "MOMO" } | null>(null);
+  const [payment, setPayment] = useState<{ invoice: Invoice; amount: string; method: InvoicePaymentMethod } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const paymentKeyRef = useRef<{ sig: string; key: string } | null>(null);
+  const createKeyRef = useRef<{ sig: string; key: string } | null>(null);
+  const [createUnconfirmed, setCreateUnconfirmed] = useState(false);
+  const paymentScope = callerSubject && callerSubject !== "authenticated"
+    ? invoicePaymentStorageKey(merchantId, callerSubject) : null;
+  const [recovery, setRecovery] = useState<PendingInvoicePayment | null>(null);
+  const [retryStorage, setRetryStorage] = useState<"loading" | "ready" | "unavailable">("loading");
+  const paymentSending = useRef(false);
+  const [paymentNotice, setPaymentNotice] = useState<string | null>(null);
+  const conversionSending = useRef(false);
+  const [conversion, setConversion] = useState<QuoteConversion | null>(null);
+  const conversionNotice = quoteConversionNotice(conversion, merchantId, quotes, invoices,
+    invoicesQuery.loading || quotesQuery.loading);
+  const recoveryInvoice = recovery && invoices.find((inv) => inv.id === recovery.invoiceId);
+  useEffect(() => {
+    try {
+      setRecovery(paymentScope ? readPendingInvoicePayment(window.sessionStorage, paymentScope) : null);
+      setRetryStorage(paymentScope ? "ready" : "unavailable");
+    } catch {
+      setRetryStorage("unavailable");
+    }
+  }, [paymentScope]);
 
   async function create(e: React.FormEvent) {
     e.preventDefault();
-    if (busy) return;
+    if (busy || !creating) return;
     setError(null);
     const items = [];
     for (const l of lines) {
       const price = money(l.price), qty = Number(l.quantity), tax = Number(l.tax);
-      if (!l.description.trim() || !price || !(qty > 0) || !(tax >= 0 && tax <= 100)) { setError("Each line needs a description, quantity, price and a tax % from 0 to 100"); return; }
+      if (!l.description.trim() || !price || !(qty > 0) || !(tax >= 0 && tax <= MAX_TAX_PERCENT)) { setError(`Each line needs a description, quantity, price and a tax % from 0 to ${MAX_TAX_PERCENT}`); return; }
       items.push({ description: l.description.trim(), quantity: qty, unitPricePesewas: price, taxRateBps: Math.round(tax * 100), discountPesewas: 0 });
     }
+    const path = creating === "invoice" ? "/v1/invoicing/invoices" : "/v1/invoicing/quotes";
+    const body = { merchantId, customerName: customer.name.trim(), customerPhone: customer.phone.trim() || null,
+      customerEmail: customer.email.trim() || null, customerTin: null, issueDate: null, dueDate: customer.due || null, items, notes: null };
+    const sig = path + JSON.stringify(body);
+    if (createKeyRef.current?.sig !== sig) createKeyRef.current = { sig, key: newKey() };
     setBusy(true);
     try {
-      await api(creating === "invoice" ? "/v1/invoicing/invoices" : "/v1/invoicing/quotes", { body: { merchantId, customerName: customer.name,
-        customerPhone: customer.phone || null, customerEmail: customer.email || null, customerTin: null, issueDate: null, dueDate: customer.due || null, items, notes: null } });
+      await api(path, { body, idempotencyKey: createKeyRef.current.key });
+      createKeyRef.current = null;
+      setCreateUnconfirmed(false);
       setCreating(null); setCustomer({ name: "", phone: "", email: "", due: "" }); setLines([{ description: "", quantity: "1", price: "", tax: config.defaultTaxPercent }]);
       reloadInvoices(); reloadQuotes();
-    } catch (err) { setError(message(err)); } finally { setBusy(false); }
+    } catch (err) {
+      const uncertain = !(err instanceof ApiError) || err.status === 408 || err.status >= 500
+        || err.code === "invalid_response" || err.code === "idempotency_in_progress";
+      if (uncertain || createUnconfirmed) {
+        setCreateUnconfirmed(true);
+        setError(`Couldn't confirm whether the ${creating} was saved. Retry the same request rather than creating another.`);
+      } else setError(message(err));
+    } finally { setBusy(false); }
   }
 
   async function convert(q: Quote) {
-    if (busy) return;
+    if (busy || createUnconfirmed || conversionSending.current) return;
+    conversionSending.current = true;
     setError(null);
+    setConversion(null);
     setBusy(true);
-    try { await api(`/v1/invoicing/quotes/${q.id}/convert`, { body: {} }); reloadInvoices(); reloadQuotes(); }
-    catch (err) { setError(message(err)); }
-    finally { setBusy(false); }
+    const attempt = { quoteId: q.id, merchantId };
+    try {
+      const result = await api(`/v1/invoicing/quotes/${q.id}/convert`, { body: {} });
+      setConversion({ ...attempt, invoiceNumber: confirmedConversion(result, merchantId) });
+    } catch (err) {
+      setConversion({ ...attempt, error: definiteConversionError(err) });
+    } finally {
+      // The server may have committed before the response was lost. Refresh both lists, never resend here.
+      reloadInvoices();
+      reloadQuotes();
+      conversionSending.current = false;
+      setBusy(false);
+    }
   }
 
-  async function recordPayment(e: React.FormEvent) {
-    e.preventDefault(); if (!payment || busy) return; setError(null);
-    const amount = money(payment.amount);
-    if (!amount) { setError("Enter the amount received"); return; }
-    const sig = `${payment.invoice.id}:${amount}:${payment.method}`;
-    if (paymentKeyRef.current?.sig !== sig) {
-      paymentKeyRef.current = { sig, key: newKey() };
-    }
-    setBusy(true);
+  async function recordPayment(e: React.FormEvent, retry = false) {
+    e.preventDefault();
+    if (!paymentScope || retryStorage !== "ready" || busy || paymentSending.current || createUnconfirmed) return;
+    setError(null);
+    setPaymentNotice(null);
+
+    let attempt: PendingInvoicePayment;
     try {
-      await api(`/v1/invoicing/invoices/${payment.invoice.id}/payments`, {
-        body: { amountPesewas: amount, method: payment.method },
-        idempotencyKey: paymentKeyRef.current.key,
+      const saved = readPendingInvoicePayment(window.sessionStorage, paymentScope);
+      if (saved && (!retry || saved.key !== recovery?.key)) {
+        setRecovery(saved);
+        setPayment(null);
+        return;
+      }
+      if (retry) {
+        if (!saved) {
+          setRecovery(null);
+          reloadInvoices();
+          return;
+        }
+        if (!recoveryInvoice) return;
+        attempt = saved;
+      } else {
+        if (!payment || recovery) return;
+        const amountPesewas = money(payment.amount);
+        if (!amountPesewas) { setError("Enter the amount received"); return; }
+        attempt = { invoiceId: payment.invoice.id, amountPesewas, method: payment.method, key: newKey() };
+        // Save before sending: a reload can happen before fetch tells us the outcome.
+        window.sessionStorage.setItem(paymentScope, JSON.stringify(attempt));
+      }
+    } catch {
+      setRetryStorage("unavailable");
+      return;
+    }
+
+    paymentSending.current = true;
+    setBusy(true);
+    const clearAttempt = () => {
+      try {
+        clearPendingInvoicePayment(window.sessionStorage, paymentScope, attempt.key);
+        setRecovery(null);
+      } catch {
+        setRetryStorage("unavailable");
+      }
+    };
+    try {
+      const response = await api<{ id: string; paidAmountPesewas: number }>(`/v1/invoicing/invoices/${attempt.invoiceId}/payments`, {
+        body: { amountPesewas: attempt.amountPesewas, method: attempt.method },
+        idempotencyKey: attempt.key,
       });
-      paymentKeyRef.current = null;
-      if (invoiceView?.invoiceId === payment.invoice.id) setInvoiceView(null);
+      if (response?.id !== attempt.invoiceId || !Number.isSafeInteger(response.paidAmountPesewas)
+        || response.paidAmountPesewas < attempt.amountPesewas) {
+        throw new Error("Invoice receipt was not confirmed.");
+      }
+      clearAttempt();
+      if (invoiceView?.invoiceId === attempt.invoiceId) setInvoiceView(null);
       setPayment(null);
+      setPaymentNotice("Invoice payment recorded.");
       reloadInvoices();
-    } catch (err) { setError(message(err)); }
-    finally { setBusy(false); }
+    } catch (err) {
+      if (invoicePaymentNotRecorded(err)) {
+        clearAttempt();
+        setError(message(err));
+        reloadInvoices();
+      } else {
+        setRecovery(attempt);
+        setPayment(null);
+        setError("Couldn't confirm whether the payment was recorded. Retry the saved payment instead of recording it again.");
+      }
+    } finally {
+      paymentSending.current = false;
+      setBusy(false);
+    }
   }
 
   const statusTag = (s: string) => s === "PAID" ? "active" : s === "PARTIALLY_PAID" || s === "ISSUED" || s === "DRAFT" ? "pending" : s === "CONVERTED" ? "info" : "failed";
@@ -1542,14 +1765,15 @@ export function InvoicesAndQuotes({ merchantId }: { merchantId: string }) {
   return (
     <div>
       <div className="flex-row">
-        <button onClick={() => setCreating("invoice")}>New invoice</button>
-        <button className="secondary" onClick={() => setCreating("quote")}>New quote</button>
+        <button disabled={busy || createUnconfirmed} onClick={() => { createKeyRef.current = null; setCreating("invoice"); }}>New invoice</button>
+        <button className="secondary" disabled={busy || createUnconfirmed} onClick={() => { createKeyRef.current = null; setCreating("quote"); }}>New quote</button>
       </div>
       {error && <p className="error" role="alert">{error}</p>}
       <button type="button" className="small secondary" disabled={busy || invoicesQuery.loading || quotesQuery.loading} onClick={() => { reloadInvoices(); reloadQuotes(); }}>Refresh invoices and quotes</button>
       {creating && (
         <form className="panel" onSubmit={create} style={{ marginTop: "1rem" }}>
           <h4>{creating === "invoice" ? "New invoice" : "New quote"}</h4>
+          <fieldset disabled={busy || createUnconfirmed} style={{ border: 0, margin: 0, padding: 0 }}>
           <div className="grid-2">
             <label>Customer name<input value={customer.name} onChange={(e) => setCustomer({ ...customer, name: e.target.value })} required /></label>
             <label>Phone<input value={customer.phone} onChange={(e) => setCustomer({ ...customer, phone: e.target.value })} /></label>
@@ -1567,11 +1791,28 @@ export function InvoicesAndQuotes({ merchantId }: { merchantId: string }) {
           ))}
           <p className="small muted">Columns: description · quantity · unit price ({config.defaultCurrencySymbol}) · tax %</p>
           <button type="button" className="secondary" onClick={() => setLines([...lines, { description: "", quantity: "1", price: "", tax: config.defaultTaxPercent }])}>Add line</button>
-          <button type="submit" disabled={busy}>Save</button>
-          <button type="button" className="secondary" onClick={() => setCreating(null)}>Cancel</button>
+          </fieldset>
+          <button type="submit" disabled={busy}>{busy ? "Saving…" : createUnconfirmed ? "Retry save" : "Save"}</button>
+          <button type="button" className="secondary" disabled={busy || createUnconfirmed}
+            onClick={() => { createKeyRef.current = null; setCreating(null); }}>Cancel</button>
         </form>
       )}
       <h3>Invoices</h3>
+      {paymentNotice && <p className="notice" role="status">{paymentNotice}</p>}
+      {retryStorage === "unavailable" && <p className="notice error" role="alert">
+        Payment recording is unavailable because this tab cannot keep a recovery record for your account. Check the invoice before recording the payment elsewhere.
+      </p>}
+      {recovery && <form className="panel" onSubmit={(e) => void recordPayment(e, true)}>
+        <h4>Unconfirmed invoice payment{recoveryInvoice ? ` for ${recoveryInvoice.invoiceNumber}` : ""}</h4>
+        {recoveryInvoice && <p>{formatMoney(recovery.amountPesewas, recoveryInvoice.currency)} · {
+          { CASH: "Cash", BANK: "Bank transfer", MOMO: "Mobile money" }[recovery.method]
+        }</p>}
+        <p className="muted">Retry sends the original amount and method. Do not enter another payment for the same receipt.</p>
+        {!recoveryInvoice && !invoicesQuery.loading && <p className="muted">The invoice is unavailable. Refresh invoices before retrying.</p>}
+        <button type="submit" disabled={busy || createUnconfirmed || retryStorage !== "ready" || !recoveryInvoice}>
+          {busy ? "Saving…" : "Retry saved payment"}
+        </button>
+      </form>}
       {invoicesQuery.loading ? <p className="muted" role="status">Loading invoices…</p> : invoicesQuery.error ? <p className="notice error" role="alert">Invoices unavailable. {invoicesQuery.error}</p> : invoices.length === 0 ? <p className="muted">No invoices yet.</p> : (
         <table className="grid">
           <thead><tr><th>Number</th><th>Customer</th><th>Due</th><th>Total</th><th>Paid</th><th>Status</th><th /></tr></thead>
@@ -1580,23 +1821,25 @@ export function InvoicesAndQuotes({ merchantId }: { merchantId: string }) {
               <td className="mono">{inv.invoiceNumber}</td><td>{inv.customerName}</td><td className="small">{inv.dueDate}</td>
               <td>{formatMoney(inv.totalPesewas, inv.currency)}</td><td>{formatMoney(inv.paidAmountPesewas, inv.currency)}</td>
               <td><span className={`tag ${statusTag(inv.status)}`}>{inv.status.replace("_", " ").toLowerCase()}</span></td>
-              <td><button type="button" className="secondary small" onClick={(event) => { invoiceViewTrigger.current = event.currentTarget; setInvoiceView({ merchantId, invoiceId: inv.id }); }}>View invoice</button>{" "}{inv.status !== "PAID" && inv.status !== "VOID" && <button className="secondary small" disabled={busy} onClick={() => { paymentKeyRef.current = null; setPayment({ invoice: inv, amount: ((inv.totalPesewas - inv.paidAmountPesewas) / 100).toFixed(2), method: "CASH" }); }}>Record payment</button>}</td>
+              <td><button type="button" className="secondary small" onClick={(event) => { invoiceViewTrigger.current = event.currentTarget; setInvoiceView({ merchantId, invoiceId: inv.id }); }}>View invoice</button>{" "}{inv.status !== "PAID" && inv.status !== "VOID" && <button className="secondary small" disabled={busy || createUnconfirmed || !!recovery || retryStorage !== "ready"} onClick={() => { setPaymentNotice(null); setPayment({ invoice: inv, amount: ((inv.totalPesewas - inv.paidAmountPesewas) / 100).toFixed(2), method: "CASH" }); }}>Record payment</button>}</td>
             </tr>))}</tbody>
         </table>
       )}
       {invoiceView?.merchantId === merchantId && <InvoicePreview key={invoiceView.invoiceId} invoiceId={invoiceView.invoiceId} onClose={() => { setInvoiceView(null); invoiceViewTrigger.current?.focus(); }} />}
-      {payment && (
-        <form className="panel" onSubmit={recordPayment} style={{ marginTop: "1rem" }}>
+      {payment && !recovery && (
+        <form className="panel" onSubmit={(e) => void recordPayment(e)} style={{ marginTop: "1rem" }}>
           <h4>Payment received for {payment.invoice.invoiceNumber}</h4>
           <p className="small muted">Record money you already received. ELEPAY does not collect invoice payments for you yet.</p>
-          <label>Amount ({payment.invoice.currency})<input inputMode="decimal" value={payment.amount} onChange={(e) => setPayment({ ...payment, amount: e.target.value })} /></label>
-          <label>Received by<select value={payment.method} onChange={(e) => setPayment({ ...payment, method: e.target.value as "CASH" | "BANK" | "MOMO" })}>
+          <label>Amount ({payment.invoice.currency})<input disabled={busy} inputMode="decimal" value={payment.amount} onChange={(e) => setPayment({ ...payment, amount: e.target.value })} /></label>
+          <label>Received by<select disabled={busy} value={payment.method} onChange={(e) => setPayment({ ...payment, method: e.target.value as InvoicePaymentMethod })}>
             <option value="CASH">Cash</option><option value="BANK">Bank transfer</option><option value="MOMO">Mobile money</option></select></label>
-          <button type="submit" disabled={busy}>{busy ? "Saving…" : "Save payment"}</button>
-          <button type="button" className="secondary" disabled={busy} onClick={() => { paymentKeyRef.current = null; setPayment(null); }}>Cancel</button>
+          <button type="submit" disabled={busy || createUnconfirmed || retryStorage !== "ready"}>{busy ? "Saving…" : "Save payment"}</button>
+          <button type="button" className="secondary" disabled={busy || createUnconfirmed} onClick={() => setPayment(null)}>Cancel</button>
         </form>
       )}
       <h3>Quotes</h3>
+      {conversionNotice && <p className={conversionNotice.kind === "error" ? "notice error" : "notice"}
+        role={conversionNotice.kind === "error" ? "alert" : "status"}>{conversionNotice.text}</p>}
       {quotesQuery.loading ? <p className="muted" role="status">Loading quotes…</p> : quotesQuery.error ? <p className="notice error" role="alert">Quotes unavailable. {quotesQuery.error}</p> : quotes.length === 0 ? <p className="muted">No quotes yet.</p> : (
         <table className="grid">
           <thead><tr><th>Number</th><th>Customer</th><th>Valid until</th><th>Total</th><th>Status</th><th /></tr></thead>
@@ -1604,7 +1847,7 @@ export function InvoicesAndQuotes({ merchantId }: { merchantId: string }) {
             <tr key={q.id}>
               <td className="mono">{q.quoteNumber}</td><td>{q.customerName}</td><td className="small">{q.expiryDate}</td>
               <td>{formatMoney(q.totalPesewas)}</td><td><span className={`tag ${statusTag(q.status)}`}>{q.status.toLowerCase()}</span></td>
-              <td>{!q.convertedInvoiceId && !["CONVERTED", "DECLINED", "EXPIRED"].includes(q.status.toUpperCase()) && <button className="secondary small" disabled={busy} onClick={() => void convert(q)}>Turn into invoice</button>}</td>
+              <td>{!q.convertedInvoiceId && !["CONVERTED", "DECLINED", "EXPIRED"].includes(q.status.toUpperCase()) && <button className="secondary small" disabled={busy || createUnconfirmed} onClick={() => void convert(q)}>Turn into invoice</button>}</td>
             </tr>))}</tbody>
         </table>
       )}
@@ -1617,8 +1860,29 @@ export function InvoicesAndQuotes({ merchantId }: { merchantId: string }) {
 interface Customer { id: string; customerCode: string; fullName: string; phone: string; email: string | null; totalSpendPesewas: number;
   transactionCount: number; rfmSegment: string; loyaltyTier: string; pointsBalance: number; lastPurchaseAt: string | null }
 
+export function loyaltyActionBody(kind: "purchase" | "redeem", value: string): { amountPesewas: number } | { points: number } | null {
+  if (kind === "purchase") {
+    const amountPesewas = money(value);
+    return amountPesewas ? { amountPesewas } : null;
+  }
+  if (!/^\d+$/.test(value.trim())) return null;
+  const points = Number(value.trim());
+  return Number.isSafeInteger(points) && points > 0 ? { points } : null;
+}
+
+export function customerRegistrationRecovery(err: unknown): string | null {
+  if (err instanceof ApiError && err.code === "duplicate_phone") {
+    return "A customer with this phone number already exists. Check the refreshed customer list.";
+  }
+  if (!(err instanceof ApiError) || err.status === 408 || err.status >= 500 || err.code === "invalid_response") {
+    return "Couldn’t confirm the save. Check the refreshed customer list for this phone number before trying again.";
+  }
+  return null;
+}
+
 export function CustomersAndLoyalty({ merchantId }: { merchantId: string }) {
-  const [customers, reload, loadError] = useLoad<Customer[]>(`/v1/customers/merchant/${merchantId}`, []);
+  const list = useApiQuery<Customer[]>(`/v1/customers/merchant/${merchantId}`);
+  const customers = list.data ?? [];
   const [form, setForm] = useState({ name: "", phone: "", email: "" });
   const [adding, setAdding] = useState(false);
   const [action, setAction] = useState<{ customer: Customer; kind: "purchase" | "redeem"; value: string } | null>(null);
@@ -1626,66 +1890,82 @@ export function CustomersAndLoyalty({ merchantId }: { merchantId: string }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [busy, setBusy] = useState(false);
+  const [actionUnconfirmed, setActionUnconfirmed] = useState(false);
   const actionKeyRef = useRef<{ sig: string; key: string } | null>(null);
-  const shown = customers.filter((c) => `${c.fullName} ${c.phone} ${c.customerCode}`.toLowerCase().includes(search.toLowerCase()));
+  const shown = customers.filter((customer) => matchesCustomerSearch(customer, search));
 
   async function add(e: React.FormEvent) {
-    e.preventDefault(); if (busy) return; setError(null);
+    e.preventDefault(); if (busy || actionUnconfirmed) return; setError(null);
     setBusy(true);
     try { await api("/v1/customers", { body: { merchantId, fullName: form.name, phone: form.phone, email: form.email || null, address: null } });
-      setForm({ name: "", phone: "", email: "" }); setAdding(false); await reload(); }
-    catch (err) { setError(message(err)); }
+      setForm({ name: "", phone: "", email: "" }); setAdding(false); list.reload(); }
+    catch (err) {
+      const recovery = customerRegistrationRecovery(err);
+      if (recovery) list.reload();
+      setError(recovery ?? message(err));
+    }
     finally { setBusy(false); }
   }
 
   async function act(e: React.FormEvent) {
     e.preventDefault(); if (!action || busy) return; setError(null); setNotice(null);
-    const sig = `${action.customer.id}:${action.kind}:${action.value.trim()}`;
+    const body = loyaltyActionBody(action.kind, action.value);
+    if (!body) { setError(action.kind === "purchase" ? "Enter the purchase amount" : "Enter whole points to redeem"); return; }
+    const sig = `${action.customer.id}:${action.kind}:${JSON.stringify(body)}`;
     if (actionKeyRef.current?.sig !== sig) {
       actionKeyRef.current = { sig, key: newKey() };
     }
     const idempotencyKey = actionKeyRef.current.key;
     setBusy(true);
     try {
-      if (action.kind === "purchase") {
-        const amount = money(action.value);
-        if (!amount) { setError("Enter the purchase amount"); return; }
-        const r = await api<{ pointsDelta: number; newPointsBalance: number }>(`/v1/customers/${action.customer.id}/purchases`, { body: { amountPesewas: amount }, idempotencyKey });
+      if ("amountPesewas" in body) {
+        const r = await api<{ pointsDelta: number; newPointsBalance: number }>(`/v1/customers/${action.customer.id}/purchases`, { body, idempotencyKey });
         setNotice(`${action.customer.fullName} earned ${r.pointsDelta} points (now ${r.newPointsBalance}).`);
       } else {
-        const points = Number(action.value);
-        if (!Number.isInteger(points) || points <= 0) { setError("Enter whole points to redeem"); return; }
-        const r = await api<{ newPointsBalance: number; monetaryEquivalentPesewas: number }>(`/v1/customers/${action.customer.id}/redeem`, { body: { points }, idempotencyKey });
-        setNotice(`Redeemed ${points} points (worth ${formatMoney(r.monetaryEquivalentPesewas)} off). ${r.newPointsBalance} points left.`);
+        const r = await api<{ newPointsBalance: number; monetaryEquivalentPesewas: number }>(`/v1/customers/${action.customer.id}/redeem`, { body, idempotencyKey });
+        setNotice(`Redeemed ${body.points} points (worth ${formatMoney(r.monetaryEquivalentPesewas)} off). ${r.newPointsBalance} points left.`);
       }
       actionKeyRef.current = null;
-      setAction(null); await reload();
-    } catch (err) { setError(message(err)); }
-    finally { setBusy(false); }
+      setActionUnconfirmed(false);
+      setAction(null);
+      list.reload();
+    } catch (err) {
+      const uncertain = !(err instanceof ApiError) || err.status === 408 || err.status >= 500
+        || err.code === "invalid_response" || err.code === "idempotency_in_progress";
+      if (uncertain || actionUnconfirmed) {
+        setActionUnconfirmed(true);
+        setError("Couldn't confirm this loyalty update. Retry the same action before making another one.");
+      } else {
+        setError(message(err));
+      }
+    } finally { setBusy(false); }
   }
 
   return (
     <div>
       <div className="flex-between">
         <h3>Customers &amp; loyalty</h3>
-        <button onClick={() => setAdding(!adding)}>{adding ? "Close" : "Add customer"}</button>
+        <button disabled={busy || actionUnconfirmed} onClick={() => setAdding(!adding)}>{adding ? "Close" : "Add customer"}</button>
       </div>
       <p className="small muted">Customers earn points on what they spend and can redeem them for a discount. Store credit and gift cards are not offered:
         they hold customer money, which needs Bank of Ghana approval first.</p>
-      {(loadError || error) && <p className="error">{loadError ?? error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
+      {list.error && <p className="error" role="alert">Couldn't load customers. {list.error} <button type="button" className="secondary small" onClick={list.reload}>Refresh customers</button></p>}
       {notice && <p className="notice ok">{notice}</p>}
       {adding && (
         <form className="panel" onSubmit={add}>
           <div className="grid-2">
             <label>Name<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} required /></label>
-            <label>Phone<input value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} required placeholder="024 000 0000" /></label>
+            <label>Phone<input value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} required placeholder={`+${config.phoneCountryCode} ...`} /></label>
             <label>Email<input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></label>
           </div>
-          <button type="submit" disabled={busy}>{busy ? "Saving…" : "Save customer"}</button>
+          <button type="submit" disabled={busy || actionUnconfirmed}>{busy ? "Saving…" : "Save customer"}</button>
         </form>
       )}
       <input placeholder="Search by name or phone" value={search} onChange={(e) => setSearch(e.target.value)} style={{ margin: ".8rem 0" }} />
-      {customers.length === 0 ? <p className="muted">No customers yet.</p> : (
+      {list.loading ? <p className="muted" role="status">Loading customers…</p> : list.error ? null : customers.length === 0 ? <p className="muted">No customers yet.</p> : shown.length === 0 ? (
+        <p className="muted" role="status">No customers match your search.</p>
+      ) : (
         <table className="grid">
           <thead><tr><th>Customer</th><th>Phone</th><th>Spent</th><th>Visits</th><th>Tier</th><th>Points</th><th /></tr></thead>
           <tbody>{shown.map((c) => (
@@ -1694,8 +1974,8 @@ export function CustomersAndLoyalty({ merchantId }: { merchantId: string }) {
               <td>{formatMoney(c.totalSpendPesewas)}</td><td>{c.transactionCount}</td>
               <td><span className="tag info">{c.loyaltyTier.toLowerCase()}</span></td><td>{c.pointsBalance}</td>
               <td style={{ whiteSpace: "nowrap" }}>
-                <button className="secondary small" disabled={busy} onClick={() => { actionKeyRef.current = null; setAction({ customer: c, kind: "purchase", value: "" }); }}>Record purchase</button>
-                <button className="secondary small" disabled={busy || c.pointsBalance <= 0} onClick={() => { actionKeyRef.current = null; setAction({ customer: c, kind: "redeem", value: "" }); }}>Redeem</button>
+                <button className="secondary small" disabled={busy || actionUnconfirmed} onClick={() => { actionKeyRef.current = null; setAction({ customer: c, kind: "purchase", value: "" }); }}>Record purchase</button>
+                <button className="secondary small" disabled={busy || actionUnconfirmed || c.pointsBalance <= 0} onClick={() => { actionKeyRef.current = null; setAction({ customer: c, kind: "redeem", value: "" }); }}>Redeem</button>
               </td>
             </tr>))}</tbody>
         </table>
@@ -1703,9 +1983,9 @@ export function CustomersAndLoyalty({ merchantId }: { merchantId: string }) {
       {action && (
         <form className="panel" onSubmit={act} style={{ marginTop: "1rem" }}>
           <h4>{action.kind === "purchase" ? `Purchase by ${action.customer.fullName}` : `Redeem points for ${action.customer.fullName} (${action.customer.pointsBalance} available)`}</h4>
-          <label>{action.kind === "purchase" ? `Amount spent (${config.defaultCurrencySymbol})` : "Points"}<input inputMode="decimal" value={action.value} onChange={(e) => setAction({ ...action, value: e.target.value })} required /></label>
-          <button type="submit" disabled={busy}>{busy ? "Saving…" : "Save"}</button>
-          <button type="button" className="secondary" disabled={busy} onClick={() => { actionKeyRef.current = null; setAction(null); }}>Cancel</button>
+          <label>{action.kind === "purchase" ? `Amount spent (${config.defaultCurrencySymbol})` : "Points"}<input inputMode={action.kind === "purchase" ? "decimal" : "numeric"} disabled={busy || actionUnconfirmed} value={action.value} onChange={(e) => setAction({ ...action, value: e.target.value })} required /></label>
+          <button type="submit" disabled={busy}>{busy ? "Saving…" : actionUnconfirmed ? "Retry loyalty update" : "Save"}</button>
+          <button type="button" className="secondary" disabled={busy || actionUnconfirmed} onClick={() => { actionKeyRef.current = null; setAction(null); }}>Cancel</button>
         </form>
       )}
     </div>
@@ -1718,7 +1998,7 @@ interface Employee { id: string; employeeCode: string; fullName: string; phone: 
   bankCode: string | null; bankAccountNumber: string | null; employmentType: string; baseSalaryPesewas: number; allowancesPesewas: number }
 interface PayrollRun { id: string; periodMonth: number; periodYear: number; totalGrossPesewas: number; totalPayeTaxPesewas: number; totalNetPayPesewas: number;
   status: string; initiatedBy: string; approvedBy: string | null }
-interface Payslip { id: string; employeeId: string; employeeName: string; grossPayPesewas: number; ssnitTier2Pesewas: number;
+interface Payslip { id: string; payrollRunId: string; employeeId: string; employeeName: string; grossPayPesewas: number; ssnitTier2Pesewas: number;
   payeTaxPesewas: number; netPayPesewas: number; ssnitTier1EmployerPesewas: number; paymentStatus: string; payoutReference: string | null }
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -1730,6 +2010,24 @@ export function formatPayrollPayoutError(submittedBatchRef: string | null, errMe
   return `Staff were not paid: ${errMessage}`;
 }
 
+export function payrollPayslipsMatch(run: Pick<PayrollRun, "id" | "totalNetPayPesewas">,
+    slips: Pick<Payslip, "id" | "payrollRunId" | "netPayPesewas">[]): boolean {
+  return slips.length > 0 && new Set(slips.map((s) => s.id)).size === slips.length
+    && slips.every((s) => s.payrollRunId === run.id && Number.isSafeInteger(s.netPayPesewas) && s.netPayPesewas >= 0)
+    && Number.isSafeInteger(run.totalNetPayPesewas) && run.totalNetPayPesewas > 0
+    && slips.reduce((net, s) => net + s.netPayPesewas, 0) === run.totalNetPayPesewas;
+}
+
+export function payrollCalculationError(err: unknown): string {
+  if (err instanceof ApiError && err.code === "payroll_exists") {
+    return "A payroll already exists for this month. Open it from the refreshed payroll list.";
+  }
+  if (!(err instanceof ApiError) || err.status === 408 || err.status >= 500 || err.code === "invalid_response") {
+    return "Couldn’t confirm that payroll was calculated. Check the refreshed payroll list for this month before trying again.";
+  }
+  return message(err);
+}
+
 /** Pays staff through a real ELEPAY payout batch, then links the batch to this payroll. */
 export function PayrollAndEmployees({ merchantId }: { merchantId: string }) {
   const [employees, reloadEmployees, empError] = useLoad<Employee[]>(`/v1/payroll/employees/merchant/${merchantId}`, []);
@@ -1739,10 +2037,13 @@ export function PayrollAndEmployees({ merchantId }: { merchantId: string }) {
   const now = new Date();
   const [period, setPeriod] = useState({ month: now.getMonth() + 1, year: now.getFullYear() });
   const [open, setOpen] = useState<PayrollRun | null>(null);
-  const [slips, setSlips] = useState<Payslip[]>([]);
+  const slipsQuery = useApiQuery<Payslip[]>(open ? `/v1/payroll/runs/${open.id}/payslips` : null);
+  const slips = slipsQuery.data ?? [];
+  const canPay = open?.status === "APPROVED" && payrollPayslipsMatch(open, slips);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const calculatingPayroll = useRef(false);
   const byId = useMemo(() => new Map(employees.map((e) => [e.id, e])), [employees]);
 
   async function addEmployee(e: React.FormEvent) {
@@ -1760,19 +2061,35 @@ export function PayrollAndEmployees({ merchantId }: { merchantId: string }) {
     } catch (err) { setError(message(err)); }
   }
 
-  async function openRun(r: PayrollRun) {
+  function openRun(r: PayrollRun) {
     setOpen(r); setError(null);
-    try { setSlips(await api<Payslip[]>(`/v1/payroll/runs/${r.id}/payslips`)); } catch (err) { setError(message(err)); }
+    slipsQuery.reload();
   }
 
   async function createRun() {
-    setError(null); setBusy(true);
-    try { const r = await api<PayrollRun>("/v1/payroll/runs", { body: { merchantId, month: period.month, year: period.year } }); await reloadRuns(); await openRun(r); }
-    catch (err) { setError(message(err)); } finally { setBusy(false); }
+    if (busy || calculatingPayroll.current) return;
+    calculatingPayroll.current = true;
+    setError(null); setNotice(null); setBusy(true);
+    try {
+      const r = await api<PayrollRun & { merchantId: string }>("/v1/payroll/runs", {
+        body: { merchantId, month: period.month, year: period.year },
+      });
+      if (!r?.id || r.merchantId !== merchantId || r.periodMonth !== period.month || r.periodYear !== period.year) {
+        throw new Error("Payroll response did not confirm this month.");
+      }
+      openRun(r);
+    } catch (err) {
+      setError(payrollCalculationError(err));
+    } finally {
+      // A dropped reply can follow a successful draft creation; refresh, but never submit twice.
+      await reloadRuns();
+      calculatingPayroll.current = false;
+      setBusy(false);
+    }
   }
 
   async function step(path: "submit" | "approve") {
-    if (!open) return; setError(null); setBusy(true);
+    if (!open || busy) return; setError(null); setBusy(true);
     try {
       const updated = await api<PayrollRun>(`/v1/payroll/runs/${open.id}/${path}`, { method: "POST" });
       await reloadRuns();
@@ -1783,7 +2100,7 @@ export function PayrollAndEmployees({ merchantId }: { merchantId: string }) {
 
   /** Pays staff through a real ELEPAY payout batch, then links the batch to this payroll. */
   async function payStaff() {
-    if (!open || busy) return;
+    if (!open || busy || !canPay) return;
     setError(null); setNotice(null); setBusy(true);
     let submittedBatchRef: string | null = null;
     try {
@@ -1800,7 +2117,7 @@ export function PayrollAndEmployees({ merchantId }: { merchantId: string }) {
       submittedBatchRef = batch.reference;
       await api(`/v1/payroll/runs/${open.id}/payout`, { body: { payoutBatchReference: batch.reference } });
       setNotice(`Payroll sent to ELEPAY Payouts as batch ${batch.reference}. Track each payment in the Payouts tab.`);
-      await reloadRuns(); await openRun({ ...open, status: "PAYMENT_SUBMITTED" });
+      await reloadRuns(); openRun({ ...open, status: "PAYMENT_SUBMITTED" });
     } catch (err) { setError(formatPayrollPayoutError(submittedBatchRef, message(err))); } finally { setBusy(false); }
   }
 
@@ -1841,7 +2158,8 @@ export function PayrollAndEmployees({ merchantId }: { merchantId: string }) {
               <td>{formatMoney(e.allowancesPesewas)}</td><td className="small">{e.momoNumber ? `${e.momoNetwork} ${e.momoNumber}` : `${e.bankCode} ${e.bankAccountNumber}`}</td></tr>))}</tbody>
         </table>
       )}
-      <h3>Payroll</h3>
+      <div className="flex-between"><h3>Payroll</h3><button type="button" className="secondary small" disabled={busy}
+        onClick={() => void reloadRuns()}>Refresh payroll</button></div>
       <div className="flex-row">
         <select value={period.month} onChange={(e) => setPeriod({ ...period, month: Number(e.target.value) })} style={{ maxWidth: "10rem" }}>
           {MONTHS.map((m, i) => <option key={m} value={i + 1}>{m}</option>)}
@@ -1855,25 +2173,29 @@ export function PayrollAndEmployees({ merchantId }: { merchantId: string }) {
           <tbody>{runs.map((r) => (
             <tr key={r.id}><td>{MONTHS[r.periodMonth - 1]} {r.periodYear}</td><td>{formatMoney(r.totalGrossPesewas)}</td><td>{formatMoney(r.totalPayeTaxPesewas)}</td>
               <td>{formatMoney(r.totalNetPayPesewas)}</td><td><span className={`tag ${r.status === "PAYMENT_SUBMITTED" ? "info" : "pending"}`}>{label(r.status)}</span></td>
-              <td><button className="secondary small" onClick={() => void openRun(r)}>Open</button></td></tr>))}</tbody>
+              <td><button className="secondary small" disabled={busy} onClick={() => openRun(r)}>Open</button></td></tr>))}</tbody>
         </table>
       )}
       {open && (
         <div className="panel" style={{ marginTop: "1rem" }}>
           <div className="flex-between"><h4>{MONTHS[open.periodMonth - 1]} {open.periodYear} · {label(open.status)}</h4>
-            <button className="secondary small" onClick={() => setOpen(null)}>Close</button></div>
-          <table className="grid">
+            <button className="secondary small" disabled={busy} onClick={() => setOpen(null)}>Close</button></div>
+          {slipsQuery.loading && <p role="status">Loading payslips…</p>}
+          {slipsQuery.error && <p className="error" role="alert">Couldn't load payslips. {slipsQuery.error}</p>}
+          {!slipsQuery.loading && <button type="button" className="secondary small" disabled={busy} onClick={slipsQuery.reload}>Refresh payslips</button>}
+          {slipsQuery.data && <table className="grid">
             <thead><tr><th>Employee</th><th>Gross</th><th>Employee SSNIT</th><th>PAYE</th><th>Net pay</th><th>Payment</th></tr></thead>
             <tbody>{slips.map((s) => (
               <tr key={s.id}><td>{s.employeeName}</td><td>{formatMoney(s.grossPayPesewas)}</td><td>{formatMoney(s.ssnitTier2Pesewas)}</td>
                 <td>{formatMoney(s.payeTaxPesewas)}</td><td><strong>{formatMoney(s.netPayPesewas)}</strong></td>
                 <td className="small">{s.paymentStatus === "SUBMITTED" ? `sent to payouts (${s.payoutReference})` : s.paymentStatus.toLowerCase()}</td></tr>))}</tbody>
-          </table>
+          </table>}
           {open.status === "DRAFT" && <button onClick={() => void step("submit")} disabled={busy}>Submit for approval</button>}
           {open.status === "SUBMITTED" && <button onClick={() => void step("approve")} disabled={busy}>Approve payroll</button>}
           {open.status === "APPROVED" && <>
             <p className="small muted">Paying sends one ELEPAY payout per employee from your available balance, with the usual payout checks.</p>
-            <button onClick={() => void payStaff()} disabled={busy}>Pay staff ({formatMoney(slips.reduce((t, s) => t + s.netPayPesewas, 0))})</button>
+            {slipsQuery.data && !canPay && <p className="error" role="alert">Payslips don't match the approved payroll total. Refresh and review before paying.</p>}
+            <button onClick={() => void payStaff()} disabled={busy || !canPay}>Pay staff ({formatMoney(open.totalNetPayPesewas)})</button>
           </>}
           {open.status === "PAYMENT_SUBMITTED" && <p className="small">Payments are being processed. See each one in the <strong>Payouts</strong> tab.</p>}
         </div>
@@ -1884,84 +2206,126 @@ export function PayrollAndEmployees({ merchantId }: { merchantId: string }) {
 
 // =============================================================================================== Business accounting
 
-interface Balances { pending: number; available: number; reserved: number }
-interface TxLine { kind: string; amount: number; fee: number; refunded: number; paidAt: string | null }
+interface Balances { currency: string; pending: number; available: number; reserved: number }
 interface ProfitAndLoss { fromDate: string; toDate: string; totalRevenuePesewas: number; totalCogsPesewas: number; grossProfitPesewas: number;
   totalOperatingExpensePesewas: number; netProfitPesewas: number }
 interface BalanceSheet { asOfDate: string; totalAssetsPesewas: number; totalLiabilitiesPesewas: number; totalEquityPesewas: number; netIncomePesewas: number; isBalanced: boolean }
-interface TrialBalance { lines: { accountCode: string; accountName: string; category: string; debitBalancePesewas: number; creditBalancePesewas: number }[];
+interface CurrencyTotals { currency: string; lines: number; sales: number; refunded: number; elepayFees: number; marketplaceFees: number; net: number }
+interface SalesSummary { fromDate: string; toDate: string; totals: CurrencyTotals[] }
+interface TrialBalance { asOfDate: string; lines: { accountCode: string; accountName: string; debitBalancePesewas: number; creditBalancePesewas: number }[];
   totalDebitPesewas: number; totalCreditPesewas: number; isBalanced: boolean }
 
-export function BusinessAccounting({ merchantId }: { merchantId: string }) {
+export function accountingReportPaths(merchantId: string, from: string, to: string) {
+  const isDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value);
+  if (!isDate(from) || !isDate(to) || from > to) return null;
+  const base = `/v1/accounting/merchant/${encodeURIComponent(merchantId)}`;
+  return {
+    pl: `${base}/profit-and-loss?from=${from}&to=${to}`,
+    bs: `${base}/balance-sheet?asOf=${to}`,
+    tb: `${base}/trial-balance?asOf=${to}`,
+    sales: `/v1/merchants/${encodeURIComponent(merchantId)}/transactions/summary?from=${from}&to=${to}`,
+  };
+}
+
+export function BusinessAccounting({ merchantId, openTransactions }: { merchantId: string; openTransactions?: () => void }) {
   const today = new Date().toISOString().slice(0, 10);
   const [from, setFrom] = useState(today.slice(0, 8) + "01");
   const [to, setTo] = useState(today);
-  const [balances, , balError] = useLoad<Balances | null>(`/v1/merchants/${merchantId}/balances`, null);
-  const [lines, , txError] = useLoad<TxLine[]>(`/v1/merchants/${merchantId}/transactions`, []);
-  const [pl, , plError] = useLoad<ProfitAndLoss | null>(`/v1/accounting/merchant/${merchantId}/profit-and-loss?from=${from}&to=${to}`, null);
-  const [bs, , bsError] = useLoad<BalanceSheet | null>(`/v1/accounting/merchant/${merchantId}/balance-sheet?asOf=${to}`, null);
-  const [tb, , tbError] = useLoad<TrialBalance | null>(`/v1/accounting/merchant/${merchantId}/trial-balance?asOf=${to}`, null);
-
-  const inPeriod = lines.filter((l) => l.paidAt && l.paidAt.slice(0, 10) >= from && l.paidAt.slice(0, 10) <= to);
-  const sales = inPeriod.filter((l) => l.kind === "sale" || l.kind === "delivery").reduce((t, l) => t + l.amount, 0);
-  const refunds = inPeriod.reduce((t, l) => t + l.refunded, 0);
-  const fees = inPeriod.reduce((t, l) => t + l.fee, 0);
-  const error = balError ?? txError ?? plError ?? bsError ?? tbError;
-  const accounts = (tb?.lines ?? []).filter((l) => l.debitBalancePesewas !== 0 || l.creditBalancePesewas !== 0);
+  const paths = accountingReportPaths(merchantId, from, to);
+  const balancesQuery = useApiQuery<Balances>(`/v1/merchants/${encodeURIComponent(merchantId)}/balances`);
+  const profit = useApiQuery<ProfitAndLoss>(paths?.pl ?? null);
+  const sheet = useApiQuery<BalanceSheet>(paths?.bs ?? null);
+  const trial = useApiQuery<TrialBalance>(paths?.tb ?? null);
+  const salesQuery = useApiQuery<SalesSummary>(paths?.sales ?? null);
+  const sales = salesQuery.data?.fromDate === from && salesQuery.data?.toDate === to ? salesQuery.data : null;
+  const balances = balancesQuery.data;
+  const pl = profit.data?.fromDate === from && profit.data?.toDate === to ? profit.data : null;
+  const bs = sheet.data?.asOfDate === to ? sheet.data : null;
+  const tb = trial.data?.asOfDate === to ? trial.data : null;
+  const reportsLoading = profit.loading || sheet.loading || trial.loading;
+  const ready = !!(pl && bs && tb);
+  const accounts = tb?.lines.filter(l => l.debitBalancePesewas !== 0 || l.creditBalancePesewas !== 0) ?? [];
+  const bookMoney = (minor: number) => formatMoney(minor, balances?.currency ?? config.defaultCurrency);
+  const retryReports = () => { profit.reload(); sheet.reload(); trial.reload(); };
 
   return (
     <div>
+      <section className="panel">
+        <h3>Current ELEPAY balances</h3>
+        <p className="small muted">These are current payment balances, not historical figures for the dates below.</p>
+        {balancesQuery.loading && <p role="status">Loading payment balances…</p>}
+        {balancesQuery.error && <p role="alert">Couldn't load payment balances. <button type="button" className="secondary small" onClick={balancesQuery.reload}>Retry balances</button></p>}
+        {balances && <table className="lines"><tbody>
+          <tr><td>Available to withdraw now</td><td className="num">{formatMoney(balances.available, balances.currency)}</td></tr>
+          <tr><td>Waiting for settlement</td><td className="num">{formatMoney(balances.pending, balances.currency)}</td></tr>
+          <tr><td>Held</td><td className="num">{formatMoney(balances.reserved, balances.currency)}</td></tr>
+        </tbody></table>}
+        {openTransactions && <button type="button" className="secondary small" onClick={openTransactions}>View recent transactions</button>}
+      </section>
+      <h3>Your books</h3>
+      <p className="small muted">These reports use posted journal entries, including invoices, invoice payments and payroll. Checkout transactions aren't automatically posted to your books.</p>
       <div className="flex-row">
-        <label>From<input type="date" value={from} max={to} onChange={(e) => setFrom(e.target.value)} /></label>
-        <label>To<input type="date" value={to} min={from} onChange={(e) => setTo(e.target.value)} /></label>
+        <label>From<input type="date" value={from} max={to} onChange={e => setFrom(e.target.value)} /></label>
+        <label>To<input type="date" value={to} min={from} onChange={e => setTo(e.target.value)} /></label>
       </div>
-      {error && <p className="error">{error}</p>}
-      <div className="grid-2">
-        <section className="panel">
-          <h3>ELEPAY payments</h3>
-          <p className="small muted">Money collected through ELEPAY in this period.</p>
-          <table className="lines"><tbody>
-            <tr><td>Sales collected</td><td className="num">{formatMoney(sales)}</td></tr>
-            <tr><td>Refunded to customers</td><td className="num">-{formatMoney(refunds)}</td></tr>
-            <tr><td>ELEPAY fees</td><td className="num">-{formatMoney(fees)}</td></tr>
-            <tr className="total"><td>Net received</td><td className="num">{formatMoney(sales - refunds - fees)}</td></tr>
-          </tbody></table>
-          {balances && <table className="lines" style={{ marginTop: ".8rem" }}><tbody>
-            <tr><td>Available to withdraw now</td><td className="num">{formatMoney(balances.available)}</td></tr>
-            <tr><td>Waiting for settlement</td><td className="num">{formatMoney(balances.pending)}</td></tr>
-            <tr><td>Held (disputes, payouts in progress)</td><td className="num">{formatMoney(balances.reserved)}</td></tr>
-          </tbody></table>}
-        </section>
-        <section className="panel">
-          <h3>Your books</h3>
-          <p className="small muted">From entries posted in ELEPAY: invoices, invoice payments and payroll. Sales collected through ELEPAY are not posted here automatically.</p>
-          {pl && <table className="lines"><tbody>
-            <tr><td>Revenue</td><td className="num">{formatMoney(pl.totalRevenuePesewas)}</td></tr>
-            <tr><td>Cost of goods sold</td><td className="num">-{formatMoney(pl.totalCogsPesewas)}</td></tr>
-            <tr className="total"><td>Gross profit</td><td className="num">{formatMoney(pl.grossProfitPesewas)}</td></tr>
-            <tr><td>Operating expenses</td><td className="num">-{formatMoney(pl.totalOperatingExpensePesewas)}</td></tr>
-            <tr className="total"><td>Net profit before tax</td><td className="num">{formatMoney(pl.netProfitPesewas)}</td></tr>
-          </tbody></table>}
-          {bs && <table className="lines" style={{ marginTop: ".8rem" }}><tbody>
-            <tr><td>Assets</td><td className="num">{formatMoney(bs.totalAssetsPesewas)}</td></tr>
-            <tr><td>Liabilities</td><td className="num">{formatMoney(bs.totalLiabilitiesPesewas)}</td></tr>
-            <tr><td>Equity (incl. profit to date)</td><td className="num">{formatMoney(bs.totalEquityPesewas + bs.netIncomePesewas)}</td></tr>
-            {!bs.isBalanced && <tr><td colSpan={2} className="error">The books do not balance; check recent entries.</td></tr>}
-          </tbody></table>}
-        </section>
-      </div>
-      <h3>Account balances on {to}</h3>
-      {accounts.length === 0 ? <p className="muted">No entries posted yet.</p> : (
-        <table className="grid">
-          <thead><tr><th>Code</th><th>Account</th><th>Debit</th><th>Credit</th></tr></thead>
-          <tbody>
-            {accounts.map((l) => <tr key={l.accountCode}><td className="mono">{l.accountCode}</td><td>{l.accountName}</td>
-              <td className="num">{l.debitBalancePesewas ? formatMoney(l.debitBalancePesewas) : ""}</td><td className="num">{l.creditBalancePesewas ? formatMoney(l.creditBalancePesewas) : ""}</td></tr>)}
-            {tb && <tr className="total"><td colSpan={2}>Total</td><td className="num">{formatMoney(tb.totalDebitPesewas)}</td><td className="num">{formatMoney(tb.totalCreditPesewas)}</td></tr>}
-          </tbody>
-        </table>
-      )}
-      <button className="secondary" style={{ marginTop: "1rem" }} onClick={() => window.print()}>Print</button>
+      {!paths && <p role="status">Choose a valid start and end date.</p>}
+      {paths && <section className="panel">
+        <h4>ELEPAY sales paid from {from} to {to}</h4>
+        <p className="small muted">Every sale paid to you through ELEPAY on these dates, by payment date. Refunds and fees are for those same sales.</p>
+        {salesQuery.loading && <p role="status">Loading sales for these dates…</p>}
+        {salesQuery.errorCode === "date_range_too_long" ? (
+          <p role="status">Sales summary: {salesQuery.error} Your books can still use the full date range.</p>
+        ) : !salesQuery.loading && !sales && (
+          <p role="alert">Couldn't load sales for these dates. <button type="button" className="secondary small" onClick={salesQuery.reload}>Retry sales</button></p>
+        )}
+        {sales && sales.totals.length === 0 && <p className="muted">No ELEPAY sales were paid on these dates.</p>}
+        {sales?.totals.map((t) => <table key={t.currency} className="lines"><tbody>
+          <tr><td>Sales collected ({t.currency})</td><td className="num">{formatMoney(t.sales, t.currency)}</td></tr>
+          <tr><td>Refunded to customers</td><td className="num">-{formatMoney(t.refunded, t.currency)}</td></tr>
+          <tr><td>ELEPAY fees</td><td className="num">-{formatMoney(t.elepayFees, t.currency)}</td></tr>
+          {t.marketplaceFees !== 0 && <tr><td>Marketplace commission and processing fees</td><td className="num">-{formatMoney(t.marketplaceFees, t.currency)}</td></tr>}
+          <tr className="total"><td>Net received</td><td className="num">{formatMoney(t.net, t.currency)}</td></tr>
+        </tbody></table>)}
+      </section>}
+      {paths && reportsLoading && <p role="status">Loading accounting reports…</p>}
+      {paths && !reportsLoading && !ready && <p role="alert">Couldn't load the accounting reports for these dates. <button type="button" className="secondary small" onClick={retryReports}>Retry reports</button></p>}
+      {paths && pl && bs && tb && <>
+        <div className="grid-2">
+          <section className="panel">
+            <h4>Profit and loss: {from} to {to}</h4>
+            <table className="lines"><tbody>
+              <tr><td>Revenue</td><td className="num">{bookMoney(pl.totalRevenuePesewas)}</td></tr>
+              <tr><td>Cost of goods sold</td><td className="num">{bookMoney(pl.totalCogsPesewas)}</td></tr>
+              <tr className="total"><td>Gross profit</td><td className="num">{bookMoney(pl.grossProfitPesewas)}</td></tr>
+              <tr><td>Operating expenses</td><td className="num">{bookMoney(pl.totalOperatingExpensePesewas)}</td></tr>
+              <tr className="total"><td>Net profit before tax</td><td className="num">{bookMoney(pl.netProfitPesewas)}</td></tr>
+            </tbody></table>
+          </section>
+          <section className="panel">
+            <h4>Balance sheet as of {to}</h4>
+            <table className="lines"><tbody>
+              <tr><td>Assets</td><td className="num">{bookMoney(bs.totalAssetsPesewas)}</td></tr>
+              <tr><td>Liabilities</td><td className="num">{bookMoney(bs.totalLiabilitiesPesewas)}</td></tr>
+              <tr><td>Equity (incl. profit to date)</td><td className="num">{bookMoney(bs.totalEquityPesewas + bs.netIncomePesewas)}</td></tr>
+              {!bs.isBalanced && <tr><td colSpan={2} className="error">The books do not balance; check recent entries.</td></tr>}
+            </tbody></table>
+          </section>
+        </div>
+        <h4>Trial balance as of {to}</h4>
+        {!tb.isBalanced && <p className="error" role="alert">Trial balance debits and credits do not match.</p>}
+        {accounts.length === 0 ? <p className="muted">No non-zero account balances on this date.</p> : (
+          <table className="grid">
+            <thead><tr><th>Code</th><th>Account</th><th>Debit</th><th>Credit</th></tr></thead>
+            <tbody>
+              {accounts.map(l => <tr key={l.accountCode}><td className="mono">{l.accountCode}</td><td>{l.accountName}</td>
+                <td className="num">{l.debitBalancePesewas ? bookMoney(l.debitBalancePesewas) : ""}</td>
+                <td className="num">{l.creditBalancePesewas ? bookMoney(l.creditBalancePesewas) : ""}</td></tr>)}
+              <tr className="total"><td colSpan={2}>Total</td><td className="num">{bookMoney(tb.totalDebitPesewas)}</td><td className="num">{bookMoney(tb.totalCreditPesewas)}</td></tr>
+            </tbody>
+          </table>
+        )}
+        <button type="button" className="secondary" style={{ marginTop: "1rem" }} onClick={() => window.print()}>Print</button>
+      </>}
     </div>
   );
 }

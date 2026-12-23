@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import QRCode from "qrcode";
+import { config } from "./config";
 import { formatMoney } from "./money";
 import { IconCopy } from "./ui/Icons";
 
@@ -28,7 +29,7 @@ export function bankInstructionState(instructions: BankInstructions | null | und
 /** Take only the optional payment payload from the current instructions; never encode account details. */
 export function activeBankQrPayload(instructions: BankInstructions | null | undefined, currency: string, now: number): string | null {
   const payload = instructions?.qrPayload;
-  return currency === "GHS" && bankInstructionState(instructions, now) === "ready"
+  return currency === config.defaultCurrency && bankInstructionState(instructions, now) === "ready"
     && typeof payload === "string" && payload.startsWith("000201") && payload.length <= 512 && !/[^\x20-\x7E]/.test(payload)
     ? payload : null;
 }

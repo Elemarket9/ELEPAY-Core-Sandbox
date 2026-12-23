@@ -8,11 +8,16 @@ Covers:
 - TC-T2-F-05: Transfer Exceeding Wallet Balance Rejection (HTTP 409)
 """
 import json
+import unittest
 from tests.e2e.framework.assertions import assert_http_status, sign_fx_partner
 from tests.e2e.framework.fixtures import local_phone, unique_id, unique_phone, unique_uuid
 from tests.e2e.framework.runner import OpaqueTestCase
 
 
+@unittest.skip(
+    "FX quote/transfer/inbound endpoints are not exposed by FxApi.java "
+    "(international payout routes removed per scripts/verify_fintech_scope.py)"
+)
 class TestFxBoundaries(OpaqueTestCase):
     """Test suite for FX quote expiration, single-use quote protection, and partner signature boundaries."""
 

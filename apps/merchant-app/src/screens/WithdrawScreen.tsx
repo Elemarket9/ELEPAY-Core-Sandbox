@@ -15,7 +15,10 @@ import {
   ElepayClient,
   formatMoney,
   getMobileConfig,
+  isDestinationReadyForPayout,
+  isMerchantActive,
   MerchantView,
+  merchantStatusNotice,
   createAttemptKeys,
   parseMoney,
   Payout,
@@ -27,6 +30,21 @@ import {
 interface Props {
   client: ElepayClient;
   merchant: MerchantView;
+}
+
+function formatLocalDateTime(iso: string): string {
+  const { locale, timeZone } = getMobileConfig();
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  try {
+    return date.toLocaleString(locale, {
+      dateStyle: "medium",
+      timeStyle: "short",
+      timeZone,
+    });
+  } catch {
+    return date.toISOString().slice(0, 16).replace("T", " ");
+  }
 }
 
 export function WithdrawScreen({ client, merchant }: Props) {
@@ -45,7 +63,10 @@ export function WithdrawScreen({ client, merchant }: Props) {
   const isOobPending = (d: SettlementDestination) =>
     Boolean(d.oobVerificationStatus && d.oobVerificationStatus !== "confirmed");
 
+  const seqRef = React.useRef(0);
+
   const load = useCallback(async () => {
+    const seq = ++seqRef.current;
     setRefreshing(true);
     try {
       const [b, dests, p] = await Promise.all([
@@ -53,23 +74,24 @@ export function WithdrawScreen({ client, merchant }: Props) {
         client.call<SettlementDestination[]>(`/v1/merchants/${merchant.id}/settlement-destinations`),
         client.call<Payout[]>(`/v1/merchants/${merchant.id}/payouts`),
       ]);
+      if (seq !== seqRef.current) return;
       setBalances(b);
       setDestinations(dests);
       setPayouts(p);
       setSelectedDest((prev) => {
-        const isEligible = (d: SettlementDestination) =>
-          d.verification === "verified"
-          && !(d.coolingOffUntil && Date.parse(d.coolingOffUntil) > Date.now())
-          && !isOobPending(d);
+        const isEligible = (d: SettlementDestination) => isDestinationReadyForPayout(d);
         return prev && dests.some((d) => d.id === prev && isEligible(d))
           ? prev
           : (dests.find(isEligible)?.id ?? "");
       });
       setError(null);
     } catch (e) {
+      if (seq !== seqRef.current) return;
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setRefreshing(false);
+      if (seq === seqRef.current) {
+        setRefreshing(false);
+      }
     }
   }, [client, merchant.id]);
 
@@ -77,6 +99,8 @@ export function WithdrawScreen({ client, merchant }: Props) {
     void load();
   }, [load]);
 
+  const active = isMerchantActive(merchant.status);
+  const statusNotice = merchantStatusNotice(merchant.status, "store");
   const withdrawKeys = React.useRef(createAttemptKeys()).current;
 
   async function confirmOob(destId: string) {
@@ -115,7 +139,7 @@ export function WithdrawScreen({ client, merchant }: Props) {
   }
 
   async function submitWithdraw() {
-    if (busy) return;
+    if (busy || !active) return;
     setError(null);
     setMsg(null);
     if (!selectedDest) {
@@ -158,6 +182,15 @@ export function WithdrawScreen({ client, merchant }: Props) {
       keyboardShouldPersistTaps="handled"
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void load()} tintColor={colors.green} />}
     >
+      {statusNotice && (
+        <View style={[styles.statusCard, statusNotice.tone === "danger" && styles.statusCardDanger]}>
+          <Text style={[styles.statusTitle, statusNotice.tone === "danger" && styles.statusTitleDanger]}>
+            {statusNotice.title}
+          </Text>
+          <Text style={styles.statusBody}>{statusNotice.body}</Text>
+        </View>
+      )}
+
       <View style={styles.card}>
         <View style={styles.balRow}>
           <Text style={styles.balLabel}>Available to withdraw</Text>
@@ -166,20 +199,24 @@ export function WithdrawScreen({ client, merchant }: Props) {
 
         <Text style={styles.label}>Verified Destination</Text>
         {destinations.length === 0 ? (
-          <Text style={styles.mutedText}>No settlement destinations configured on your merchant account.</Text>
+          <View style={styles.emptyDestBox}>
+            <Text style={styles.emptyDestTitle}>No payout destination yet</Text>
+            <Text style={styles.emptyDestText}>
+              Add a mobile money wallet or bank account in the Merchant Portal on the web under Payout Accounts, then confirm the email &amp; SMS code here.
+            </Text>
+          </View>
         ) : (
           <View style={styles.destList}>
             {destinations.map((d) => {
-              const verified = d.verification === "verified";
               const inCoolingOff = Boolean(d.coolingOffUntil && Date.parse(d.coolingOffUntil) > Date.now());
               const oobPending = isOobPending(d);
-              const selectable = verified && !inCoolingOff && !oobPending;
-              const active = selectedDest === d.id;
+              const selectable = isDestinationReadyForPayout(d);
+              const activeDest = selectedDest === d.id;
               return (
                 <View key={d.id} style={{ gap: 6 }}>
                   <Pressable
                     disabled={!selectable}
-                    style={[styles.destItem, active && styles.destItemActive, !selectable && { opacity: 0.55 }]}
+                    style={[styles.destItem, activeDest && styles.destItemActive, !selectable && { opacity: 0.55 }]}
                     onPress={() => setSelectedDest(d.id)}
                   >
                     <View style={{ flex: 1 }}>
@@ -191,16 +228,16 @@ export function WithdrawScreen({ client, merchant }: Props) {
                       </Text>
                       {inCoolingOff && (
                         <Text style={styles.warnSub}>
-                          Cooling off until {new Date(d.coolingOffUntil!).toUTCString()}
+                          Cooling off until {formatLocalDateTime(d.coolingOffUntil!)}
                         </Text>
                       )}
                       {oobPending && (
-                        <Text style={styles.warnSub}>Email/SMS verification required ({d.oobVerificationStatus})</Text>
+                        <Text style={styles.warnSub}>Confirm via your email &amp; SMS code below</Text>
                       )}
                     </View>
                     <View style={[styles.tag, selectable ? styles.tagOk : styles.tagWarn]}>
                       <Text style={[styles.tagText, selectable ? styles.tagTextOk : styles.tagTextWarn]}>
-                        {oobPending ? "VERIFY OOB" : inCoolingOff ? "COOLING OFF" : d.verification.toUpperCase()}
+                        {oobPending ? "VERIFY" : inCoolingOff ? "COOLING OFF" : d.verification.toUpperCase()}
                       </Text>
                     </View>
                   </Pressable>
@@ -245,6 +282,7 @@ export function WithdrawScreen({ client, merchant }: Props) {
           keyboardType="decimal-pad"
           value={amount}
           onChangeText={setAmount}
+          editable={active}
           placeholder="0.00"
           placeholderTextColor={colors.subtle}
         />
@@ -252,7 +290,11 @@ export function WithdrawScreen({ client, merchant }: Props) {
         {error && <Text style={styles.errorText}>{error}</Text>}
         {msg && <Text style={styles.okText}>{msg}</Text>}
 
-        <Pressable style={[styles.primaryBtn, busy && styles.disabledBtn]} disabled={busy} onPress={() => void submitWithdraw()}>
+        <Pressable
+          style={[styles.primaryBtn, (busy || !active || !selectedDest) && styles.disabledBtn]}
+          disabled={busy || !active || !selectedDest}
+          onPress={() => void submitWithdraw()}
+        >
           {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>Withdraw Funds</Text>}
         </Pressable>
       </View>
@@ -283,6 +325,33 @@ export function WithdrawScreen({ client, merchant }: Props) {
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.bg },
   content: { padding: spacing.md, paddingBottom: 32 },
+  statusCard: {
+    backgroundColor: colors.warnBg,
+    borderWidth: 1,
+    borderColor: colors.warnBorder,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginBottom: spacing.md,
+    gap: 4,
+  },
+  statusCardDanger: {
+    backgroundColor: colors.dangerBg,
+    borderColor: colors.dangerBorder,
+  },
+  statusTitle: { fontSize: 14, fontWeight: "800", color: colors.warn },
+  statusTitleDanger: { color: colors.danger },
+  statusBody: { fontSize: 13, color: colors.inkSecondary, lineHeight: 19 },
+  emptyDestBox: {
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.line,
+    borderRadius: radius.sm,
+    padding: spacing.md,
+    marginBottom: spacing.sm,
+    gap: 4,
+  },
+  emptyDestTitle: { fontSize: 13, fontWeight: "800", color: colors.ink },
+  emptyDestText: { fontSize: 12, color: colors.muted, lineHeight: 18 },
   card: {
     backgroundColor: colors.surface,
     borderRadius: radius.lg,

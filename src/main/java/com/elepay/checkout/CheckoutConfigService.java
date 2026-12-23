@@ -39,6 +39,9 @@ public class CheckoutConfigService {
     public static final SettingDefinition POS_GHQR_EXPIRY_MINUTES = SettingDefinition.whole(
             "checkout.pos_ghqr_expiry_minutes", CHECKOUT, "POS GhQR window", "How long a till GhQR code stays valid.",
             "minutes", 15, 1, 1440);
+    public static final SettingDefinition USSD_BILL_EXPIRY_MINUTES = SettingDefinition.whole(
+            "checkout.ussd_bill_expiry_minutes", CHECKOUT, "Dial to pay window",
+            "How long a till bill stays payable by USSD once its bill code is shown or printed.", "minutes", 120, 5, 1440);
 
     public static final SettingDefinition FEE_WALLET_BPS = feeBps("wallet", "ELEPAY wallet");
     public static final SettingDefinition FEE_WALLET_FIXED = feeFixed("wallet", "ELEPAY wallet");
@@ -82,7 +85,7 @@ public class CheckoutConfigService {
         @Override
         public List<SettingDefinition> settings() {
             return List.of(MAX_ALLOCATIONS, MAX_TOTAL, DELIVERY_CONFIRM_DAYS, SETTLEMENT_DELAY_HOURS, MAX_EXPIRY_MINUTES,
-                MAX_RESERVE_BPS, POS_EXPIRY_MINUTES, POS_GHQR_EXPIRY_MINUTES, FEE_WALLET_BPS, FEE_WALLET_FIXED,
+                MAX_RESERVE_BPS, POS_EXPIRY_MINUTES, POS_GHQR_EXPIRY_MINUTES, USSD_BILL_EXPIRY_MINUTES, FEE_WALLET_BPS, FEE_WALLET_FIXED,
                 FEE_MOMO_BPS, FEE_MOMO_FIXED, FEE_CARD_BPS, FEE_CARD_FIXED, FEE_GHQR_BPS, FEE_GHQR_FIXED,
                 FEE_BANK_BPS, FEE_BANK_FIXED, BANK_ACCOUNT_EXPIRY_MINUTES);
         }
@@ -114,6 +117,10 @@ public class CheckoutConfigService {
 
     public int posExpiryMinutes() {
         return settings.getInt(POS_EXPIRY_MINUTES);
+    }
+
+    public int ussdBillExpiryMinutes() {
+        return settings.getInt(USSD_BILL_EXPIRY_MINUTES);
     }
 
     public int posGhqrExpiryMinutes() {

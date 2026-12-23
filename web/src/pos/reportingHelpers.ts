@@ -294,16 +294,15 @@ export function filterLiveOrdersLocally(orders: LiveOrderSummary[], query: strin
 }
 
 /** Builds a clean download filename for a daily report CSV. */
-export function buildDailyReportCsvFilename(businessDate: string, branchName?: string | null): string {
-  const datePart = businessDate.replace(/[^0-9-]/g, "") || "report";
-  const branchSlug = branchName
-    ? branchName
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-+|-+$/g, "")
-    : "all-branches";
-  return `elepay-daily-report-${datePart}-${branchSlug || "all-branches"}.csv`;
+export function buildDailyReportCsvFilename(
+  report: Pick<DailyReport, "businessDate" | "branchId">, branchName?: string | null,
+): string {
+  const datePart = report.businessDate.replace(/[^0-9-]/g, "") || "report";
+  const slug = (value: string) => value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  const branchSlug = report.branchId === null
+    ? "all-branches"
+    : slug(branchName ?? "") || ["branch", slug(report.branchId)].filter(Boolean).join("-");
+  return `elepay-daily-report-${datePart}-${branchSlug}.csv`;
 }
 
 /** Serializes a DailyReport into a multi-section RFC 4180 CSV document. */
@@ -397,4 +396,14 @@ export function formatDailyReportCsv(report: DailyReport, branchName?: string | 
   }
 
   return lines.join("\r\n");
+}
+
+
+/** No explicit branch allows the server to return the caller’s assigned branch. */
+export function dailyReportMatches(
+  report: Pick<DailyReport, "merchantId" | "businessDate" | "branchId"> | null,
+  merchantId: string, date: string, requestedBranch: string,
+): boolean {
+  return !!report && report.merchantId === merchantId && report.businessDate === date
+    && (!requestedBranch || report.branchId === requestedBranch);
 }

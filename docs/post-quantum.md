@@ -11,10 +11,12 @@ ELEPAY protects long-lived integrity and secrecy against a future quantum comput
 | Audit checkpoints, existing (v1) | Separate Ed25519 and ML-DSA-65 signatures; both must verify | Still verified, no longer written |
 | Checkpoint key trust (audit finding M4) | Signing keys pinned by fingerprint in `elepay.integrity.trusted-checkpoint-keys`; keys stored in the database are not trusted on their own | Required in production |
 | Balance snapshots, short codes, PINs | HMAC-SHA-512 / keyed HMAC subkeys (symmetric) | In production |
-| Edge TLS (nginx) | `X25519MLKEM768` only; TLS 1.3 | Reference edge configuration; verify the CDN and deployed edge separately |
+| Edge TLS (nginx) | `X25519MLKEM768:X25519:prime256v1` (hybrid PQ preferred, classical fallback for legacy mobile/partner clients); TLS 1.3 | Reference edge configuration; verify the CDN and deployed edge separately |
 | App-originated TLS (rails, banks, internal mTLS) | `PostQuantumTlsContextFactory`: TLS 1.3 only, `X25519MLKEM768` then X25519 | Implemented for custodian host-to-host transport; peer negotiation must be verified. |
-| Long-lived secrets (key-encryption keys, exported checkpoints, backups) | `HybridKem` sealed envelopes: X25519 + ML-KEM-768, HKDF-SHA-384, AES-256-GCM | Production backup tooling separately uses age hybrid recipients; the Java envelope is not used for backups. |
-| Staff JWTs | RS256/ES256, with ML-DSA verification supported in `JwksService` | Classical until the identity provider issues ML-DSA tokens |
+| Long-lived secrets (key-encryption keys, exported checkpoints, backups) | `HybridKem` sealed envelopes: X25519 + ML-KEM-768, HKDF-SHA-384, AES-256-GCM | Available via `POST /v1/ops/audit/checkpoints/latest/sealed` and Ops Console (`Seal for PQ off-site archive`); PostgreSQL backups separately use `age` hybrid recipients. |
+| Native auth tokens (`elepay-native` JWTs) | `ES256` default; `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87` (`MlDsaTokenSignerFactory`, `kty=AKP`) supported for signing, JWKS publication, and zero-downtime rollover | Ready to switch via `ELEPAY_AUTH_TOKEN_ALGORITHM=ML-DSA-65` |
+| External OIDC / Staff JWTs | RS256/ES256, with ML-DSA verification supported in `JwksService` | Classical until the external identity provider issues ML-DSA tokens |
+| Production downgrade & posture guards | `ProductionSafetyCheck`, `ZeroTrustTransportCheck`, and `CriticalControlsCheck` enforce ML-DSA/ML-KEM suites, `hybrid-pq` TLS provider & groups, valid checkpoint pins, callback window bounds (30–600 s), TLS 1.2/1.3 floor on PostgreSQL, and 4 wired money-control components (`Wallets`, `Payouts`, `CheckoutCompletionService`, `CheckoutRefundService`) | Enforced fail-closed at boot; live status at `GET /v1/ops/security/posture` |
 | TLS to PostgreSQL and Redis, outbound HTTP through SunJSSE | Classical (X25519 / P-256) | Not PQ: JDK 25's SunJSSE has no hybrid groups |
 
 ## Algorithm suites (crypto agility)
@@ -67,9 +69,10 @@ Binding the X25519 ciphertext and public key follows the X-Wing analysis. Tests 
 ## Operators
 
 - `IntegrityKeys.main` prints integrity keys and `ELEPAY_INTEGRITY_TRUSTED_CHECKPOINT_KEYS` (the fingerprint to pin).
-- `com.elepay.security.pqc.PqcKeyGenerator` prints a hybrid signing identity and an X25519 + ML-KEM-768 recipient key pair (private keys as base64 PKCS#8, public keys as base64 X.509), with key ids and fingerprints. Run it with `java -Dloader.main=com.elepay.security.pqc.PqcKeyGenerator -cp app.jar org.springframework.boot.loader.launch.PropertiesLauncher`.
+- `com.elepay.security.pqc.PqcKeyGenerator` prints a hybrid signing identity, an X25519 + ML-KEM-768 recipient key pair for sealed envelopes, and a post-quantum `ML-DSA-65` native auth token signing key pair (`ELEPAY_AUTH_TOKEN_ALGORITHM=ML-DSA-65`, `ELEPAY_AUTH_TOKEN_SIGNING_KEY`, plus public key, key id, and fingerprint). Run it with `java -Dloader.main=com.elepay.security.pqc.PqcKeyGenerator -cp app.jar org.springframework.boot.loader.launch.PropertiesLauncher`.
+- Inspect live non-secret cryptographic posture and guardrails at `GET /v1/ops/security/posture` (`VIEW_RISK`), and export the latest signed audit checkpoint sealed to an off-site hybrid recipient with `POST /v1/ops/audit/checkpoints/latest/sealed` (`VIEW_RISK`). Both are available in the Ops console under **Audit integrity & post-quantum security**.
 - Put private keys only in the secrets manager. Publish fingerprints out of band (runbook, auditor letter) as well as at `/v1/public/integrity/keys`.
-- **In production, set `ELEPAY_INTEGRITY_TRUSTED_CHECKPOINT_KEYS` before go-live.** Production Compose requires this value. The checkpoint writer refuses unpinned keys or a non-hybrid signing suite in production; the verifier continues to support historical suites subject to policy. When you rotate the signing key, add the new fingerprint next to the old one. Keep the old one while old checkpoints must verify.
+- **In production, set `ELEPAY_INTEGRITY_TRUSTED_CHECKPOINT_KEYS` before go-live.** Production Compose requires this value. The checkpoint writer refuses unpinned keys or a non-hybrid signing suite in production; `ProductionSafetyCheck` and `ZeroTrustTransportCheck` also refuse classical-only suite/TLS downgrades, malformed pins, and unsupported native token algorithms. When you rotate the signing key, add the new fingerprint next to the old one. Keep the old one while old checkpoints must verify.
 
 ## Libraries and maturity
 

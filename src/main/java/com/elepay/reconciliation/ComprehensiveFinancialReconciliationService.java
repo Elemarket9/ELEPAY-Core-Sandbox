@@ -244,7 +244,7 @@ public class ComprehensiveFinancialReconciliationService {
         long expectedInTransit = reservedInTransitSum == null ? 0L : reservedInTransitSum;
         long actualInTransitLedger = 0L;
         for (String ccy : crossCellCurrencies) {
-            actualInTransitLedger += ledger.rawBalance("system:cross_cell_in_transit:" + ccy);
+            actualInTransitLedger += ledger.balance("system:cross_cell_in_transit:" + ccy);
         }
         long crossCellVariance = actualInTransitLedger - expectedInTransit;
         if (crossCellVariance != 0L) {

@@ -19,11 +19,39 @@ public class DynamicCreditLimitService {
     private final long expansionCooldownHours;
 
     private com.elepay.common.SettingValues liveSettings;
+    private volatile long maxBaselineMultiplier = 5L;
+    private volatile double delinquencyCurtailFactor = 0.50;
+    private volatile int highRefundRateBps = 500;
+    private volatile double refundCurtailFactor = 0.80;
+    private volatile double expansionGrowthThreshold = 1.25;
+    private volatile double expansionFactor = 1.20;
+    private volatile double contractionTrendThreshold = 0.70;
+    private volatile double contractionFactor = 0.85;
 
     /** Business thresholds are console settings (maker-checker), not environment variables. */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setPlatformSettings(com.elepay.common.PlatformSettings platformSettings) {
         this.liveSettings = platformSettings;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setPolicyFactors(
+            @org.springframework.beans.factory.annotation.Value("${elepay.credit.limit.max-baseline-multiplier:5}") long maxBaselineMultiplier,
+            @org.springframework.beans.factory.annotation.Value("${elepay.credit.limit.delinquency-curtail-factor:0.50}") double delinquencyCurtailFactor,
+            @org.springframework.beans.factory.annotation.Value("${elepay.credit.limit.high-refund-rate-bps:500}") int highRefundRateBps,
+            @org.springframework.beans.factory.annotation.Value("${elepay.credit.limit.refund-curtail-factor:0.80}") double refundCurtailFactor,
+            @org.springframework.beans.factory.annotation.Value("${elepay.credit.limit.expansion-growth-threshold:1.25}") double expansionGrowthThreshold,
+            @org.springframework.beans.factory.annotation.Value("${elepay.credit.limit.expansion-factor:1.20}") double expansionFactor,
+            @org.springframework.beans.factory.annotation.Value("${elepay.credit.limit.contraction-trend-threshold:0.70}") double contractionTrendThreshold,
+            @org.springframework.beans.factory.annotation.Value("${elepay.credit.limit.contraction-factor:0.85}") double contractionFactor) {
+        if (maxBaselineMultiplier >= 1L) this.maxBaselineMultiplier = maxBaselineMultiplier;
+        if (delinquencyCurtailFactor > 0.0 && delinquencyCurtailFactor <= 1.0) this.delinquencyCurtailFactor = delinquencyCurtailFactor;
+        if (highRefundRateBps >= 0) this.highRefundRateBps = highRefundRateBps;
+        if (refundCurtailFactor > 0.0 && refundCurtailFactor <= 1.0) this.refundCurtailFactor = refundCurtailFactor;
+        if (expansionGrowthThreshold > 1.0) this.expansionGrowthThreshold = expansionGrowthThreshold;
+        if (expansionFactor > 1.0) this.expansionFactor = expansionFactor;
+        if (contractionTrendThreshold > 0.0 && contractionTrendThreshold < 1.0) this.contractionTrendThreshold = contractionTrendThreshold;
+        if (contractionFactor > 0.0 && contractionFactor <= 1.0) this.contractionFactor = contractionFactor;
     }
 
     private long expansionCooldownHours() {
@@ -129,7 +157,7 @@ public class DynamicCreditLimitService {
         long newLimit = currentLimit;
         String reason;
         double healthScore = 75.0;
-        long policyMaxCeiling = Math.min(hardCeilingPesewas, Math.multiplyExact(profile.baselineLimitPesewas(), 5L));
+        long policyMaxCeiling = Math.min(hardCeilingPesewas, Math.multiplyExact(profile.baselineLimitPesewas(), maxBaselineMultiplier));
 
         boolean recentlyExpanded = locked.lastAdjustedAt() != null
                 && locked.lastAdjustedAt().isAfter(java.time.OffsetDateTime.now().minusHours(expansionCooldownHours()))
@@ -139,33 +167,34 @@ public class DynamicCreditLimitService {
         boolean preserveLastAdjustedAt = false;
 
         if (hasDelinquencies) {
-            // Immediate curtailment down to current utilization or 50% cut
-            newLimit = Math.max(profile.utilizationPesewas(), Math.round(currentLimit * 0.50));
+            // Immediate curtailment down to current utilization or configured cut
+            newLimit = Math.max(profile.utilizationPesewas(), Math.round(currentLimit * delinquencyCurtailFactor));
             healthScore = 30.0;
             reason = "Curtailed credit limit due to active delinquency";
-        } else if (refundRateBps > 500) {
-            // Elevated refund rate -> curtail 20%
-            newLimit = Math.max(profile.utilizationPesewas(), Math.round(currentLimit * 0.80));
+        } else if (refundRateBps > highRefundRateBps) {
+            newLimit = Math.max(profile.utilizationPesewas(), Math.round(currentLimit * refundCurtailFactor));
             healthScore = 50.0;
-            reason = "Contracted limit by 20% due to elevated refund rate (" + (refundRateBps / 100.0) + "%)";
-        } else if (salesTrendRatio >= 1.25) {
-            // Cooldown guard: prevent unbounded 1.2^N compounding within 24h of a prior expansion
+            reason = "Contracted limit by " + Math.round((1.0 - refundCurtailFactor) * 100)
+                    + "% due to elevated refund rate (" + (refundRateBps / 100.0) + "%)";
+        } else if (salesTrendRatio >= expansionGrowthThreshold) {
+            // Cooldown guard: prevent unbounded compounding within cooldown window
             if (recentlyExpanded) {
                 newLimit = currentLimit;
                 healthScore = 90.0;
                 reason = "Maintained existing limit; expansion cooldown active";
                 preserveLastAdjustedAt = true;
             } else {
-                long expanded = Math.round(currentLimit * 1.20);
+                long expanded = Math.round(currentLimit * expansionFactor);
                 newLimit = Math.max(profile.utilizationPesewas(), Math.min(policyMaxCeiling, expanded));
                 healthScore = 90.0;
-                reason = "Expanded limit by 20% based on strong sales growth (" + Math.round(salesTrendRatio * 100) + "%)";
+                reason = "Expanded limit by " + Math.round((expansionFactor - 1.0) * 100)
+                        + "% based on strong sales growth (" + Math.round(salesTrendRatio * 100) + "%)";
             }
-        } else if (salesTrendRatio <= 0.70) {
-            // Sales contraction (-30%) -> decrease limit by 15%
-            newLimit = Math.max(profile.utilizationPesewas(), Math.round(currentLimit * 0.85));
+        } else if (salesTrendRatio <= contractionTrendThreshold) {
+            newLimit = Math.max(profile.utilizationPesewas(), Math.round(currentLimit * contractionFactor));
             healthScore = 55.0;
-            reason = "Decreased limit by 15% reflecting 30%+ sales decline";
+            reason = "Decreased limit by " + Math.round((1.0 - contractionFactor) * 100)
+                    + "% reflecting sales decline";
         } else if (recentlyExpanded) {
             reason = "Maintained existing limit; expansion cooldown active";
             healthScore = 80.0;

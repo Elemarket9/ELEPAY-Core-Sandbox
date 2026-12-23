@@ -43,6 +43,11 @@ public class DeveloperService {
             "mandate.cancelled", "settlement.completed", "fx.transfer.paid", "fx.transfer.failed",
             "fx.transfer.returned");
 
+    private static final Set<String> SUPPORTED_EVENT_TYPE_SET = Set.copyOf(SUPPORTED_EVENT_TYPES);
+    private static final Set<String> SUPPORTED_EVENT_GROUPS = SUPPORTED_EVENT_TYPES.stream()
+            .map(e -> e.substring(0, e.indexOf('.')))
+            .collect(java.util.stream.Collectors.toUnmodifiableSet());
+
     private final JdbcClient db;
     private final MerchantAccess access;
     private final Audit audit;
@@ -118,7 +123,10 @@ public class DeveloperService {
     public ApiKeyCreated createApiKey(UUID merchantId, String label, String environment, List<String> scopes,
                                       String keyType, List<String> allowedIps, String createdBy) {
         access.require(merchantId, MerchantAccess.Permission.MANAGE);
-        String env = ("test".equalsIgnoreCase(environment)) ? "test" : "live";
+        String env = normalizeEnvironment(environment);
+        if ("live".equals(env)) {
+            requireActiveMerchant(merchantId, "Your business must be approved and active before creating live API keys");
+        }
         if (scopes != null && !scopes.isEmpty() && !ALLOWED_SCOPES.containsAll(scopes)) {
             throw ApiException.badRequest("invalid_scope", "Valid scopes: " + ALLOWED_SCOPES);
         }
@@ -131,9 +139,29 @@ public class DeveloperService {
         return new ApiKeyCreated(key.id(), key.prefix(), key.secret(), env, label, key.scopes(), OffsetDateTime.now(), key.signingSecret());
     }
 
+    static String normalizeEnvironment(String environment) {
+        if (environment == null || environment.isBlank()) {
+            return "live";
+        }
+        String normalized = environment.trim().toLowerCase(Locale.ROOT);
+        if (!"live".equals(normalized) && !"test".equals(normalized)) {
+            throw ApiException.badRequest("invalid_environment", "Use live or test");
+        }
+        return normalized;
+    }
+
+    private void requireActiveMerchant(UUID merchantId, String message) {
+        var merchant = access.find(merchantId)
+                .orElseThrow(() -> ApiException.notFound("Merchant not found"));
+        if (!"active".equals(merchant.status())) {
+            throw ApiException.conflict("merchant_not_active", message);
+        }
+    }
+
     public List<ApiKeyView> listApiKeys(UUID merchantId, String environment) {
         access.require(merchantId, MerchantAccess.Permission.MANAGE);
-        return apiKeys.listWithEnvironment(merchantId, environment).stream().map(k -> new ApiKeyView(k.id(),
+        String envFilter = (environment == null || environment.isBlank()) ? null : normalizeEnvironment(environment);
+        return apiKeys.listWithEnvironment(merchantId, envFilter).stream().map(k -> new ApiKeyView(k.id(),
                 k.prefix(), k.environment(), k.label(), k.scopes(), k.createdAt(), k.revokedAt(), k.lastUsedAt(),
                 k.expiresAt())).toList();
     }
@@ -172,6 +200,10 @@ public class DeveloperService {
                     "Paired device keys (" + old.keyType() + ") cannot be rotated via the developer portal; revoke and re-pair the device");
         }
 
+        if ("live".equalsIgnoreCase(old.environment())) {
+            requireActiveMerchant(merchantId, "Your business must be approved and active before rotating live API keys");
+        }
+
         OffsetDateTime oldKeyExpiresAt = null;
         if (overlapHours == 0) {
             if (!revokeApiKey(merchantId, oldKeyId, rotatedBy)) {
@@ -194,17 +226,50 @@ public class DeveloperService {
 
     // --- 2. Webhook Endpoints ---
 
+    static List<String> validateEventTypes(List<String> eventTypes) {
+        List<String> validated = new ArrayList<>(eventTypes.size());
+        for (String raw : eventTypes) {
+            if (raw == null || raw.isBlank()) {
+                throw ApiException.badRequest("invalid_event_type", "Webhook event type cannot be blank");
+            }
+            String eventType = raw.trim();
+            boolean valid = "*".equals(eventType)
+                    || SUPPORTED_EVENT_TYPE_SET.contains(eventType)
+                    || (eventType.endsWith(".*") && SUPPORTED_EVENT_GROUPS.contains(eventType.substring(0, eventType.length() - 2)));
+            if (!valid) {
+                throw ApiException.badRequest("invalid_event_type",
+                        "Unsupported webhook event type '" + eventType + "'. Use '*', '<group>.*', or a supported event type.");
+            }
+            validated.add(eventType);
+        }
+        return validated.stream().distinct().toList();
+    }
+
+    private boolean allowHttpWebhooks;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setAllowHttpWebhooks(@org.springframework.beans.factory.annotation.Value("${elepay.outbound.allow-http:false}") boolean allowHttpWebhooks) {
+        this.allowHttpWebhooks = allowHttpWebhooks;
+    }
+
+    private void validateWebhookUrl(String url, String environment) {
+        boolean requireHttps = "live".equalsIgnoreCase(environment) && !allowHttpWebhooks;
+        String pattern = requireHttps ? "^https://.+" : "^https?://.+";
+        if (url == null || !url.matches(pattern)) {
+            throw ApiException.badRequest("invalid_url",
+                    requireHttps ? "Live webhook URLs must start with https://" : "URL must start with http:// or https://");
+        }
+    }
+
     @Transactional
     public WebhookEndpointCreated registerWebhook(UUID merchantId, String url, String environment,
                                                   List<String> eventTypes, String description, String createdBy) {
         access.require(merchantId, MerchantAccess.Permission.MANAGE);
-        if (url == null || !url.matches("^https?://.+")) {
-            throw ApiException.badRequest("invalid_url", "URL must start with http:// or https://");
-        }
-        String env = ("test".equalsIgnoreCase(environment)) ? "test" : "live";
+        String env = normalizeEnvironment(environment);
+        validateWebhookUrl(url, env);
         List<String> events = (eventTypes == null || eventTypes.isEmpty())
                 ? List.copyOf(DEFAULT_EVENT_TYPES)
-                : eventTypes.stream().distinct().toList();
+                : validateEventTypes(eventTypes);
 
         byte[] bytes = new byte[24];
         RANDOM.nextBytes(bytes);
@@ -221,7 +286,8 @@ public class DeveloperService {
 
     public List<WebhookEndpointView> listWebhooks(UUID merchantId, String environment) {
         access.require(merchantId, MerchantAccess.Permission.MANAGE);
-        return webhooks.endpoints(merchantId, environment).stream().map(e -> new WebhookEndpointView(e.id(), e.url(),
+        String envFilter = (environment == null || environment.isBlank()) ? null : normalizeEnvironment(environment);
+        return webhooks.endpoints(merchantId, envFilter).stream().map(e -> new WebhookEndpointView(e.id(), e.url(),
                 maskSecret(e.secret()), e.environment(), e.description(), e.eventTypes(), e.active(), e.failureCount(),
                 e.lastDeliveryAt(), e.createdAt())).toList();
     }
@@ -235,11 +301,13 @@ public class DeveloperService {
     public boolean updateWebhook(UUID merchantId, UUID endpointId, String url, List<String> eventTypes,
                                  Boolean active, String description) {
         access.require(merchantId, MerchantAccess.Permission.MANAGE);
-        if (webhooks.endpoint(merchantId, endpointId).isEmpty()) throw ApiException.notFound("Webhook endpoint not found");
-        if (url != null && !url.matches("^https?://.+")) {
-            throw ApiException.badRequest("invalid_url", "URL must start with http:// or https://");
+        var existing = webhooks.endpoint(merchantId, endpointId)
+                .orElseThrow(() -> ApiException.notFound("Webhook endpoint not found"));
+        if (url != null) {
+            validateWebhookUrl(url, existing.environment());
         }
-        return webhooks.updateEndpoint(merchantId, endpointId, url, eventTypes, active, description);
+        List<String> validatedEvents = eventTypes == null ? null : validateEventTypes(eventTypes);
+        return webhooks.updateEndpoint(merchantId, endpointId, url, validatedEvents, active, description);
     }
 
     @Transactional
@@ -418,6 +486,43 @@ public class DeveloperService {
         webhooks.recordDeliveryOutcome(endpointId, "DELIVERED".equals(status));
 
         return new ReplayResult(logId, "DELIVERED".equals(status), statusCode, responseBody, durationMs);
+    }
+
+    @org.springframework.context.event.EventListener
+    void onAutomaticWebhookDelivery(Webhooks.DeliveryAttempt attempt) {
+        String headersJson = attempt.signature() != null
+                ? """
+                  {
+                    "Content-Type": "application/json",
+                    "Elepay-Event-Id": "%s",
+                    "Elepay-Signature": "%s"
+                  }""".formatted(attempt.eventId(), attempt.signature())
+                : """
+                  {
+                    "Content-Type": "application/json",
+                    "Elepay-Event-Id": "%s"
+                  }""".formatted(attempt.eventId());
+        db.sql("""
+                INSERT INTO webhook_delivery_log (id, delivery_id, endpoint_id, event_id, merchant_id,
+                       event_type, request_url, request_headers, request_payload, response_code,
+                       response_body, duration_ms, status, attempt_number, is_manual_retry)
+                VALUES (:id, :did, :epid, :evid, :m, :etype, :url, :rheaders::jsonb, :rpayload::jsonb,
+                        :code, :rbody, :dur, :status, :attempt, false)""")
+                .param("id", UUID.randomUUID())
+                .param("did", UUID.randomUUID())
+                .param("epid", attempt.endpointId())
+                .param("evid", attempt.eventId())
+                .param("m", attempt.merchantId())
+                .param("etype", attempt.eventType())
+                .param("url", attempt.url())
+                .param("rheaders", headersJson)
+                .param("rpayload", attempt.payload())
+                .param("code", attempt.responseCode())
+                .param("rbody", attempt.responseBody())
+                .param("dur", attempt.durationMs())
+                .param("status", attempt.status())
+                .param("attempt", attempt.attemptNumber())
+                .update();
     }
 
     // --- 4. Client SDK Code Snippet Generators ---

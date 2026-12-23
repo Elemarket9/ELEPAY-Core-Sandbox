@@ -110,17 +110,51 @@ public class Reporting {
         return out.toString();
     }
 
+    private com.elepay.common.SettingValues liveSettings;
+    private volatile String regulatorName = "Bank of Ghana";
+    private volatile String regulatoryFramework = "Payment Systems and Services Act (Act 987)";
+    private volatile String institutionName = "ELEPAY Ghana Limited";
+    private volatile String fiuRegulatorName = "Financial Intelligence Centre (FIC) Ghana";
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setPlatformSettings(com.elepay.common.PlatformSettings platformSettings) {
+        this.liveSettings = platformSettings;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setRegulatoryMetadata(
+            @org.springframework.beans.factory.annotation.Value("${elepay.regulatory.name:Bank of Ghana}") String regulatorName,
+            @org.springframework.beans.factory.annotation.Value("${elepay.regulatory.framework:Payment Systems and Services Act (Act 987)}") String regulatoryFramework,
+            @org.springframework.beans.factory.annotation.Value("${elepay.regulatory.institution:ELEPAY Ghana Limited}") String institutionName,
+            @org.springframework.beans.factory.annotation.Value("${elepay.regulatory.fiu-name:Financial Intelligence Centre (FIC) Ghana}") String fiuRegulatorName) {
+        if (regulatorName != null && !regulatorName.isBlank()) this.regulatorName = regulatorName.strip();
+        if (regulatoryFramework != null && !regulatoryFramework.isBlank()) this.regulatoryFramework = regulatoryFramework.strip();
+        if (institutionName != null && !institutionName.isBlank()) this.institutionName = institutionName.strip();
+        if (fiuRegulatorName != null && !fiuRegulatorName.isBlank()) this.fiuRegulatorName = fiuRegulatorName.strip();
+    }
+
+    private double statutoryCtrThresholdGhs() {
+        long pesewas = liveSettings != null
+                ? liveSettings.getLong(ComplianceSettings.STRUCTURING_THRESHOLD)
+                : 2_000_000L;
+        return pesewas / 100.0;
+    }
+
+    private static String refSuffix() {
+        return UUID.randomUUID().toString().substring(0, 8).toUpperCase(java.util.Locale.ROOT);
+    }
+
     public RegulatoryReport generateBogEmiMonthlyReport(YearMonth period, BogEmiMetrics metrics, UUID preparedBy) {
         Objects.requireNonNull(period, "period cannot be null");
         Objects.requireNonNull(metrics, "metrics cannot be null");
         Objects.requireNonNull(preparedBy, "preparedBy cannot be null");
 
-        String ref = "BOG-EMI-" + period + "-" + System.currentTimeMillis() % 10_000;
+        String ref = "BOG-EMI-" + period + "-" + refSuffix();
         String jsonPayload = String.format("""
                 {
-                  "regulator": "Bank of Ghana",
-                  "framework": "Payment Systems and Services Act (Act 987)",
-                  "institution": "ELEPAY Ghana Limited",
+                  "regulator": "%s",
+                  "framework": "%s",
+                  "institution": "%s",
                   "reportingPeriod": "%s",
                   "metrics": {
                     "totalTransactionCount": %d,
@@ -133,6 +167,9 @@ public class Reporting {
                   }
                 }
                 """,
+                escapeJson(regulatorName),
+                escapeJson(regulatoryFramework),
+                escapeJson(institutionName),
                 escapeJson(period.toString()),
                 metrics.totalTransactionCount(),
                 metrics.totalVolumePesewas() / 100.0,
@@ -149,12 +186,12 @@ public class Reporting {
         Objects.requireNonNull(entries, "entries cannot be null");
         Objects.requireNonNull(preparedBy, "preparedBy cannot be null");
 
-        String ref = "FIC-CTR-" + period + "-" + System.currentTimeMillis() % 10_000;
+        String ref = "FIC-CTR-" + period + "-" + refSuffix();
         StringBuilder sb = new StringBuilder();
         sb.append("{\n");
-        sb.append("  \"regulator\": \"Financial Intelligence Centre (FIC) Ghana\",\n");
+        sb.append("  \"regulator\": \"").append(escapeJson(fiuRegulatorName)).append("\",\n");
         sb.append("  \"reportType\": \"Cash Transaction Report (CTR)\",\n");
-        sb.append("  \"statutoryThresholdGhs\": 20000.00,\n");
+        sb.append(String.format(java.util.Locale.ROOT, "  \"statutoryThresholdGhs\": %.2f,\n", statutoryCtrThresholdGhs()));
         sb.append("  \"period\": \"").append(escapeJson(period)).append("\",\n");
         sb.append("  \"recordCount\": ").append(entries.size()).append(",\n");
         sb.append("  \"transactions\": [\n");
@@ -182,7 +219,7 @@ public class Reporting {
         Objects.requireNonNull(entries, "entries cannot be null");
         Objects.requireNonNull(preparedBy, "preparedBy cannot be null");
 
-        String ref = "FIC-STR-" + period + "-" + System.currentTimeMillis() % 10_000;
+        String ref = "FIC-STR-" + period + "-" + refSuffix();
         StringBuilder sb = new StringBuilder();
         sb.append("{\n");
         sb.append("  \"regulator\": \"Financial Intelligence Centre (FIC) Ghana\",\n");

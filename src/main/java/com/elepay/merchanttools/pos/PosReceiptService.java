@@ -6,7 +6,6 @@ import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.ThreadLocalRandom;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -71,6 +70,17 @@ public class PosReceiptService {
             OffsetDateTime createdAt
     ) {}
 
+    record ReceiptTime(boolean offlineSale, OffsetDateTime tillSaleAt) {}
+
+    ReceiptTime receiptTime(PosOrderService.PosOrder order) {
+        boolean offlineSale = PosOrderService.OFFLINE_ORDER_TYPE.equals(order.orderType());
+        if (!offlineSale) return new ReceiptTime(false, null);
+        return new ReceiptTime(true, db.sql("SELECT offline_till_sale_at FROM pos_order WHERE id = :id")
+                .param("id", order.id())
+                .query((rs, row) -> Optional.ofNullable(rs.getObject(1, OffsetDateTime.class)))
+                .single().orElse(null));
+    }
+
     public static String generateReceiptNumber() {
         String date = LocalDate.now().format(DateTimeFormatter.BASIC_ISO_DATE);
         String rand = UUID.randomUUID().toString().replace("-", "").substring(0, 8).toUpperCase();
@@ -111,7 +121,10 @@ public class PosReceiptService {
         sb.append("========================================\n");
         sb.append("Receipt No: ").append(receiptNumber).append("\n");
         sb.append("Order No  : ").append(order.orderNumber()).append("\n");
-        sb.append("Date      : ").append(OffsetDateTime.now().format(DateTimeFormatter.RFC_1123_DATE_TIME)).append("\n");
+        ReceiptTime time = receiptTime(order);
+        String timeLabel = time.tillSaleAt() != null ? "Paid (till): " : time.offlineSale() ? "Recorded   : " : "Date       : ";
+        OffsetDateTime shownAt = time.tillSaleAt() != null ? time.tillSaleAt() : OffsetDateTime.now();
+        sb.append(timeLabel).append(shownAt.format(DateTimeFormatter.RFC_1123_DATE_TIME)).append("\n");
         sb.append("----------------------------------------\n");
         sb.append(String.format("%-20s %4s %12s\n", "ITEM", "QTY", "TOTAL (" + defaultCurrency + ")"));
         sb.append("----------------------------------------\n");
@@ -132,7 +145,7 @@ public class PosReceiptService {
             sb.append(String.format("%-25s %12s\n", "Tip:", formatMinorUnits(order.tipPesewas())));
         }
         sb.append("========================================\n");
-        sb.append(String.format("%-25s %12s %s\n", "TOTAL DUE:", formatMinorUnits(order.totalPesewas()), defaultCurrency));
+        sb.append(String.format("%-25s %12s %s\n", "TOTAL PAID:", formatMinorUnits(order.paidPesewas()), defaultCurrency));
         sb.append("========================================\n");
 
         sb.append("PAYMENTS:\n");

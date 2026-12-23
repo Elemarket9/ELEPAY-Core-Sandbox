@@ -36,6 +36,14 @@ public class KdsService {
     private final KdsPrintService printing;
     private final int syncOverlapSeconds;
     private final int syncPageSize;
+    private volatile String businessTimezone = "Africa/Accra";
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setBusinessTimezone(@org.springframework.beans.factory.annotation.Value("${elepay.business.timezone:Africa/Accra}") String timezone) {
+        if (timezone != null && !timezone.isBlank()) {
+            this.businessTimezone = java.time.ZoneId.of(timezone.strip()).getId();
+        }
+    }
 
     public KdsService(JdbcClient db, KitchenStationService stations, KdsPrintService printing) {
         this(db, stations, printing, SYNC_OVERLAP_SECONDS, SYNC_PAGE);
@@ -210,6 +218,91 @@ public class KdsService {
         return createTicket(merchantId, orderId, tableId, diningMode, serverName, course, items, notes, clientRef, 1);
     }
 
+    private record OrderForKitchen(UUID branchId, String status) {}
+    private record TableForKitchen(UUID branchId, UUID currentOrderId) {}
+    private record BilledDish(UUID id, String itemName, BigDecimal quantity, String modifiersJson, String course, String notes) {
+        KdsItemInput kitchenInput() {
+            String details = modifiersJson != null && !modifiersJson.isBlank() && !"[]".equals(modifiersJson.trim())
+                    ? modifiersJson : notes != null && !notes.isBlank() ? notes : modifiersJson;
+            return new KdsItemInput(id, itemName, quantity, details, course);
+        }
+    }
+
+    /**
+     * Sending dishes from a device or the API: a dish already on a live ticket, or voided, is refused so the kitchen
+     * never cooks one billed plate twice (restaurant audit 2026-12-20). The till's own round firing only sends
+     * dishes it has not sent yet.
+     */
+    @Transactional
+    public KdsTicket sendDishes(UUID merchantId, UUID orderId, UUID tableId, DiningMode diningMode, String serverName,
+                                String course, List<KdsItemInput> items, String notes, String clientRef, int round) {
+        // Match POS firing's lock order. Payment/void/another fire cannot race a kitchen ticket.
+        OrderForKitchen order = db.sql("""
+                SELECT branch_id, status FROM pos_order WHERE id = :o AND merchant_id = :m FOR UPDATE
+                """).param("o", orderId).param("m", merchantId).query(OrderForKitchen.class).optional()
+                .orElseThrow(() -> ApiException.notFound("Order not found"));
+        if (clientRef != null) {
+            Optional<KdsTicket> existing = findByClientRef(merchantId, clientRef);
+            if (existing.isPresent()) return sameOrder(existing.get(), orderId);
+        }
+        if ("VOIDED".equals(order.status()))
+            throw ApiException.conflict("order_voided", "Order is voided; nothing can be sent to the kitchen");
+        if (round < 1) throw ApiException.badRequest("round_invalid", "Ticket round must be at least 1");
+        if (items == null || items.isEmpty())
+            throw ApiException.badRequest("items_required", "A kitchen ticket needs at least one item");
+
+        UUID boundTable = db.sql("""
+                SELECT id FROM restaurant_table WHERE merchant_id = :m AND current_order_id = :o
+                ORDER BY table_number, id LIMIT 1
+                """).param("m", merchantId).param("o", orderId).query(UUID.class).optional()
+                .or(() -> db.sql("SELECT table_id FROM restaurant_waiter_order WHERE merchant_id = :m AND order_id = :o")
+                        .param("m", merchantId).param("o", orderId).query(UUID.class).optional()).orElse(null);
+        UUID effectiveTable = tableId == null ? boundTable : tableId;
+        if (effectiveTable != null) {
+            TableForKitchen table = kitchenTable(merchantId, effectiveTable, order.branchId());
+            // Merged tables sharing the active bill are also valid. Never accept an arbitrary table.
+            if (!effectiveTable.equals(boundTable) && !orderId.equals(table.currentOrderId()))
+                throw ApiException.conflict("order_table_mismatch", "This order is not assigned to that table");
+        }
+
+        // A kitchen may select a billed line, but cannot change its food, quantity, modifiers or course.
+        List<KdsItemInput> billed = new ArrayList<>(items.size());
+        for (KdsItemInput requested : items) {
+            if (requested == null || requested.orderItemId() == null)
+                throw ApiException.badRequest("invalid_order_item", "Select a billed order item");
+            BilledDish dish = db.sql("""
+                    SELECT id, item_name, quantity, modifiers_json, course, notes FROM pos_order_item
+                    WHERE id = :i AND order_id = :o
+                    """).param("i", requested.orderItemId()).param("o", orderId)
+                    .query(BilledDish.class).optional()
+                    .orElseThrow(() -> ApiException.badRequest("order_item_mismatch", "Order item does not belong to the specified order"));
+            billed.add(dish.kitchenInput());
+        }
+        Optional<KdsTicket> sameRef = refuseDishesAlreadySent(merchantId, billed, clientRef);
+        if (sameRef.isPresent()) return sameOrder(sameRef.get(), orderId);
+        // Allocate the round server-side, matching POS instead of accepting a client-supplied counter.
+        int itemNext = db.sql("SELECT COALESCE(MAX(kds_round), 0) + 1 FROM pos_order_item WHERE order_id = :o")
+                .param("o", orderId).query(Integer.class).single();
+        int effectiveRound = Math.max(nextRoundForOrder(orderId), itemNext);
+        KdsTicket ticket = createTicket(merchantId, orderId, effectiveTable, diningMode, serverName,
+                course, billed, notes, clientRef, effectiveRound);
+        db.sql("UPDATE pos_order_item SET kds_round = :round, sent_at = now() WHERE order_id = :o AND id IN (:ids)")
+                .param("round", effectiveRound).param("o", orderId)
+                .param("ids", billed.stream().map(KdsItemInput::orderItemId).toList()).update();
+        return ticket;
+    }
+
+    private TableForKitchen kitchenTable(UUID merchantId, UUID tableId, UUID orderBranchId) {
+        TableForKitchen table = db.sql("""
+                SELECT COALESCE(branch_id, waiter_branch_id) AS branch_id, current_order_id
+                FROM restaurant_table WHERE merchant_id = :m AND id = :t
+                """).param("m", merchantId).param("t", tableId).query(TableForKitchen.class).optional()
+                .orElseThrow(() -> ApiException.notFound("Table not found"));
+        if (table.branchId() != null && !table.branchId().equals(orderBranchId))
+            throw ApiException.notFound("Table not found in branch");
+        return table;
+    }
+
     @Transactional
     public KdsTicket createTicket(UUID merchantId, UUID orderId, UUID tableId, DiningMode diningMode, String serverName,
                                   String course, List<KdsItemInput> items, String notes, String clientRef, int round) {
@@ -235,18 +328,22 @@ public class KdsService {
                 }
             }
         }
+        UUID orderBranchId = null;
         if (orderId != null) {
-            String orderStatus = db.sql("SELECT status FROM pos_order WHERE id = :id")
-                    .param("id", orderId).query(String.class).optional().orElse(null);
-            if ("VOIDED".equals(orderStatus)) {
+            OrderForKitchen order = db.sql("SELECT branch_id, status FROM pos_order WHERE id = :id AND merchant_id = :m")
+                    .param("id", orderId).param("m", merchantId).query(OrderForKitchen.class).optional()
+                    .orElseThrow(() -> ApiException.notFound("Order not found"));
+            orderBranchId = order.branchId();
+            if ("VOIDED".equals(order.status())) {
                 // A voided order's open tickets are cancelled; nothing new may reach the kitchen for it.
                 throw ApiException.conflict("order_voided", "Order is voided; nothing can be sent to the kitchen");
             }
         }
         if (clientRef != null) {
             Optional<KdsTicket> existing = findByClientRef(merchantId, clientRef);
-            if (existing.isPresent()) return existing.get();
+            if (existing.isPresent()) return sameOrder(existing.get(), orderId);
         }
+        if (tableId != null) kitchenTable(merchantId, tableId, orderBranchId);
         UUID ticketId = UUID.randomUUID();
         int inserted = db.sql("""
             INSERT INTO restaurant_kds_ticket (
@@ -269,20 +366,17 @@ public class KdsService {
             .param("clientRef", clientRef)
             .param("round", round)
             .update();
-        if (inserted == 0) return findByClientRef(merchantId, clientRef).orElseThrow();
+        if (inserted == 0) return sameOrder(findByClientRef(merchantId, clientRef).orElseThrow(), orderId);
 
         Integer number = db.sql("""
             INSERT INTO restaurant_kds_counter (merchant_id, business_day, last_number)
-            VALUES (:m, (now() AT TIME ZONE 'Africa/Accra')::date, 1)
+            VALUES (:m, (now() AT TIME ZONE :tz)::date, 1)
             ON CONFLICT (merchant_id, business_day)
             DO UPDATE SET last_number = restaurant_kds_counter.last_number + 1
             RETURNING last_number
-            """).param("m", merchantId).query(Integer.class).single();
+            """).param("m", merchantId).param("tz", businessTimezone).query(Integer.class).single();
         db.sql("UPDATE restaurant_kds_ticket SET ticket_number = :n WHERE id = :id")
                 .param("n", number).param("id", ticketId).update();
-
-        UUID orderBranchId = orderId == null ? null : db.sql("SELECT branch_id FROM pos_order WHERE id = :id")
-                .param("id", orderId).query(UUID.class).optional().orElse(null);
 
         boolean allAutoReady = true;
         for (KdsItemInput item : items) {
@@ -346,6 +440,47 @@ public class KdsService {
 
     public List<KdsTicket> getActiveTickets(UUID merchantId) {
         return getActiveTickets(merchantId, null);
+    }
+
+    /**
+     * A dish goes to the kitchen once: an order item that is voided, or already on a ticket that is not cancelled,
+     * is refused (restaurant audit 2026-12-20). The order items are locked so two senders cannot both pass.
+     * Returns the ticket when a concurrent call with the same clientRef created it meanwhile.
+     */
+    /** A kitchen reference names one order's ticket; reused for another order it is refused, not answered. */
+    private static KdsTicket sameOrder(KdsTicket ticket, UUID orderId) {
+        if (!java.util.Objects.equals(ticket.orderId(), orderId)) {
+            throw ApiException.conflict("client_ref_in_use", "This kitchen reference belongs to another order");
+        }
+        return ticket;
+    }
+
+    private Optional<KdsTicket> refuseDishesAlreadySent(UUID merchantId, List<KdsItemInput> items, String clientRef) {
+        List<UUID> ids = items.stream().map(KdsItemInput::orderItemId).filter(java.util.Objects::nonNull).toList();
+        if (ids.isEmpty()) return Optional.empty();
+        if (new java.util.HashSet<>(ids).size() != ids.size()) {
+            throw ApiException.badRequest("duplicate_order_item", "Each dish can appear once on a kitchen ticket");
+        }
+        db.sql("SELECT id FROM pos_order_item WHERE id IN (:ids) ORDER BY id FOR UPDATE")
+                .param("ids", ids).query(UUID.class).list();
+        if (clientRef != null) {
+            Optional<KdsTicket> existing = findByClientRef(merchantId, clientRef);
+            if (existing.isPresent()) return existing;
+        }
+        long voided = db.sql("SELECT count(*) FROM pos_order_item WHERE id IN (:ids) AND voided")
+                .param("ids", ids).query(Long.class).single();
+        if (voided > 0) {
+            throw ApiException.conflict("order_item_voided", "A voided dish cannot be sent to the kitchen");
+        }
+        long live = db.sql("""
+                SELECT count(*) FROM restaurant_kds_item i
+                JOIN restaurant_kds_ticket t ON t.id = i.ticket_id
+                WHERE i.order_item_id IN (:ids) AND i.item_status <> 'CANCELLED' AND t.status <> 'CANCELLED'
+                """).param("ids", ids).query(Long.class).single();
+        if (live > 0) {
+            throw ApiException.conflict("order_item_already_sent", "This dish is already with the kitchen");
+        }
+        return Optional.empty();
     }
 
     public List<KdsTicket> getActiveTickets(UUID merchantId, UUID branchId) {
@@ -426,7 +561,7 @@ public class KdsService {
         cursor = Math.max(cursor, since);
         List<TicketView> views = tickets.stream().map(t -> new TicketView(t, items.get(t.id()))).toList();
         return new SyncResult(cursor, hasMore, OffsetDateTime.now(), views,
-                printing.recentFailures(merchantId), getUrgencyThresholds(merchantId));
+                printing.recentFailures(merchantId, branchId), getUrgencyThresholds(merchantId));
     }
 
     // ------------------------------------------------------------------ bumping
@@ -471,6 +606,7 @@ public class KdsService {
     public BumpResult advanceStation(UUID ticketId, UUID stationId, String from, String actionId) {
         String next = next(from);
         KdsTicket ticket = getTicket(ticketId).orElseThrow(() -> ApiException.notFound("Ticket not found"));
+        stations.requireTicketStation(ticketId, stationId);
         lockStatus(ticketId);
         if (!recordAction(ticket.merchantId(), actionId, ticketId, "ADVANCE_STATION"))
             return new BumpResult(view(ticketId), false, "ALREADY_APPLIED");

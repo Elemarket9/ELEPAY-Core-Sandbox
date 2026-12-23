@@ -3,7 +3,7 @@ import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import * as SecureStore from "expo-secure-store";
 import { StatusBar } from "expo-status-bar";
-import { colors, CustodyMode, defaultServerUrl, ElepayClient, fetchCustodyMode, MerchantView, radius, spacing } from "@elepay/mobile-core";
+import { canManageFinance, colors, CustodyMode, defaultServerUrl, ElepayClient, fetchCustodyMode, merchantTrackBadge, MerchantView, radius, serverUrlProblem, spacing } from "@elepay/mobile-core";
 import { SignInScreen } from "./src/screens/SignInScreen";
 import { HomeScreen } from "./src/screens/HomeScreen";
 import { SalesScreen } from "./src/screens/SalesScreen";
@@ -41,11 +41,19 @@ export default function App() {
   const [merchantId, setMerchantId] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("home");
   const [custodyMode, setCustodyMode] = useState<CustodyMode | null>(null);
+  const [custodyError, setCustodyError] = useState<string | null>(null);
+  const [custodyRetry, setCustodyRetry] = useState(0);
+  const [merchantRetry, setMerchantRetry] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     Promise.all([SecureStore.getItemAsync(KEY_URL), SecureStore.getItemAsync(KEY_TOKEN)])
       .then(([savedUrl, savedToken]) => {
+        if (savedUrl && serverUrlProblem(savedUrl, __DEV__) !== null) {
+          void SecureStore.deleteItemAsync(KEY_URL).catch(() => {});
+          void SecureStore.deleteItemAsync(KEY_TOKEN).catch(() => {});
+          return;
+        }
         if (savedUrl) setBaseUrl(savedUrl);
         if (savedToken) setToken(savedToken);
       })
@@ -82,23 +90,33 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [client, token]);
+  }, [client, token, merchantRetry]);
 
   const merchant = merchants.find((m) => m.id === merchantId) ?? null;
 
   useEffect(() => {
     let cancelled = false;
     setCustodyMode(null);
+    setCustodyError(null);
     if (!merchant) return;
-    void fetchCustodyMode(client, merchant.id).then((mode) => {
-      if (!cancelled) setCustodyMode(mode);
-    });
+    fetchCustodyMode(client, merchant.id)
+      .then((mode) => {
+        if (!cancelled) setCustodyMode(mode);
+      })
+      .catch((e) => {
+        if (!cancelled) setCustodyError(e instanceof Error ? e.message : String(e));
+      });
     return () => {
       cancelled = true;
     };
-  }, [client, merchant?.id]);
+  }, [client, merchant?.id, custodyRetry]);
   const restaurantMode = custodyMode === "NON_CUSTODIAL";
-  const tabBar = restaurantMode ? RESTAURANT_TAB_BAR : CUSTODIAL_TAB_BAR;
+  const canWithdraw = merchant ? canManageFinance(merchant.role) : false;
+  const tabBar = restaurantMode
+    ? RESTAURANT_TAB_BAR
+    : canWithdraw
+      ? CUSTODIAL_TAB_BAR
+      : CUSTODIAL_TAB_BAR.filter(([key]) => key !== "withdraw");
   useEffect(() => {
     if (custodyMode === null) return;
     if (!tabBar.some(([key]) => key === tab)) setTab("home");
@@ -129,15 +147,21 @@ export default function App() {
   async function handleSignedIn(url: string, newToken: string) {
     setBaseUrl(url);
     setToken(newToken);
+    setError(null);
     await SecureStore.setItemAsync(KEY_URL, url).catch(() => {});
     await SecureStore.setItemAsync(KEY_TOKEN, newToken).catch(() => {});
   }
 
   async function handleSignOut() {
-    // Stop sending this user's alerts to this phone before the session ends.
-    void unregisterPush(client, pushTokenRef.current);
+    // Stop sending this user's alerts to this phone and revoke the server session before clearing local state.
+    await unregisterPush(client, pushTokenRef.current).catch(() => {});
+    await client.call("/v1/auth/logout", { method: "POST" }).catch(() => {});
     pushTokenRef.current = null;
     setToken(null);
+    setError(null);
+    setCustodyMode(null);
+    setCustodyError(null);
+    setTab("home");
     await SecureStore.deleteItemAsync(KEY_TOKEN).catch(() => {});
   }
 
@@ -160,7 +184,14 @@ export default function App() {
         <StatusBar style="light" />
         <View style={styles.header}>
           <View style={{ flex: 1 }}>
-            <Text style={styles.headerBrand}>ELEPAY MERCHANT</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Text style={styles.headerBrand}>ELEPAY MERCHANT</Text>
+              {custodyMode && (
+                <View style={styles.modePill}>
+                  <Text style={styles.modePillText}>{merchantTrackBadge(custodyMode, merchant?.restaurantPilot)}</Text>
+                </View>
+              )}
+            </View>
             <Text style={styles.headerName} numberOfLines={1}>
               {merchant ? merchant.tradingName : loadingMerchants ? "Loading merchant…" : "No merchant assigned"}
             </Text>
@@ -190,13 +221,25 @@ export default function App() {
         <View style={{ flex: 1, backgroundColor: colors.bg }}>
           {!loadingMerchants && !merchant && !error && (
             <View style={styles.emptyState}>
-              <Text style={styles.emptyTitle}>No Merchant Accounts Found</Text>
+              <Text style={styles.emptyTitle}>Finish setting up your business</Text>
               <Text style={styles.emptySub}>
-                This account does not have any merchant memberships assigned yet. Ask an administrator to invite you or sign in with another account.
+                This account does not have a business assigned yet. Open the ELEPAY web portal to apply as a Store / Merchant or Restaurant Pilot, or ask your owner to invite you.
               </Text>
+              <Pressable style={styles.retryBtn} onPress={() => setMerchantRetry((n) => n + 1)}>
+                <Text style={styles.retryBtnText}>Check again</Text>
+              </Pressable>
             </View>
           )}
-          {merchant && custodyMode === null && (
+          {merchant && custodyError && (
+            <View style={styles.emptyState}>
+              <Text style={styles.emptyTitle}>Could not load account mode</Text>
+              <Text style={styles.emptySub}>{custodyError}</Text>
+              <Pressable style={styles.retryBtn} onPress={() => setCustodyRetry((n) => n + 1)}>
+                <Text style={styles.retryBtnText}>Retry</Text>
+              </Pressable>
+            </View>
+          )}
+          {merchant && custodyMode === null && !custodyError && (
             <View style={styles.emptyState}>
               <Text style={styles.emptySub}>Loading…</Text>
             </View>
@@ -210,16 +253,18 @@ export default function App() {
           )}
           {merchant && custodyMode === "CUSTODIAL" && tab === "sales" && <SalesScreen key={merchant.id} client={client} merchant={merchant} />}
           {merchant && custodyMode === "CUSTODIAL" && tab === "collect" && <CollectScreen key={merchant.id} client={client} merchant={merchant} />}
-          {merchant && custodyMode === "CUSTODIAL" && tab === "withdraw" && <WithdrawScreen key={merchant.id} client={client} merchant={merchant} />}
+          {merchant && custodyMode === "CUSTODIAL" && tab === "withdraw" && canWithdraw && <WithdrawScreen key={merchant.id} client={client} merchant={merchant} />}
         </View>
 
-        <View style={styles.tabBar}>
-          {tabBar.map(([key, label]) => (
-            <Pressable key={key} style={[styles.tabItem, tab === key && styles.tabItemActive]} onPress={() => setTab(key)}>
-              <Text style={[styles.tabLabel, tab === key && styles.tabLabelActive]}>{label}</Text>
-            </Pressable>
-          ))}
-        </View>
+        {merchant && custodyMode !== null && (
+          <View style={styles.tabBar}>
+            {tabBar.map(([key, label]) => (
+              <Pressable key={key} style={[styles.tabItem, tab === key && styles.tabItemActive]} onPress={() => setTab(key)}>
+                <Text style={[styles.tabLabel, tab === key && styles.tabLabelActive]}>{label}</Text>
+              </Pressable>
+            ))}
+          </View>
+        )}
       </SafeAreaView>
       <PaymentCheckPrompt />
     </SafeAreaProvider>
@@ -237,6 +282,13 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   headerBrand: { color: colors.gold, fontSize: 10, fontWeight: "800", letterSpacing: 1 },
+  modePill: {
+    backgroundColor: "rgba(245,197,66,0.2)",
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: radius.pill,
+  },
+  modePillText: { color: colors.gold, fontSize: 9, fontWeight: "800", letterSpacing: 0.6 },
   headerName: { color: "#fff", fontSize: 17, fontWeight: "800", marginTop: 1 },
   switchBtn: {
     paddingHorizontal: 10,
@@ -267,6 +319,14 @@ const styles = StyleSheet.create({
   },
   emptyTitle: { fontSize: 16, fontWeight: "800", color: colors.ink },
   emptySub: { fontSize: 13, color: colors.muted, textAlign: "center", lineHeight: 19 },
+  retryBtn: {
+    marginTop: 6,
+    backgroundColor: colors.green,
+    paddingHorizontal: 18,
+    paddingVertical: 9,
+    borderRadius: radius.sm,
+  },
+  retryBtnText: { color: "#fff", fontSize: 13, fontWeight: "700" },
   tabBar: {
     flexDirection: "row",
     backgroundColor: colors.surface,

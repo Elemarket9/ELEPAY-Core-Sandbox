@@ -29,7 +29,7 @@ characters. Symbols are fine; if one contains `$`, quote it in your `.env` file 
 | `ELEPAY_DB_SUPERUSER` | bootstrap superuser name, default `postgres` (new, optional) |
 | `ELEPAY_FLYWAY_PASSWORD` | `elepay_migrator` password, 24+ characters (new) |
 | `ELEPAY_DB_PASSWORD` | now the `elepay_app` password, 24+ characters |
-| `ELEPAY_DB_USER` | no longer read by the compose file: the app always uses `elepay_app` |
+| `ELEPAY_DB_USER` | optional app database role, default `elepay_app` (must be least-privilege; `ProductionSafetyCheck` refuses superusers) |
 
 ## Existing deployment (data volume already initialised)
 

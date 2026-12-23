@@ -57,6 +57,10 @@ public class NonCustodialSafetyCheck {
             p.add(DormantModules.PROPERTY + " must be false when " + PaymentCustody.PROPERTY
                     + "=NON_CUSTODIAL (credit, lending, settlement and agent modules hold funds)");
         }
+        if (env.getProperty("elepay.ussd.merchant-bills.enabled", Boolean.class, false)) {
+            p.add("elepay.ussd.merchant-bills.enabled must be false when " + PaymentCustody.PROPERTY
+                    + "=NON_CUSTODIAL (merchant bill USSD collects funds on mobile money rails)");
+        }
         return p;
     }
 }

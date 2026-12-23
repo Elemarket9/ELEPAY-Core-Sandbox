@@ -19,13 +19,39 @@ import {
   TenderMode,
   AvailableTenders,
   CASH_ONLY_TENDERS,
+  isCurrentPosTenderRequest,
   isTenderModeAllowed,
 } from "./posHelpers";
 
-type ReaderSale = { id: string; state: "WAITING" | "DECLINED" | "RECORDED" | "REVIEW"; amount: number; currency: string };
+type ReaderSale = { id: string; state: "WAITING" | "DECLINED" | "RECORDED" | "REVIEW" | "CANCELLED"; amount: number; currency: string };
 
 export type ExternalTenderMode = "BANK_TRANSFER" | "EXTERNAL_MOMO" | "EXTERNAL_POS" | "EXTERNAL_CARD";
-export type PanelTenderMode = TenderMode | ExternalTenderMode;
+export type PanelTenderMode = TenderMode | ExternalTenderMode | "USSD";
+
+/** What the till shows (and a printed bill carries) for Dial to pay. */
+export type UssdDial = { billCode: string; merchantExtension: string; dialCode: string; directDial?: string; payableUntil?: string };
+
+/** Groups a 12-digit bill code in fours so it is easy to read out and type. */
+export function groupBillCode(code: string): string {
+  return code.replace(/(\d{4})(?=\d)/g, "$1 ");
+}
+
+export function UssdDialCard({ dial, compact = false }: { dial: UssdDial; compact?: boolean }) {
+  const until = dial.payableUntil ? new Date(dial.payableUntil) : null;
+  return (
+    <div className={compact ? "ussd-dial compact" : "ussd-dial"} aria-label="Pay by phone">
+      <p className="ussd-dial-title">Pay with any phone</p>
+      <ol>
+        <li>Dial <strong className="mono">{dial.dialCode}</strong></li>
+        <li>Merchant number <strong className="mono">{dial.merchantExtension}</strong></li>
+        <li>Bill code <strong className="mono">{groupBillCode(dial.billCode)}</strong></li>
+        <li>Approve the mobile money prompt on your phone</li>
+      </ol>
+      {dial.directDial && <p className="small muted">Or dial <span className="mono">{dial.directDial}</span> where your network supports it.</p>}
+      {until && <p className="small muted">Payable until {until.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}. No ELEPAY account needed.</p>}
+    </div>
+  );
+}
 
 const EXTERNAL_TENDER_META: Record<ExternalTenderMode, { label: string; placeholder: string; hint: string }> = {
   BANK_TRANSFER: {
@@ -120,22 +146,24 @@ export function validateBankTransferInput(params: {
   amountInput: string;
   reference: string;
   maxAmountPesewas: number;
+  label?: string;
 }): { ok: true; amountPesewas: number; reference: string } | { ok: false; error: string } {
+  const label = params.label ?? "Bank transfer";
   const ref = params.reference.trim();
   if (!ref) {
-    return { ok: false, error: "Bank transfer reference is required (e.g. GIP/NIP ref)." };
+    return { ok: false, error: `${label} reference is required (e.g. GIP/NIP ref).` };
   }
   if (ref.length > 128) {
-    return { ok: false, error: "Bank transfer reference must be 128 characters or fewer." };
+    return { ok: false, error: `${label} reference must be 128 characters or fewer.` };
   }
   const amount = params.amountInput.trim() ? parseMoney(params.amountInput) : params.maxAmountPesewas;
   if (amount === null || amount <= 0) {
-    return { ok: false, error: "Enter a valid bank transfer amount, e.g. 50.00" };
+    return { ok: false, error: `Enter a valid ${label.toLowerCase()} amount, e.g. 50.00` };
   }
   if (amount > params.maxAmountPesewas) {
     return {
       ok: false,
-      error: `Bank transfer amount cannot exceed balance due (${formatMoney(params.maxAmountPesewas)}).`,
+      error: `${label} amount cannot exceed balance due (${formatMoney(params.maxAmountPesewas)}).`,
     };
   }
   return { ok: true, amountPesewas: amount, reference: ref };
@@ -224,6 +252,7 @@ export function PosTenderPanel({
   const [activeOrder, setActiveOrder] = useState<PosOrder | null>(externalOrder);
   const [pendingRef, setPendingRef] = useState<string | null>(null);
   const [checkoutRef, setCheckoutRef] = useState<string | null>(null);
+  const [ussd, setUssd] = useState<UssdDial | null>(null);
   const [pollStatus, setPollStatus] = useState<string | null>(null);
   const [qrPayload, setQrPayload] = useState<string | null>(null);
   const [qrReference, setQrReference] = useState<string | null>(null);
@@ -233,6 +262,8 @@ export function PosTenderPanel({
   const [readerSale, setReaderSale] = useState<ReaderSale | null>(null);
   const readerKey = useRef<{ order: string; id: string } | null>(null);
   const readerPending = readerSale?.state === "WAITING" || readerSale?.state === "REVIEW";
+  // While the reader waits, the customer can still tap: the server refuses every other tender, so do the same here.
+  const readerWaiting = readerSale?.state === "WAITING";
   useEffect(() => {
     let canceled = false;
     setReaderAvailable(false);
@@ -260,6 +291,8 @@ export function PosTenderPanel({
   const [error, setError] = useState<string | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const pollGenRef = useRef(0);
+  const ussdReqSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const completingRef = useRef(false);
   const usedFallbackRef = useRef(false);
 
@@ -283,7 +316,7 @@ export function PosTenderPanel({
   }, [merchantId]);
 
   useEffect(() => {
-    if (!elepayTendersAllowed && (mode === "TAP" || mode === "MOMO" || mode === "GHQR" || mode === "NFC_CARD")) {
+    if (!elepayTendersAllowed && (mode === "USSD" || mode === "TAP" || mode === "MOMO" || mode === "GHQR" || mode === "NFC_CARD")) {
       setMode("CASH");
     }
   }, [elepayTendersAllowed, mode]);
@@ -293,9 +326,10 @@ export function PosTenderPanel({
   }, [externalOrder]);
 
   useEffect(() => {
+    ussdReqSeqRef.current += 1;
     setCashInput("");
     setBankAmountInput("");
-  }, [splitKey, splitAmountPesewas]);
+  }, [externalOrder?.id, splitKey, splitAmountPesewas]);
 
   const stopPolling = useCallback(() => {
     pollGenRef.current += 1;
@@ -305,7 +339,14 @@ export function PosTenderPanel({
     }
   }, []);
 
-  useEffect(() => () => stopPolling(), [stopPolling]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      ussdReqSeqRef.current += 1;
+      stopPolling();
+    };
+  }, [stopPolling]);
 
   useEffect(() => {
     if (!qrPayload) {
@@ -326,6 +367,7 @@ export function PosTenderPanel({
   const handleSettledOrder = useCallback(async (settledOrder: PosOrder, successMsg?: string) => {
     stopPolling();
     setPendingRef(null);
+    setUssd(null);
     setCheckoutRef(null);
     setPollStatus(null);
     setQrPayload(null);
@@ -499,10 +541,13 @@ export function PosTenderPanel({
   async function payBankTransfer() {
     setError(null);
     setPartialNotice(null);
+    const extType: ExternalTenderMode = isExternalMode(mode) ? mode : "BANK_TRANSFER";
+    const extLabel = EXTERNAL_TENDER_META[extType].label;
     const check = validateBankTransferInput({
       amountInput: bankAmountInput,
       reference: bankReference,
       maxAmountPesewas: remainingPesewas,
+      label: extLabel,
     });
     if (!check.ok) {
       setError(check.error);
@@ -521,13 +566,12 @@ export function PosTenderPanel({
         amountInput: bankAmountInput,
         reference: bankReference,
         maxAmountPesewas: duePesewas,
+        label: extLabel,
       });
       if (!finalCheck.ok) {
         setError(finalCheck.error);
         return;
       }
-      const extType: ExternalTenderMode = isExternalMode(mode) ? mode : "BANK_TRANSFER";
-      const extLabel = EXTERNAL_TENDER_META[extType].label;
       const sig = `${extType}:${ord.id}:${splitKey ?? "full"}:${ord.paidPesewas}:${finalCheck.amountPesewas}:${finalCheck.reference}`;
       if (bankKeyRef.current?.sig !== sig) {
         bankKeyRef.current = { sig, key: newKey() };
@@ -790,7 +834,7 @@ export function PosTenderPanel({
     try {
       const ord = await ensureOrder();
       setActiveOrder(ord);
-      const id = readerKey.current?.order === ord.id && readerSale?.state !== "DECLINED"
+      const id = readerKey.current?.order === ord.id && readerSale?.state !== "DECLINED" && readerSale?.state !== "CANCELLED"
         ? readerKey.current.id : newKey();
       readerKey.current = { order: ord.id, id };
       const path = `/v1/pos/orders/${ord.id}/managed-card`;
@@ -804,6 +848,25 @@ export function PosTenderPanel({
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not start the reader. Check its status before retrying.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancelCardReader() {
+    if (!activeOrder) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const sale = await api<ReaderSale>(`/v1/pos/orders/${activeOrder.id}/managed-card/cancel`, { method: "POST" });
+      setReaderSale(sale);
+      if (sale.state === "DECLINED" || sale.state === "CANCELLED") readerKey.current = null;
+      if (sale.state === "RECORDED") {
+        const ord = await api<PosOrder>(`/v1/pos/orders/${activeOrder.id}`);
+        await handleSettledOrder(ord, "Card payment confirmed by reader provider");
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "The reader did not confirm the cancel. Check the reader payment first.");
     } finally {
       setBusy(false);
     }
@@ -828,15 +891,54 @@ export function PosTenderPanel({
     }
   }
 
+  async function showUssdBill() {
+    if (!elepayTendersAllowed || !showTender("USSD")) return;
+    const seq = ++ussdReqSeqRef.current;
+    setBusy(true);
+    setError(null);
+    try {
+      const ord = await ensureOrder();
+      if (!isCurrentPosTenderRequest(ussdReqSeqRef.current, seq, mountedRef.current)) return;
+      const result = await api<{ reference: string; ussd?: NonNullable<typeof ussd> }>(
+        splitKey ? `/v1/pos/orders/${ord.id}/digital-checkout/ussd?splitKey=${encodeURIComponent(splitKey)}`
+          : `/v1/pos/orders/${ord.id}/digital-checkout/ussd`, { method: "POST" });
+      if (!isCurrentPosTenderRequest(ussdReqSeqRef.current, seq, mountedRef.current)) return;
+      if (!result.ussd || !result.reference) throw new Error("USSD is not available for this bill.");
+      setActiveOrder(ord);
+      setUssd(result.ussd);
+      setPendingRef(result.reference);
+      setCheckoutRef(result.reference);
+      startPolling(ord, result.reference, true, true);
+    } catch (err) {
+      if (!isCurrentPosTenderRequest(ussdReqSeqRef.current, seq, mountedRef.current)) return;
+      setError(err instanceof Error ? err.message : "Could not prepare the USSD bill.");
+    } finally {
+      if (isCurrentPosTenderRequest(ussdReqSeqRef.current, seq, mountedRef.current)) {
+        setBusy(false);
+      }
+    }
+  }
+
   async function cancelPending() {
+    if (ussd && activeOrder) {
+      try {
+        await api(splitKey
+          ? `/v1/pos/orders/${activeOrder.id}/digital-checkout/cancel?splitKey=${encodeURIComponent(splitKey)}`
+          : `/v1/pos/orders/${activeOrder.id}/digital-checkout/cancel`, { method: "POST" });
+      } catch {
+        setVerifyNotice("Cancellation not confirmed. Keep checking this bill before taking another payment.");
+        return;
+      }
+    }
     stopPolling();
-    if (activeOrder) {
+    if (activeOrder && !ussd) {
       const cancelPath = splitKey
         ? `/v1/pos/orders/${activeOrder.id}/digital-checkout/cancel?splitKey=${encodeURIComponent(splitKey)}`
         : `/v1/pos/orders/${activeOrder.id}/digital-checkout/cancel`;
       await api(cancelPath, { method: "POST" }).catch(() => {});
     }
     setPendingRef(null);
+    setUssd(null);
     setCheckoutRef(null);
     setPollStatus(null);
     setQrPayload(null);
@@ -892,6 +994,11 @@ export function PosTenderPanel({
             Tap phone
           </button>
         )}
+        {elepayTendersAllowed && showTender("USSD") && (
+          <button type="button" className={mode === "USSD" ? "active" : ""} onClick={() => { setMode("USSD"); setError(null); }} disabled={!!pendingRef}>
+            <IconSmartphone size={17} /> Dial to pay
+          </button>
+        )}
         {elepayTendersAllowed && showTender("MOMO") && (
           <button type="button" className={mode === "MOMO" ? "active" : ""} onClick={() => { setMode("MOMO"); setError(null); }}>
             <IconSmartphone size={17} />
@@ -927,8 +1034,11 @@ export function PosTenderPanel({
               </div>
             </div>
           </div>
-          <p className="small muted" style={{ marginBottom: "0.65rem" }}>Auto-polling every 3 seconds…</p>
-          {mode === "MOMO" && (
+          <p className="small muted" style={{ marginBottom: "0.65rem" }}>Auto-polling every {Math.round(config.posPollIntervalMs / 1000)} seconds…</p>
+          {ussd && (
+            <UssdDialCard dial={ussd} />
+          )}
+          {mode === "MOMO" && !ussd && (
             <p className="notice warn" style={{ margin: "0 0 0.65rem" }}>
               <strong>Customer approval required:</strong> Ask the customer to enter their mobile money PIN. If no prompt appeared, they can look for
               pending approvals in their mobile money menu or app.
@@ -942,7 +1052,7 @@ export function PosTenderPanel({
             </p>
           )}
           {mode === "TAP" && tapArmed && !tapStatus.waiting && !tapStatus.tapped && (
-            <button type="button" className="small" style={{ marginBottom: "0.65rem" }} onClick={() => void startTap()} disabled={busy}>
+            <button type="button" className="small" style={{ marginBottom: "0.65rem" }} onClick={() => void startTap()} disabled={busy || readerWaiting}>
               Show bill again
             </button>
           )}
@@ -995,7 +1105,7 @@ export function PosTenderPanel({
                 <button type="button" className="secondary small" style={{ margin: 0 }} onClick={() => setCashInput((remainingPesewas / 100).toFixed(2))}>
                   Exact ({formatMoney(remainingPesewas)})
                 </button>
-                {[1000, 2000, 5000, 10000].map((add) => (
+                {config.cashQuickAddMinorUnits.map((add) => (
                   <button
                     key={add}
                     type="button"
@@ -1014,7 +1124,7 @@ export function PosTenderPanel({
                 </div>
               )}
               <div className="flex-row">
-                <button type="button" className="large" style={{ flex: 1, margin: 0 }} onClick={() => void payCash()} disabled={busy}>
+                <button type="button" className="large" style={{ flex: 1, margin: 0 }} onClick={() => void payCash()} disabled={busy || readerWaiting}>
                   {busy ? "Recording…" : `Charge Cash ${formatMoney(remainingPesewas)}`}
                 </button>
                 {!hasOrder && onClearCart && (
@@ -1057,11 +1167,11 @@ export function PosTenderPanel({
                   Exact ({formatMoney(remainingPesewas)})
                 </button>
               </div>
-              <button type="button" className="large full-width" onClick={() => void payBankTransfer()} disabled={busy}>
+              <button type="button" className="large full-width" onClick={() => void payBankTransfer()} disabled={busy || readerWaiting}>
                 <IconLandmark size={17} />
                 {busy
                   ? "Recording…"
-                  : `Record Bank Transfer (${formatMoney(parsedBankAmt ?? remainingPesewas)})`}
+                  : `Record ${EXTERNAL_TENDER_META[mode].label} (${formatMoney(parsedBankAmt ?? remainingPesewas)})`}
               </button>
             </div>
           )}
@@ -1070,17 +1180,22 @@ export function PosTenderPanel({
             <div>
               <p className="small muted">The customer taps their own phone on this till's tag, and this bill opens for them to approve.</p>
               {terminalId && (
-                <button type="button" className="large full-width" onClick={() => void startTap()} disabled={busy}>
+                <button type="button" className="large full-width" onClick={() => void startTap()} disabled={busy || readerWaiting}>
                   <IconSmartphone size={17} />
                   {busy ? "Preparing checkout…" : `Ready to tap (${formatMoney(remainingPesewas)})`}
                 </button>
               )}
-              <button type="button" className="secondary" onClick={() => void startTap(true)} disabled={busy}>
+              <button type="button" className="secondary" onClick={() => void startTap(true)} disabled={busy || readerWaiting}>
                 <IconQrCode size={17} /> Show checkout QR without NFC
               </button>
             </div>
           )}
 
+          {mode === "USSD" && (
+            <button type="button" className="large full-width" onClick={() => void showUssdBill()} disabled={busy || readerWaiting}>
+              {busy ? "Preparing bill…" : "Show dial code and bill number"}
+            </button>
+          )}
           {mode === "MOMO" && (
             <div>
               <div className="grid-2">
@@ -1104,7 +1219,7 @@ export function PosTenderPanel({
                   />
                 </label>
               </div>
-              <button type="button" className="large full-width" onClick={() => void startMomoPush()} disabled={busy} style={{ marginTop: "0.5rem" }}>
+              <button type="button" className="large full-width" onClick={() => void startMomoPush()} disabled={busy || readerWaiting} style={{ marginTop: "0.5rem" }}>
                 {busy ? "Sending Prompt…" : `Send payment prompt (${formatMoney(remainingPesewas)})`}
               </button>
             </div>
@@ -1112,8 +1227,8 @@ export function PosTenderPanel({
 
           {mode === "GHQR" && (
             <div>
-              <p className="small muted">Generate a dynamic EMVCo GhQR code for the customer to scan with any Ghana bank or mobile money app.</p>
-              <button type="button" className="large full-width" onClick={() => void startGhQr()} disabled={busy}>
+              <p className="small muted">Generate a dynamic EMVCo GhQR code for the customer to scan with a supported bank or mobile money app.</p>
+              <button type="button" className="large full-width" onClick={() => void startGhQr()} disabled={busy || readerWaiting}>
                 <IconQrCode size={17} />
                 {busy ? "Generating GhQR…" : `Display GhQR (${formatMoney(remainingPesewas)})`}
               </button>
@@ -1137,6 +1252,9 @@ export function PosTenderPanel({
                       <button type="button" className="secondary" onClick={() => void verifyCardReader()} disabled={busy}>
                         Check reader payment
                       </button>
+                      <button type="button" className="secondary" onClick={() => void cancelCardReader()} disabled={busy}>
+                        Cancel reader payment
+                      </button>
                     </>
                   ) : readerSale?.state === "REVIEW" ? (
                     <p role="alert">The reader reported a payment, but the bill changed. Reconcile it before charging again.</p>
@@ -1145,6 +1263,7 @@ export function PosTenderPanel({
                   ) : (
                     <>
                       {readerSale?.state === "DECLINED" && <p role="status">The reader declined the payment. No payment was recorded.</p>}
+                      {readerSale?.state === "CANCELLED" && <p role="status">The reader payment was cancelled. No payment was recorded.</p>}
                       <button type="button" className="secondary" onClick={() => void promptCardReader()} disabled={busy}>
                         Send {formatMoney(remainingPesewas)} to card reader
                       </button>

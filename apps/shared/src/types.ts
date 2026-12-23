@@ -5,6 +5,7 @@ export interface MerchantView {
   status: string;
   merchantCode: string;
   role: string;
+  restaurantPilot?: boolean;
 }
 
 export interface Balances {
@@ -140,7 +141,7 @@ export interface RegisteredPushDevice {
 }
 
 export interface PushDeviceListResponse {
-  fcmEnabled: boolean;
+  pushEnabled: boolean;
   devices: RegisteredPushDevice[];
 }
 

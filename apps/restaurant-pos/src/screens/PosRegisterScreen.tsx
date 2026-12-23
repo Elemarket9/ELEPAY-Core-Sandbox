@@ -13,20 +13,24 @@ import {
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   buildPosOrderPayload,
+  taxPercentToBps,
   cartLineKey,
   catalogItemLabel,
   CatalogRow,
   colors,
   computeCartTotals,
+  createLatestRequestGuard,
   DiningTable,
   ElepayClient,
   emptyPosOfflineState,
   filterUnfiredOrderItems,
+  formatMinorToInput,
   formatMoney,
   getMobileConfig,
   HeldCart,
   isFeatureNotEnabled,
   isOfflineNetworkError,
+  isShiftForTerminal,
   isTenderAllowedOffline,
   MerchantView,
   newKey,
@@ -106,9 +110,15 @@ export function PosRegisterScreen({
   const [tables, setTables] = useState<DiningTable[]>([]);
   const [terminals, setTerminals] = useState<PosTerminal[]>([]);
   const [selectedTerminal, setSelectedTerminal] = useState<PosTerminal | null>(null);
+  const selectedTerminalId = selectedTerminal?.id ?? null;
+  const activeTerminalIdRef = useRef<string | null>(selectedTerminalId);
+  const lastLoadedTerminalIdRef = useRef<string | null>(null);
+  const terminalLoadGuardRef = useRef(createLatestRequestGuard());
   const [cashier, setCashier] = useState<{ id: string; badgeNumber: string; name?: string } | null>(null);
   const [shift, setShift] = useState<PosShift | null>(null);
   const [heldCarts, setHeldCarts] = useState<HeldCart[]>([]);
+
+  activeTerminalIdRef.current = selectedTerminalId;
 
   const [search, setSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("ALL");
@@ -370,22 +380,60 @@ export function PosRegisterScreen({
   }, [hydratedKey, storageKey, client, merchant.id, online, loadAll, updateOffline]);
 
   useEffect(() => {
-    if (!selectedTerminal || !online) {
-      if (!selectedTerminal) {
-        setShift(null);
-        setHeldCarts([]);
-      }
-      return;
+    let cancelled = false;
+    const guard = terminalLoadGuardRef.current;
+    const seq = guard.begin();
+    const terminalChanged = lastLoadedTerminalIdRef.current !== selectedTerminalId;
+    lastLoadedTerminalIdRef.current = selectedTerminalId;
+
+    if (!selectedTerminalId) {
+      setShift(null);
+      setHeldCarts([]);
+      return () => {
+        cancelled = true;
+        guard.invalidate();
+      };
     }
+
+    if (terminalChanged) {
+      setShift(null);
+      setHeldCarts([]);
+    }
+
+    if (!online) {
+      return () => {
+        cancelled = true;
+        guard.invalidate();
+      };
+    }
+
+    const targetTerminalId = selectedTerminalId;
     client
-      .call<PosShift>(`/v1/pos/shifts/active/${selectedTerminal.id}`)
-      .then(setShift)
-      .catch(() => setShift(null));
+      .call<PosShift>(`/v1/pos/shifts/active/${targetTerminalId}`)
+      .then((active) => {
+        if (cancelled || !guard.isCurrent(seq)) return;
+        setShift(isShiftForTerminal(active, targetTerminalId) ? active : null);
+      })
+      .catch(() => {
+        if (cancelled || !guard.isCurrent(seq)) return;
+        setShift(null);
+      });
     client
-      .call<HeldCart[]>(`/v1/pos/carts/held/${selectedTerminal.id}`)
-      .then(setHeldCarts)
-      .catch(() => setHeldCarts([]));
-  }, [client, selectedTerminal, online]);
+      .call<HeldCart[]>(`/v1/pos/carts/held/${targetTerminalId}`)
+      .then((list) => {
+        if (cancelled || !guard.isCurrent(seq)) return;
+        setHeldCarts(list.filter((hc) => !hc.terminalId || hc.terminalId === targetTerminalId));
+      })
+      .catch(() => {
+        if (cancelled || !guard.isCurrent(seq)) return;
+        setHeldCarts([]);
+      });
+
+    return () => {
+      cancelled = true;
+      guard.invalidate();
+    };
+  }, [client, selectedTerminalId, online]);
 
   const categories = useMemo(
     () => Array.from(new Set(catalog.map((r) => r.categoryName).filter((c): c is string => Boolean(c)))).sort(),
@@ -549,13 +597,32 @@ export function PosRegisterScreen({
   const openOrderById = useCallback(
     async (orderId: string) => {
       if (loadingExisting) return;
+      if (order || cart.length) {
+        setError("Finish or clear your current cart before opening another order.");
+        return;
+      }
       setLoadingExisting(true);
       try {
-        const [loaded, items] = await Promise.all([
-          client.call<PosOrder>(`/v1/pos/orders/${orderId}`),
-          client.call<ServerOrderItem[]>(`/v1/pos/orders/${orderId}/items`),
-        ]);
-        const matchedTable = tables.find((t) => t.currentOrderId === orderId);
+        const current = await client.call<PosOrder & { terminalId?: string | null; cashierId?: string | null }>(
+          `/v1/pos/orders/${orderId}`,
+        );
+        let loaded: PosOrder = current;
+        const needsWaiterClaim =
+          current.orderType === "DINE_IN" &&
+          current.status === "PENDING" &&
+          current.paidPesewas === 0 &&
+          !current.terminalId;
+        if (needsWaiterClaim) {
+          if (!selectedTerminal || !cashier || !shift || shift.cashierId !== cashier.id) {
+            throw new Error("Authenticate a cashier and open a shift first to take over this waiter order.");
+          }
+          loaded = await client.call<PosOrder>(
+            `/v1/restaurant/waiter/${merchant.id}/orders/${orderId}/cashier`,
+            { body: { terminalId: selectedTerminal.id, cashierId: cashier.id } },
+          );
+        }
+        const items = await client.call<ServerOrderItem[]>(`/v1/pos/orders/${loaded.id}/items`);
+        const matchedTable = tables.find((t) => t.currentOrderId === loaded.id);
         hydrateLoadedOrder(loaded, items, matchedTable?.id ?? "");
         setNotice(`Loaded order ${loaded.orderNumber}.`);
         setError(null);
@@ -565,7 +632,7 @@ export function PosRegisterScreen({
         setLoadingExisting(false);
       }
     },
-    [client, hydrateLoadedOrder, loadingExisting, tables],
+    [cart.length, cashier, client, hydrateLoadedOrder, loadingExisting, merchant.id, order, selectedTerminal, shift, tables],
   );
 
   useEffect(() => {
@@ -622,6 +689,7 @@ export function PosRegisterScreen({
       lines: cart,
       discountPesewas: effectiveDiscount,
       taxPesewas: tax,
+      taxBps: taxPercentToBps(taxRate),
       discountReason: effectiveDiscount > 0 ? discountReason.trim() : null,
     });
     const created = await client.call<PosOrder>("/v1/pos/orders", {
@@ -730,11 +798,12 @@ export function PosRegisterScreen({
       return;
     }
     if (cart.length === 0) return;
+    const targetTerminalId = selectedTerminal.id;
     try {
       const selectedTbl = tables.find((t) => t.id === tableId);
       await client.call("/v1/pos/carts/hold", {
         body: {
-          terminalId: selectedTerminal.id,
+          terminalId: targetTerminalId,
           cashierId: cashier.id,
           merchantId: merchant.id,
           customerName: selectedTbl ? `Table ${selectedTbl.tableNumber}` : "Walk-in",
@@ -744,14 +813,17 @@ export function PosRegisterScreen({
       });
       resetRegister();
       setNotice("Cart held.");
-      const list = await client.call<HeldCart[]>(`/v1/pos/carts/held/${selectedTerminal.id}`).catch(() => []);
-      setHeldCarts(list);
+      const list = await client.call<HeldCart[]>(`/v1/pos/carts/held/${targetTerminalId}`).catch(() => []);
+      if (activeTerminalIdRef.current === targetTerminalId) {
+        setHeldCarts(list.filter((hc) => !hc.terminalId || hc.terminalId === targetTerminalId));
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
   }
 
   async function recallCart(hc: HeldCart) {
+    const targetTerminalId = selectedTerminal?.id ?? null;
     try {
       const recalled = await client.call<HeldCart>(`/v1/pos/carts/held/${hc.id}/recall`, { method: "POST" });
       const parsed = parseHeldCartPayload(recalled.cartPayloadJson);
@@ -763,9 +835,11 @@ export function PosRegisterScreen({
         setOrderType(parsed.orderType);
         setTableId(parsed.tableId ?? "");
       }
-      if (selectedTerminal) {
-        const list = await client.call<HeldCart[]>(`/v1/pos/carts/held/${selectedTerminal.id}`).catch(() => []);
-        setHeldCarts(list);
+      if (targetTerminalId) {
+        const list = await client.call<HeldCart[]>(`/v1/pos/carts/held/${targetTerminalId}`).catch(() => []);
+        if (activeTerminalIdRef.current === targetTerminalId) {
+          setHeldCarts(list.filter((item) => !item.terminalId || item.terminalId === targetTerminalId));
+        }
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -917,7 +991,29 @@ export function PosRegisterScreen({
 
       {catalog.length === 0 ? (
         <View style={styles.emptyCard}>
-          <Text style={styles.mutedText}>No menu products yet. Add products in Inventory &amp; Stock.</Text>
+          <Text style={styles.sectionTitle}>Set up this till</Text>
+          <Text style={[styles.mutedText, { textAlign: "center", marginBottom: 10 }]}>
+            Complete these steps to start taking orders:
+          </Text>
+          <View style={{ alignSelf: "stretch", gap: 6, marginBottom: 12 }}>
+            <Text style={styles.mutedText}>
+              {terminals.length > 0 ? "✓" : "○"} Register a POS terminal in the web dashboard
+            </Text>
+            <Text style={styles.mutedText}>
+              ○ Add menu items or products in Inventory / Menu Setup
+            </Text>
+            <Text style={styles.mutedText}>
+              {shift ? "✓" : "○"} Sign in with a cashier PIN and open a shift
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", gap: 8 }}>
+            <Pressable style={styles.smallBtn} onPress={() => setShowTerminalModal(true)}>
+              <Text style={styles.smallBtnText}>Terminal &amp; Shift</Text>
+            </Pressable>
+            <Pressable style={styles.smallBtn} onPress={() => void loadAll()}>
+              <Text style={styles.smallBtnText}>Refresh</Text>
+            </Pressable>
+          </View>
         </View>
       ) : (
         <View style={styles.productGrid}>
@@ -1217,7 +1313,7 @@ export function PosRegisterScreen({
                   )
                 ) : (
                   <Pressable style={[styles.voidBtn, { flex: 1 }]} onPress={openVoidModal}>
-                    <Text style={styles.voidBtnText}>Void / New Order</Text>
+                    <Text style={styles.voidBtnText}>Void Order</Text>
                   </Pressable>
                 )}
               </View>
@@ -1321,9 +1417,22 @@ export function PosRegisterScreen({
         selectedTerminal={selectedTerminal}
         cashier={cashier}
         shift={shift}
-        onSelectTerminal={setSelectedTerminal}
+        onSelectTerminal={(nextTerminal) => {
+          if (nextTerminal.id !== activeTerminalIdRef.current) {
+            terminalLoadGuardRef.current.invalidate();
+            activeTerminalIdRef.current = nextTerminal.id;
+            setShift(null);
+            setHeldCarts([]);
+          }
+          setSelectedTerminal(nextTerminal);
+        }}
         onSelectCashier={setCashier}
-        onShiftChanged={setShift}
+        onShiftChanged={(nextShift) => {
+          terminalLoadGuardRef.current.invalidate();
+          if (isShiftForTerminal(nextShift, activeTerminalIdRef.current)) {
+            setShift(nextShift);
+          }
+        }}
       />
 
       <TenderModal
@@ -1482,19 +1591,19 @@ export function PosRegisterScreen({
             />
 
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: 12 }}>
-              <Pressable style={styles.smallBtn} onPress={() => setOfflineCashInput((total / 100).toFixed(2))}>
+              <Pressable style={styles.smallBtn} onPress={() => setOfflineCashInput(formatMinorToInput(total))}>
                 <Text style={styles.smallBtnText}>Exact</Text>
               </Pressable>
-              {[1000, 2000, 5000, 10000].map((addP) => (
+              {getMobileConfig().cashQuickAddMinorUnits.map((addP) => (
                 <Pressable
                   key={addP}
                   style={styles.smallBtn}
                   onPress={() => {
                     const cur = parseMoney(offlineCashInput) ?? total;
-                    setOfflineCashInput(((cur + addP) / 100).toFixed(2));
+                    setOfflineCashInput(formatMinorToInput(cur + addP));
                   }}
                 >
-                  <Text style={styles.smallBtnText}>+{addP / 100}</Text>
+                  <Text style={styles.smallBtnText}>+{formatMoney(addP)}</Text>
                 </Pressable>
               ))}
             </View>
@@ -1569,7 +1678,7 @@ export function PosRegisterScreen({
                 </Text>
                 <View style={styles.receiptPaper}>
                   <Text style={styles.receiptMono}>
-                    {`OFFLINE RECEIPT (PENDING SYNC)\nTotal:    ${formatMoney(offlineReceipt.totalPesewas)}\nCash:     ${formatMoney(offlineReceipt.cashReceivedPesewas)}\nChange:   ${formatMoney(offlineReceipt.changePesewas)}\nQueued:   Will sync via /v1/pos/sync`}
+                    {`OFFLINE RECEIPT (PENDING SYNC)\nTotal:    ${formatMoney(offlineReceipt.totalPesewas)}\nCash:     ${formatMoney(offlineReceipt.cashReceivedPesewas)}\nChange:   ${formatMoney(offlineReceipt.changePesewas)}\nQueued:   Will sync automatically when online`}
                   </Text>
                 </View>
                 <Pressable style={styles.chargeBtn} onPress={() => setOfflineReceipt(null)}>

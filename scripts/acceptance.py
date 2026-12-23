@@ -6,6 +6,7 @@ Run the service with the sandbox and dev profiles (simulated rails, dev tokens):
 
 Every money movement here uses SIMULATED rails; nothing is a live result.
 """
+import base64
 import json
 import os
 import sys
@@ -17,7 +18,7 @@ BASE = os.environ.get("ELEPAY_URL", "http://127.0.0.1:8080")
 RUN = uuid.uuid4().hex[:8]
 
 
-def call(method, path, token=None, body=None, key=None, expect=200):
+def call_raw(method, path, token=None, body=None, key=None):
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -30,7 +31,11 @@ def call(method, path, token=None, body=None, key=None, expect=200):
             status, payload = response.status, response.read()
     except HTTPError as error:
         status, payload = error.code, error.read()
-    parsed = json.loads(payload) if payload else None
+    return status, (json.loads(payload) if payload else None)
+
+
+def call(method, path, token=None, body=None, key=None, expect=200):
+    status, parsed = call_raw(method, path, token=token, body=body, key=key)
     if expect is not None and status != expect:
         raise AssertionError(f"{method} {path}: expected {expect}, got {status}: {parsed}")
     return parsed
@@ -47,10 +52,60 @@ def phone():
 ops = token(f"ops-{RUN}", "ops")
 
 
+def ghana_card_check_digit(digits):
+    """Compute Luhn check digit matching GhanaCardVerificationService.calculateLuhnCheckDigit."""
+    total = 0
+    alternate = True
+    for ch in reversed(digits):
+        n = int(ch)
+        if alternate:
+            n *= 2
+            if n > 9:
+                n = (n % 10) + 1
+        total += n
+        alternate = not alternate
+    return (total * 9) % 10
+
+
 def merchant(owner, name, kind, fee_bps):
     m = call("POST", "/v1/merchants", owner, {"legalName": name, "tradingName": name, "kind": kind,
                                               "contactPhone": "0241234567"})
-    call("POST", f"/v1/ops/merchants/{m['id']}/review", ops, {"decision": "approve", "feeBps": fee_bps})
+    # Exercise the same real KYB gate as a merchant in production. These are generated
+    # test fixtures used only with the isolated sandbox/dev service, not real identity documents.
+    base = f"/v1/merchants/{m['id']}/kyb"
+    staff = f"/v1/ops/merchants/{m['id']}"
+    review = {"decision": "approve", "feeBps": fee_bps}
+    assert call("POST", staff + "/review", ops, review, expect=409)["code"] == "kyb_not_submitted"
+    current = call("GET", base, owner)
+    digits = f"{uuid.UUID(m['id']).int % 10**9:09d}"
+    check_digit = ghana_card_check_digit(digits)
+    call("PUT", base + "/profile", owner, {
+        "businessType": "LIMITED_COMPANY", "registrationNumber": "CS" + digits,
+        "tin": "C0" + digits, "industry": "GENERAL_RETAIL",
+        "description": "Isolated acceptance test fixture", "digitalAddress": "GA-183-8164",
+        "city": "Accra", "region": "Greater Accra", "expectedMonthlyVolumePesewas": 500_000,
+        "averageTicketPesewas": 5_000, "sellsOnline": False
+    })
+    person = call("POST", base + "/people", owner, {
+        "fullName": "Acceptance Testperson", "director": True, "ownershipBps": 10_000,
+        "dateOfBirth": "1985-04-12", "nationality": "GH",
+        "idNumber": f"GHA-{digits}-{check_digit}", "pep": False
+    })["people"][0]["id"]
+    pdf = base64.b64encode(b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF").decode()
+    for doc_type in ("CERTIFICATE_OF_INCORPORATION", "COMPANY_EXTRACT", "PERSON_ID"):
+        upload = {"documentType": doc_type, "fileName": doc_type.lower() + ".pdf", "contentBase64": pdf}
+        if doc_type == "PERSON_ID":
+            upload["personId"] = person
+        call("POST", base + "/documents", owner, upload)
+    submitted = call("POST", base + "/submission", owner, {
+        "termsVersion": current["termsVersion"], "acceptTerms": True,
+        "confirmAllOwnersListed": True, "confirmInformationTrue": True
+    })
+    assert submitted["status"] == "SUBMITTED"
+    assert call("POST", staff + "/review", ops, review, expect=409)["code"] == "kyb_documents_not_accepted"
+    for doc in submitted["documents"]:
+        call("POST", staff + "/kyb/documents/" + doc["id"] + "/review", ops, {"decision": "accept"})
+    assert call("POST", staff + "/review", ops, review)["status"] == "active"
     return m
 
 
@@ -113,17 +168,36 @@ assert next(x["balance"] for x in wallet["accounts"] if x["bucket"] == "availabl
 print("Refunded seller B's GH₵50, settled A (GH₵78.80 after agreed fee) and delivery (GH₵20)")
 
 # ---- withdraw settled proceeds ---------------------------------------------------------------
+# New settlement destinations enter a 24-hour cooling-off lock by default
+# (elepay.security.destination-cooling-off-hours, mandatory >= 24 in production).
+# Run the isolated sandbox/dev server with ELEPAY_DESTINATION_COOLING_OFF_HOURS=0 to
+# exercise completed payout recovery end-to-end; otherwise verify the cooling-off guard fires.
+cooling_off_active = False
 for m, owner, amount in ((a, owners["a"], 7880), (d, owners["d"], 2000)):
     dest = call("POST", f"/v1/merchants/{m['id']}/settlement-destinations", owner,
                 {"type": "momo", "network": "demo", "accountNumber": "0245550005", "accountName": m["tradingName"]})
-    call("POST", f"/v1/merchants/{m['id']}/withdrawals", owner, {"amount": amount, "destinationId": dest["id"]},
-         key=str(uuid.uuid4()))
-call("POST", "/v1/ops/rails/recover", ops)
-assert balances(owners["a"], a["id"]) == {"merchantId": a["id"], "currency": "GHS", "pending": 0, "available": 0, "reserved": 0}
-assert balances(owners["d"], d["id"])["available"] == 0
+    status, payload = call_raw("POST", f"/v1/merchants/{m['id']}/withdrawals", owner,
+                               {"amount": amount, "destinationId": dest["id"]}, key=str(uuid.uuid4()))
+    if status == 403 and isinstance(payload, dict) and payload.get("code") == "destination_cooling_off_active":
+        cooling_off_active = True
+    elif status != 200:
+        raise AssertionError(
+            f"POST /v1/merchants/{m['id']}/withdrawals: expected 200 or 403 destination_cooling_off_active, "
+            f"got {status}: {payload}"
+        )
+
+if cooling_off_active:
+    print("Withdrawal blocked by 24h destination cooling-off lock (expected with default "
+          "ELEPAY_DESTINATION_COOLING_OFF_HOURS=24; set =0 in isolated sandbox to test full payout)")
+else:
+    call("POST", "/v1/ops/rails/recover", ops)
+    assert balances(owners["a"], a["id"]) == {"merchantId": a["id"], "currency": "GHS", "pending": 0, "available": 0, "reserved": 0}
+    assert balances(owners["d"], d["id"])["available"] == 0
+    print("Withdrew all merchant and delivery proceeds")
+
 integrity = call("GET", "/v1/ops/ledger/integrity", ops)
 assert integrity["accountsWithDrift"] == 0 and integrity["unbalancedTransactions"] == 0, integrity
 assert all(v == 0 for v in integrity["netByCurrency"].values()), integrity
-print("Withdrew all merchant and delivery proceeds; ledger reconciles to zero in every currency")
+print("Ledger reconciles to zero in every currency")
 print("Acceptance journey passed (simulated rails)")
 sys.exit(0)

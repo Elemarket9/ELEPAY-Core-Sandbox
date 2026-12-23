@@ -60,20 +60,23 @@ public class ReadWriteDataSourceConfig {
             @Value("${elepay.datasource.pgbouncer.transaction-pooling:false}") boolean pgBouncerTxMode,
             @Value("${elepay.datasource.ssl-mode:prefer}") String sslMode,
             @Value("${elepay.datasource.ssl-root-cert:}") String sslRootCert,
+            @Value("${spring.datasource.hikari.connection-init-sql:}") String sessionInitSql,
             ReplicaHealthTracker replicaHealthTracker,
             ObjectProvider<MeterRegistry> meterRegistryProvider,
             org.springframework.core.env.Environment environment) {
         boolean production = com.elepay.common.RuntimeMode.isProduction(environment);
 
-        HikariDataSource primaryDs = tlsPool(buildHikariConfig(
+        HikariDataSource primaryDs = tlsPool(withSessionLimits(buildHikariConfig(
                 "ElepayPrimaryPool", primaryUrl, username, password, maxPoolSize, minIdle, leakThreshold, false,
-                pgBouncerTxMode, sslMode, idleTimeout, connectionTimeout, maxLifetime), sslMode, sslRootCert, production);
+                pgBouncerTxMode, sslMode, idleTimeout, connectionTimeout, maxLifetime), sessionInitSql, pgBouncerTxMode),
+                sslMode, sslRootCert, production);
 
         HikariDataSource replicaDs = null;
         if (isDistinctReplicaUrl(primaryUrl, replicaUrl)) {
-            replicaDs = tlsPool(buildHikariConfig(
+            replicaDs = tlsPool(withSessionLimits(buildHikariConfig(
                     "ElepayReplicaPool", replicaUrl.trim(), username, password, maxPoolSize, minIdle, leakThreshold, true,
-                    pgBouncerTxMode, sslMode, idleTimeout, connectionTimeout, maxLifetime), sslMode, sslRootCert, production);
+                    pgBouncerTxMode, sslMode, idleTimeout, connectionTimeout, maxLifetime), sessionInitSql, pgBouncerTxMode),
+                    sslMode, sslRootCert, production);
             log.info("Configured CellAwareRoutingDataSource with distinct primary and read-replica pools for {}",
                     CellDataSourceKey.DEFAULT_CELL_ID);
         } else {
@@ -94,6 +97,14 @@ public class ReadWriteDataSourceConfig {
     @ConditionalOnProperty(name = "elepay.datasource.read-write-split.enabled", havingValue = "true")
     public DataSource routingDataSource(CellAwareRoutingDataSource cellAwareRoutingDataSource) {
         return new LazyConnectionDataSourceProxy(cellAwareRoutingDataSource);
+    }
+
+    /** The same lock, statement and idle-transaction limits the default pool sets (see application.properties). */
+    static HikariConfig withSessionLimits(HikariConfig config, String sessionInitSql, boolean pgBouncerTxMode) {
+        if (!pgBouncerTxMode && sessionInitSql != null && !sessionInitSql.isBlank()) {
+            config.setConnectionInitSql(sessionInitSql);
+        }
+        return config;
     }
 
     private static HikariDataSource tlsPool(HikariConfig config, String sslMode, String sslRootCert, boolean production) {

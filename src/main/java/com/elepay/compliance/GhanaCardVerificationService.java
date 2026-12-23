@@ -69,14 +69,7 @@ public class GhanaCardVerificationService {
     }
 
     public static boolean isValidFormat(String idNumber) {
-        if (idNumber == null) return false;
-        var matcher = GHANA_CARD_PATTERN.matcher(idNumber.trim());
-        if (!matcher.matches()) return false;
-
-        String digits = matcher.group(1);
-        int expectedCheck = Integer.parseInt(matcher.group(2));
-        int calculatedCheck = calculateLuhnCheckDigit(digits);
-        return calculatedCheck == expectedCheck;
+        return com.elepay.common.GhanaCardFormat.isValidFormat(idNumber);
     }
 
     public GhanaCardVerificationResult verify(UUID customerId, String idNumber, String fullName, LocalDate dateOfBirth, String gender) {
@@ -137,19 +130,23 @@ public class GhanaCardVerificationService {
         return result;
     }
 
-    public static int calculateLuhnCheckDigit(String number) {
-        int sum = 0;
-        boolean alternate = true;
-        for (int i = number.length() - 1; i >= 0; i--) {
-            int n = Integer.parseInt(number.substring(i, i + 1));
-            if (alternate) {
-                n *= 2;
-                if (n > 9) n = (n % 10) + 1;
-            }
-            sum += n;
-            alternate = !alternate;
+    /** A registry answer for an account-holder check: the registry's own name, never the name typed in. */
+    public record Lookup(Status status, String registryName, boolean simulated, String provider) {}
+
+    /** Queries the registry without writing a customer record. Fails closed (UNAVAILABLE) on any client error. */
+    public Lookup lookup(String idNumber, String fullName, LocalDate dateOfBirth) {
+        try {
+            NiaResponse r = niaClient.queryNia(idNumber, fullName, dateOfBirth);
+            Status status = r == null || r.status() == null ? Status.UNAVAILABLE : r.status();
+            return new Lookup(status, r == null ? null : r.nationalRegistryName(), niaClient.isSimulated(),
+                    niaClient.getProviderName());
+        } catch (RuntimeException e) {
+            return new Lookup(Status.UNAVAILABLE, null, niaClient.isSimulated(), niaClient.getProviderName());
         }
-        return (sum * 9) % 10;
+    }
+
+    public static int calculateLuhnCheckDigit(String number) {
+        return com.elepay.common.GhanaCardFormat.calculateLuhnCheckDigit(number);
     }
 
     /**

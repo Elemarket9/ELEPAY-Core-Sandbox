@@ -39,6 +39,11 @@ public class KillSwitchController {
         this(killSwitchService, apiKeys, db, json, dualControl, 24);
     }
 
+    private FreshStrongAuth freshAuth;
+
+    @Autowired(required = false)
+    void setFreshAuth(FreshStrongAuth freshAuth) { this.freshAuth = freshAuth; }
+
     @Autowired
     public KillSwitchController(KillSwitchService killSwitchService, ApiKeys apiKeys, JdbcClient db,
                                 ObjectMapper json,
@@ -112,14 +117,14 @@ public class KillSwitchController {
         if (!freeze) {
             actor.requireOpsAdmin();
             String freezer = killSwitchService.globalFrozenBy();
-            if (dualControl) {
-                propose("KILL_SWITCH_CHANGE", "kill_switch", "global", null,
-                        Map.of("target", "global", "frozen", false), reason, actor.subject());
-            }
             if (freezer != null && freezer.trim().equalsIgnoreCase(actor.subject().trim())) {
                 throw new ApiException(org.springframework.http.HttpStatus.FORBIDDEN,
                         "maker_checker_self_approval",
                         "Dual control violation: the operator who froze payouts cannot unfreeze them");
+            }
+            if (dualControl) {
+                propose("KILL_SWITCH_CHANGE", "kill_switch", "global", null,
+                        Map.of("target", "global", "frozen", false), reason, actor.subject());
             }
         }
 
@@ -144,15 +149,15 @@ public class KillSwitchController {
                 : (freeze ? "Merchant emergency payout freeze" : "Merchant payout unfreeze");
         if (!freeze) {
             actor.requireOpsAdmin();
-            if (dualControl) {
-                propose("MERCHANT_UNFREEZE", "merchant", merchantId.toString(), merchantId,
-                        Map.of("merchantId", merchantId.toString(), "frozen", false), reason, actor.subject());
-            }
             String freezer = killSwitchService.merchantFrozenBy(merchantId);
             if (freezer != null && freezer.trim().equalsIgnoreCase(actor.subject().trim())) {
                 throw new ApiException(org.springframework.http.HttpStatus.FORBIDDEN,
                         "maker_checker_self_approval",
                         "Dual control violation: the operator who froze this merchant cannot unfreeze it");
+            }
+            if (dualControl) {
+                propose("MERCHANT_UNFREEZE", "merchant", merchantId.toString(), merchantId,
+                        Map.of("merchantId", merchantId.toString(), "frozen", false), reason, actor.subject());
             }
         }
         killSwitchService.setMerchantFrozen(merchantId, freeze, reason, actor.subject());
@@ -171,6 +176,10 @@ public class KillSwitchController {
     ) {
         Actor actor = Actor.current();
         actor.requireFreezeRisk();
+        if (!killSwitchService.isValidModuleKey(moduleKey)) {
+            throw ApiException.badRequest("invalid_module", "Unknown module key: " + moduleKey);
+        }
+        String canonicalKey = moduleKey.trim().toLowerCase(Locale.ROOT);
         boolean enabled = request != null && request.isEnabledAction();
         String reason = (request != null && request.reason() != null)
                 ? request.reason()
@@ -179,32 +188,40 @@ public class KillSwitchController {
             // Re-enabling a killed module is an ops_admin action regardless of dual-control mode,
             // matching global/merchant unfreeze.
             actor.requireOpsAdmin();
+            if (KillSwitchService.isLicensedModule(canonicalKey)) {
+                // A licensed product (credit, stored value, agents, bills, reserves...) goes live only by the single
+                // main administrator's decision after licensing, with a fresh strong sign-in and dual control.
+                actor.requireMainAdmin();
+                if (freshAuth != null) freshAuth.require("turn on licensed module " + canonicalKey);
+            }
             // Refuse before any dual-control proposal is recorded: it could never be applied.
-            if (killSwitchService.isLockedOffByCustody(moduleKey)) {
+            if (killSwitchService.isLockedOffByCustody(canonicalKey)) {
                 throw ApiException.conflict(com.elepay.common.PaymentCustody.ERROR_CODE,
-                        "Module '" + moduleKey + "' moves or holds customer funds and cannot be enabled in a "
+                        "Module '" + canonicalKey + "' moves or holds customer funds and cannot be enabled in a "
                                 + "non-custodial deployment");
             }
-            if (!killSwitchService.isModuleLoadedForKillSwitch(moduleKey)) {
+            if (!killSwitchService.isModuleLoadedForKillSwitch(canonicalKey)) {
                 throw ApiException.conflict("module_not_loaded",
-                        "Module '" + moduleKey + "' is not loaded in this deployment's application context and cannot be enabled at runtime");
+                        "Module '" + canonicalKey + "' is not loaded in this deployment's application context and cannot be enabled at runtime");
             }
-            String disabler = killSwitchService.moduleDisabledBy(moduleKey);
+            String disabler = killSwitchService.moduleDisabledBy(canonicalKey);
             if (disabler != null && disabler.trim().equalsIgnoreCase(actor.subject().trim())) {
                 throw new ApiException(org.springframework.http.HttpStatus.FORBIDDEN,
                         "maker_checker_self_approval",
                         "Dual control violation: the operator who disabled this module cannot re-enable it");
             }
             if (dualControl) {
-                propose("MODULE_ENABLE", "module", moduleKey, null,
-                        Map.of("target", "module", "module", moduleKey, "frozen", false),
-                        reason, actor.subject());
+                Map<String, Object> payload = new LinkedHashMap<>(Map.of("target", "module", "module", canonicalKey, "frozen", false));
+                if (KillSwitchService.isLicensedModule(canonicalKey)) {
+                    payload.put(com.elepay.security.MakerCheckerService.MAIN_ADMIN_MARKER, true);
+                }
+                propose("MODULE_ENABLE", "module", canonicalKey, null, payload, reason, actor.subject());
             }
         }
-        killSwitchService.setModuleEnabled(moduleKey, enabled, reason, actor.subject());
+        killSwitchService.setModuleEnabled(canonicalKey, enabled, reason, actor.subject());
         return Map.of(
-                "module", moduleKey,
-                "enabled", killSwitchService.isModuleEnabled(moduleKey),
+                "module", canonicalKey,
+                "enabled", killSwitchService.isModuleEnabled(canonicalKey),
                 "reason", reason
         );
     }

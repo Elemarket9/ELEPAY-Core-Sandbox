@@ -291,6 +291,14 @@ describe("POS & Terminal Helpers", () => {
       amountPesewas: 2000,
       reference: "NIP-882",
     });
+
+    // Custom label used for non-bank external tenders
+    expect(
+      validateBankTransferInput({ amountInput: "20.00", reference: "", maxAmountPesewas: 4500, label: "External POS" }),
+    ).toEqual({
+      ok: false,
+      error: "External POS reference is required (e.g. GIP/NIP ref).",
+    });
   });
 
   it("computes target tender amount from active split, remaining order balance, or cart total", () => {
@@ -362,4 +370,38 @@ describe("till payment buttons follow admin switches", () => {
     expect(isTenderModeAllowed("GHQR", elepay)).toBe(true);
     expect(isTenderModeAllowed("BANK_TRANSFER", elepay)).toBe(false);
   });
+});
+
+describe("taxPercentToBps", () => {
+  it("turns a tax percentage into basis points for the server", async () => {
+    const { taxPercentToBps } = await import("./posHelpers");
+    expect(taxPercentToBps(15)).toBe(1500);
+    expect(taxPercentToBps(12.5)).toBe(1250);
+    expect(taxPercentToBps(0)).toBe(0);
+    expect(taxPercentToBps(Number.NaN)).toBeNull();
+    expect(taxPercentToBps(75)).toBeNull();
+    expect(computeCartTotals([{ unitPricePesewas: 1000, qty: 1 }], 0, 50).tax).toBe(500);
+    expect(computeCartTotals([{ unitPricePesewas: 1000, qty: 1 }], 0, 51).tax).toBe(0);
+    expect(computeCartTotals([{ unitPricePesewas: 1000, qty: 1 }], 0, 75).tax).toBe(0);
+  });
+});
+
+it("Dial to pay is offered only when both till payments and merchant USSD are available", async () => {
+  const { isTenderModeAllowed } = await import("./posHelpers");
+  const base = { tenders: ["CASH", "MOMO"], elepayPayments: true, recordedPayments: true };
+  expect(isTenderModeAllowed("USSD", base)).toBe(false);
+  expect(isTenderModeAllowed("USSD", { ...base, ussdBillPayments: true })).toBe(true);
+  expect(isTenderModeAllowed("USSD", { ...base, elepayPayments: false, ussdBillPayments: true })).toBe(false);
+});
+
+it("groups a Dial to pay bill code in fours for reading out", async () => {
+  const { groupBillCode } = await import("./PosTenderPanel");
+  expect(groupBillCode("123456789012")).toBe("1234 5678 9012");
+});
+
+it("discards stale async USSD tender responses when the order, split, or mount changes", async () => {
+  const { isCurrentPosTenderRequest } = await import("./posHelpers");
+  expect(isCurrentPosTenderRequest(3, 3, true)).toBe(true);
+  expect(isCurrentPosTenderRequest(4, 3, true)).toBe(false);
+  expect(isCurrentPosTenderRequest(3, 3, false)).toBe(false);
 });

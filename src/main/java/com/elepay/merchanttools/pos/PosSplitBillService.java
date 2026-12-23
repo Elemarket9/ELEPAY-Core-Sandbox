@@ -434,6 +434,7 @@ public class PosSplitBillService {
                 ))
                 .optional()
                 .orElseThrow(() -> ApiException.notFound("Order not found"));
+        CardReaderGuard.requireNoWaitingSale(db, orderId);
 
         if ("PAID".equals(order.status())) {
             throw ApiException.conflict("order_paid", "Order is already fully paid");

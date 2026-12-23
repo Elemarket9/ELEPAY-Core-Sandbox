@@ -40,7 +40,14 @@ class OperationalMetrics implements MeterBinder {
                     "SELECT count(*) FROM rail_transaction WHERE status IN ('created', 'pending', 'unknown') AND created_at < now() - interval '1 hour'"),
             Map.entry("elepay.ops.open_high", "SELECT count(*) FROM ops_item WHERE status = 'open' AND severity = 'high'"),
             Map.entry("elepay.ops.open_total", "SELECT count(*) FROM ops_item WHERE status = 'open'"),
-            Map.entry("elepay.disputes.open", "SELECT count(*) FROM dispute WHERE status = 'open'"));
+            Map.entry("elepay.disputes.open", "SELECT count(*) FROM dispute WHERE status = 'open'"),
+            // Backups: WAL must keep reaching the off-site repository (docs/runbooks/backup-and-restore.md).
+            // The app role is a member of pg_monitor, so it may read the archiver's statistics.
+            Map.entry("elepay.backup.archiving_enabled",
+                    "SELECT CASE WHEN current_setting('archive_mode') IN ('on', 'always') THEN 1 ELSE 0 END"),
+            Map.entry("elepay.backup.last_archived_age_seconds",
+                    "SELECT coalesce(extract(epoch FROM now() - last_archived_time), -1) FROM pg_stat_archiver"),
+            Map.entry("elepay.backup.wal_archive_failures", "SELECT failed_count FROM pg_stat_archiver"));
 
     private final JdbcClient db;
     private final ScheduledJobLock jobLock;

@@ -155,12 +155,18 @@ public class TokenBucketRateLimiter {
      * eviction is lossless. If every bucket is still draining (a large distributed flood), new keys are refused
      * and the caller treats the request as rate limited.
      */
+    private final java.util.concurrent.atomic.AtomicLong nextSweepNanos = new java.util.concurrent.atomic.AtomicLong(0L);
+    private static final long SWEEP_INTERVAL_NANOS = 5_000_000_000L;
+
     private Bucket localBucket(String key) {
         Bucket existing = buckets.get(key);
         if (existing != null) return existing;
         if (buckets.size() >= maxLocalKeys) {
             long now = nanoTimeSupplier.getAsLong();
-            buckets.entrySet().removeIf(e -> e.getValue().isFull(capacity, refillTokensPerNano, now));
+            long next = nextSweepNanos.get();
+            if (now >= next && nextSweepNanos.compareAndSet(next, now + SWEEP_INTERVAL_NANOS)) {
+                buckets.entrySet().removeIf(e -> e.getValue().isFull(capacity, refillTokensPerNano, now));
+            }
             if (buckets.size() >= maxLocalKeys) return null;
         }
         return buckets.computeIfAbsent(key, k -> new Bucket(capacity, nanoTimeSupplier.getAsLong()));

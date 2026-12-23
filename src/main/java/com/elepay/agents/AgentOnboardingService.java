@@ -152,7 +152,7 @@ public class AgentOnboardingService {
              address, city, region, latitude, longitude, kyc_tier,
              max_single_cash_in_pesewas, max_single_cash_out_pesewas,
              daily_volume_limit_pesewas, pin_hash, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE')
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_VERIFICATION')
         """).params(agentId, agentCode, reg.businessName(), reg.proprietorName(),
                 reg.nationalId(), reg.phone(), reg.address(), reg.city(), reg.region(),
                 reg.latitude(), reg.longitude(), tier, maxCashIn, maxCashOut, dailyLimit, pinHash)

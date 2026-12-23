@@ -57,7 +57,7 @@ export interface OrdersScreenProps {
 }
 
 type StatusFilter = "ALL" | "OPEN" | "PENDING" | "PARTIAL" | "PAID" | "VOIDED";
-type TypeFilter = "ALL" | "DINE_IN" | "TAKEAWAY" | "DELIVERY";
+type TypeFilter = "ALL" | "DINE_IN" | "TAKEAWAY" | "DELIVERY" | "RETAIL";
 
 const STATUS_FILTERS: { key: StatusFilter; label: string }[] = [
   { key: "ALL", label: "All" },
@@ -73,6 +73,7 @@ const TYPE_FILTERS: { key: TypeFilter; label: string }[] = [
   { key: "DINE_IN", label: "Dine-in" },
   { key: "TAKEAWAY", label: "Takeaway" },
   { key: "DELIVERY", label: "Delivery" },
+  { key: "RETAIL", label: "Retail" },
 ];
 
 function formatOrderAge(ageSeconds: number): string {
@@ -96,6 +97,8 @@ function orderTypeLabel(orderType: string): string {
       return "Takeaway";
     case "DELIVERY":
       return "Delivery";
+    case "RETAIL":
+      return "Retail";
     case "STANDARD":
       return "Counter";
     default:
@@ -168,9 +171,12 @@ export function OrdersScreen({ client, merchant, branchId, onOpenOrder }: Orders
     [merchant.id, branchId, statusFilter, typeFilter],
   );
 
+  const loadSeqRef = useRef(0);
+
   const loadPage = useCallback(
     async (opts: { silent?: boolean; cursor?: string | null } = {}) => {
       const { silent = false, cursor = null } = opts;
+      const seq = ++loadSeqRef.current;
       if (cursor) {
         setLoadingMore(true);
       } else if (!silent) {
@@ -178,7 +184,7 @@ export function OrdersScreen({ client, merchant, branchId, onOpenOrder }: Orders
       }
       try {
         const page = await client.call<LiveOrderPage>(buildPath(cursor));
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
         if (page.serverTime) client.learnServerTime(page.serverTime);
         setOrders((prev) => {
           if (!cursor) return page.orders;
@@ -190,10 +196,10 @@ export function OrdersScreen({ client, merchant, branchId, onOpenOrder }: Orders
         setLastFetchedAt(Date.now());
         setError(null);
       } catch (e) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
         setError(e instanceof Error ? e.message : String(e));
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && seq === loadSeqRef.current) {
           setRefreshing(false);
           setLoadingMore(false);
         }

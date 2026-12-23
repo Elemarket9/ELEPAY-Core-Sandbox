@@ -308,4 +308,44 @@ class PlatformRevenueSweepIT extends PostgresTestBase {
                 .satisfies(e -> assertThat(((ApiException) e).code()).isEqualTo("revenue_clawback_buffer_breached"));
         assertThat(ledger.integrity().ok()).isTrue();
     }
+
+    @Test
+    @DisplayName("Releasing a mismatched revenue sweep back to revenue waits for a second administrator")
+    void mismatchedSweepReleaseNeedsASecondAdministrator() {
+        // Audit 2026-12-20, finding RAIL-2.
+        UUID operatingAccountId = registerOperatingAccount();
+        String revStripe = ledger.revenueStripe(Ledger.GHS, "mm-rev-" + UUID.randomUUID());
+        ledger.post(Ledger.Posting.of("rev-mm-seed", UUID.randomUUID().toString(), "seed", List.of(
+                Ledger.Leg.debit(Ledger.clearing("sandbox"), 20_000L),
+                Ledger.Leg.credit(revStripe, 20_000L))));
+        long totalRevenue = ledger.balance(Ledger.REVENUE);
+        sweepService.setClawbackBufferPesewas(totalRevenue - 10_000L);
+        long liabilities = custodianBackstop.verifyTrustSafeguarding("GHS").totalSafeguardedLiabilitiesPesewas();
+        custodianBackstop.updateConfig(null, null, 0L, liabilities + 50_000L, false, "ops");
+
+        var sweep = sweepService.executeSweep(operatingAccountId, 5_000L, "GHS",
+                "mm-sw-" + UUID.randomUUID(), "maker", "checker", null);
+        String railRef = rails.find(sweep.railTx()).orElseThrow().reference();
+        rails.apply(sweep.railTx(), new PaymentRail.Result(PaymentRail.Status.SUCCEEDED, "SIM-" + railRef, 4_000L, "GHS",
+                0L, null, null), "callback");
+        assertThat(sweepService.findSweep(sweep.id()).orElseThrow().status()).isEqualTo("mismatch");
+        long revenueBefore = ledger.balance(Ledger.REVENUE);
+
+        var held = api.call("POST", "/v1/ops/revenue-sweeps/" + sweep.id() + "/reconcile-mismatch", makerToken, null,
+                Map.of("resolution", "release", "reason", "bank says not sent"));
+        assertThat(held.status()).as(held.body().toString()).isEqualTo(202);
+        assertThat(sweepService.findSweep(sweep.id()).orElseThrow().status()).as("nothing happens yet").isEqualTo("mismatch");
+        assertThat(ledger.balance(Ledger.REVENUE)).isEqualTo(revenueBefore);
+
+        String detail = held.body().get("detail").asString();
+        UUID proposalId = UUID.fromString(detail.substring(detail.lastIndexOf(' ') + 1));
+        assertThat(api.call("POST", "/v1/ops/maker-checker/proposals/" + proposalId + "/approve", makerToken, null,
+                Map.of("note", "self")).status()).isEqualTo(403);
+        var approved = api.call("POST", "/v1/ops/maker-checker/proposals/" + proposalId + "/approve", checkerToken, null,
+                Map.of("note", "checked with the bank"));
+        assertThat(approved.status()).as(approved.body().toString()).isEqualTo(200);
+        assertThat(sweepService.findSweep(sweep.id()).orElseThrow().status()).isEqualTo("failed");
+        assertThat(ledger.balance(Ledger.REVENUE)).isEqualTo(revenueBefore + 5_000L);
+        assertThat(ledger.integrity().ok()).isTrue();
+    }
 }

@@ -10,8 +10,10 @@ import {
   View,
 } from "react-native";
 import {
+  canIssueRefunds,
   colors,
   ElepayClient,
+  formatMinorToInput,
   formatMoney,
   getMobileConfig,
   MerchantView,
@@ -155,8 +157,8 @@ export function SalesScreen({ client, merchant }: Props) {
               </View>
               <View style={{ alignItems: "flex-end" }}>
                 <Text style={styles.txAmount}>{formatMoney(tx.net)}</Text>
-                <View style={[styles.tag, tx.status === "settled" ? styles.tagOk : styles.tagWarn]}>
-                  <Text style={[styles.tagText, tx.status === "settled" ? styles.tagTextOk : styles.tagTextWarn]}>
+                <View style={[styles.tag, tx.status.toLowerCase() === "settled" ? styles.tagOk : styles.tagWarn]}>
+                  <Text style={[styles.tagText, tx.status.toLowerCase() === "settled" ? styles.tagTextOk : styles.tagTextWarn]}>
                     {tx.status.toUpperCase()}
                   </Text>
                 </View>
@@ -186,7 +188,7 @@ export function SalesScreen({ client, merchant }: Props) {
                   <Row label="Net Receivable" value={formatMoney(selected.net)} bold />
                 </View>
 
-                {merchant.role.toLowerCase() !== "cashier" &&
+                {canIssueRefunds(merchant.role) &&
                   ["settled", "pending_settlement", "partially_refunded"].includes(selected.status.toLowerCase()) &&
                   selected.refunded + selected.disputed < selected.amount && (
                   <View style={{ marginTop: spacing.md }}>
@@ -196,7 +198,7 @@ export function SalesScreen({ client, merchant }: Props) {
                       keyboardType="decimal-pad"
                       value={refundAmount}
                       onChangeText={setRefundAmount}
-                      placeholder={`Amount ${getMobileConfig().currencySymbol.trim()} (max ${((selected.amount - selected.refunded - selected.disputed) / 100).toFixed(2)})`}
+                      placeholder={`Amount ${getMobileConfig().currencySymbol.trim()} (max ${formatMinorToInput(selected.amount - selected.refunded - selected.disputed)})`}
                       placeholderTextColor={colors.subtle}
                     />
                     <TextInput

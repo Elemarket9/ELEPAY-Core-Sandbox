@@ -137,8 +137,13 @@ describe("CSV & money formatting helpers", () => {
   });
 
   it("builds sanitized CSV download filenames", () => {
-    expect(buildDailyReportCsvFilename("2026-11-27", null)).toBe("elepay-daily-report-2026-11-27-all-branches.csv");
-    expect(buildDailyReportCsvFilename("2026-11-27", "East Legon / VIP")).toBe("elepay-daily-report-2026-11-27-east-legon-vip.csv");
+    const all = { businessDate: "2026-11-27", branchId: null };
+    const branch = { ...all, branchId: "327892f8-1cdc-42fd-9d77-04f6259b30e2" };
+    expect(buildDailyReportCsvFilename(all, null)).toBe("elepay-daily-report-2026-11-27-all-branches.csv");
+    expect(buildDailyReportCsvFilename(branch, "East Legon / VIP")).toBe("elepay-daily-report-2026-11-27-east-legon-vip.csv");
+    expect(buildDailyReportCsvFilename(branch, null))
+      .toBe("elepay-daily-report-2026-11-27-branch-327892f8-1cdc-42fd-9d77-04f6259b30e2.csv");
+    expect(buildDailyReportCsvFilename(branch, " / ")).toBe(buildDailyReportCsvFilename(branch, null));
   });
 });
 

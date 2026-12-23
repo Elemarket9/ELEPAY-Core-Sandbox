@@ -105,6 +105,24 @@ public class LendingPlatformTest extends PostgresTestBase {
         String testSource = ledger.openSystem("system:test_loan_funds:GHS", "clearing", Ledger.GHS, true);
         ledger.post(Ledger.Posting.of("test-loan-fund", contract.id().toString(), "test_funding",List.of(Ledger.Leg.debit(testSource,1_000_000L),Ledger.Leg.credit(LoanContractService.FUNDING,1_000_000L))));
         configService.setLiveLendingEnabled(true);
+        assertThatThrownBy(() -> contractService.disburse(contract.id(), false))
+                .hasMessageContaining("not accepted the loan terms");
+        contractService.acceptTerms(contract.id(), "merchant-owner-fixture",
+                LoanContractService.sha256(contractService.termsText(contract)));
+        assertThatThrownBy(() -> contractService.disburse(contract.id(), false))
+                .as("the approver can't disburse").hasMessageContaining("can't also disburse");
+        SecurityContextHolder.getContext().setAuthentication(new JwtAuthenticationToken(Jwt.withTokenValue("test").header("alg","none").subject("lending-finance-test").build(), List.of(new SimpleGrantedAuthority("ROLE_ops"))));
+        assertThatThrownBy(() -> contractService.disburse(contract.id(), false))
+                .hasMessageContaining("repayment mandate");
+        String acceptedHash = LoanContractService.sha256(contractService.termsText(contract));
+        db.sql("UPDATE loan_contract SET sweep_mandate = ?, sweep_authorized_by = ? WHERE id = ?")
+                .params("accepted-terms:" + acceptedHash, "merchant-owner-fixture", contract.id()).update();
+        long prefundedBalance = ledger.balance(LoanContractService.FUNDING);
+        db.sql("UPDATE loan_contract SET accepted_terms_sha256 = ? WHERE id = ?").params("0".repeat(64), contract.id()).update();
+        assertThatThrownBy(() -> contractService.disburse(contract.id(), false))
+                .hasMessageContaining("Accepted loan terms no longer match");
+        assertThat(ledger.balance(LoanContractService.FUNDING)).isEqualTo(prefundedBalance);
+        db.sql("UPDATE loan_contract SET accepted_terms_sha256 = ? WHERE id = ?").params(acceptedHash, contract.id()).update();
         var disbursedContract = contractService.disburse(contract.id(), false);
         configService.setLiveLendingEnabled(false);
         SecurityContextHolder.clearContext();
@@ -112,7 +130,6 @@ public class LendingPlatformTest extends PostgresTestBase {
 
         // 5. Automated Sales Sweep Repayments
         // Daily sales batch of 2,000,000 pesewas (20,000 GHS) -> 15% sweep = 300,000 pesewas
-        db.sql("UPDATE loan_contract SET sweep_mandate = ?, sweep_authorized_by = ? WHERE id = ?").params("fixture-mandate","merchant-owner-fixture",contract.id()).update();
         String batchRef = ledger.post(Ledger.Posting.of("test-settlement", contract.id().toString(), "settlement", List.of(Ledger.Leg.debit(testSource,2_000_000L),Ledger.Leg.credit(Ledger.code("merchant",merchantId,"available",Ledger.GHS),2_000_000L)))).transactionId().toString();
         var sweepResult = sweepService.executeSweep(contract.id(), 2_000_000L, batchRef);
         assertThat(sweepResult.sweptAmountPesewas()).isEqualTo(300_000L);

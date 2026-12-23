@@ -77,6 +77,29 @@ class StaffRolesIT extends PostgresTestBase {
     }
 
     @Test
+    void aPhoneChangeRequestMustChangeTheCustomerTheApproverIsShown() {
+        // Audit 2026-12-20, finding C1: the approver saw resourceId while the handler changed payload.customerId.
+        String phoneA = TestApi.uniquePhone();
+        String phoneB = TestApi.uniquePhone();
+        UUID shown = api.enroll(tokens.get("onboarding_officer"), "cust-" + phoneA, phoneA, "Shown Customer");
+        UUID victim = api.enroll(tokens.get("onboarding_officer"), "cust-" + phoneB, phoneB, "Other Customer");
+        String proposals = "/v1/ops/maker-checker/proposals";
+        var mismatch = Map.<String, Object>of("actionType", "PHONE_CHANGE", "resourceType", "customer",
+                "resourceId", shown.toString(),
+                "payload", Map.of("customerId", victim.toString(), "phone", TestApi.uniquePhone()), "reason", "lost SIM");
+        var refused = api.call("POST", proposals, tokens.get("support_agent"), null, mismatch);
+        assertThat(refused.status()).as(String.valueOf(refused.body())).isEqualTo(400);
+
+        var stringFlag = Map.<String, Object>of("actionType", "PHONE_CHANGE", "resourceType", "customer",
+                "resourceId", victim.toString(),
+                "payload", Map.of("customerId", victim.toString(), "phone", TestApi.uniquePhone(), "resetUssdPin", "false"),
+                "reason", "reset");
+        assertThat(api.call("POST", proposals, tokens.get("support_agent"), null, stringFlag).status()).isEqualTo(400);
+        assertThat(db.sql("SELECT phone FROM customer WHERE id = :id").param("id", victim).query(String.class).single())
+                .isEqualTo(com.elepay.common.References.msisdn(phoneB));
+    }
+
+    @Test
     void aSupervisorApprovesSupportRequestsOfOthersAndNothingElse() {
         String phone = TestApi.uniquePhone();
         UUID customer = api.enroll(tokens.get("onboarding_officer"), "cust-" + phone, phone, "Support Case");
@@ -164,6 +187,39 @@ class StaffRolesIT extends PostgresTestBase {
         assertThat(api.call("GET", "/v1/ops/complaints", tokens.get("disputes_officer"), null, null).body().toString()).doesNotContain(id);
         assertThat(db.sql("SELECT count(*) FROM audit_log WHERE subject = :s").param("s", "complaint:" + id)
                 .query(Long.class).single()).isEqualTo(1);
+    }
+
+    @Test
+    void finishedComplaintHistoryIsNotCrowdedOutByTheActiveQueue() {
+        String fixtureUser = "queue-fixture-" + UUID.randomUUID();
+        try {
+            db.sql("""
+                    INSERT INTO consumer_complaint (id, user_id, complaint_type, status, opened_by, created_at)
+                    SELECT gen_random_uuid(), :fixtureUser, 'SERVICE_ERROR', 'OPENED',
+                           'queue-fixture', now() - interval '1 day'
+                    FROM generate_series(1, 201)""").param("fixtureUser", fixtureUser).update();
+            String officer = tokens.get("disputes_officer");
+            var opened = api.call("POST", "/v1/complaints", tokens.get("support_agent"), null,
+                    Map.of("type", "SERVICE_ERROR", "description", "Fixture: receipt did not load"));
+            assertThat(opened.status()).isEqualTo(200);
+            String id = opened.body().get("id").asString();
+            assertThat(api.call("POST", "/v1/complaints/" + id + "/status", officer, null,
+                    Map.of("status", "RESOLVED", "resolution", "Receipt restored")).status()).isEqualTo(200);
+
+            var mixed = api.call("GET", "/v1/ops/complaints?openOnly=false", officer, null, null);
+            assertThat(mixed.status()).isEqualTo(200);
+            assertThat(mixed.body().size()).isEqualTo(200);
+            assertThat(mixed.body().toString()).doesNotContain(id);
+
+            var finished = api.call("GET", "/v1/ops/complaints?finishedOnly=true", officer, null, null);
+            assertThat(finished.status()).isEqualTo(200);
+            assertThat(finished.body().get(0).get("id").asString()).isEqualTo(id);
+            for (var row : finished.body()) {
+                assertThat(row.get("status").asString()).isIn("RESOLVED", "CLOSED");
+            }
+        } finally {
+            db.sql("DELETE FROM consumer_complaint WHERE user_id = :fixtureUser").param("fixtureUser", fixtureUser).update();
+        }
     }
 
     @Test

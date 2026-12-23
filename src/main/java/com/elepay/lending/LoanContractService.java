@@ -21,6 +21,20 @@ public class LoanContractService {
     private final LendingConfigService configService;
     private final Ledger ledger;
     public static final String FUNDING = "system:lending_funding:GHS";
+    /** Days an approved offer stays open; the schedule runs from approval, so an older offer is already overdue. */
+    private int offerValidDays = 14;
+
+    @org.springframework.beans.factory.annotation.Value("${elepay.lending.offer-valid-days:14}")
+    void setOfferValidDays(int days) {
+        this.offerValidDays = days;
+    }
+
+    private void requireOfferCurrent(LoanContract c) {
+        LocalDate today = LocalDate.now();
+        if (!c.maturityDate().isAfter(today) || c.startDate().isBefore(today.minusDays(offerValidDays))) {
+            throw new IllegalStateException("This loan offer has expired; risk must approve a new one");
+        }
+    }
 
 
     public LoanContractService(JdbcClient db, LoanProductService productService, LendingConfigService configService, Ledger ledger) {
@@ -117,7 +131,7 @@ public class LoanContractService {
                     .divide(BigInteger.valueOf(3650000L)).longValueExact();
         }
 
-        long totalRepayment = principal + totalInterest + originationFee;
+        long totalRepayment = Math.addExact(Math.addExact(principal, totalInterest), originationFee);
         UUID contractId = UUID.randomUUID();
         String contractReference = "LN-" + System.currentTimeMillis() + "-" + contractId.toString().substring(0, 8).toUpperCase();
         LocalDate startDate = LocalDate.now();
@@ -171,8 +185,8 @@ public class LoanContractService {
 
     @Transactional
     public LoanContract disburse(UUID contractId, boolean isSimulation) {
-        configService.assertPermitted(isSimulation);
         Actor.current().require(com.elepay.identity.Duty.FINANCE);
+        configService.assertPermitted(isSimulation);
         db.sql("SELECT id FROM loan_contract WHERE id = ? FOR UPDATE").param(contractId).query(UUID.class)
                 .optional()
                 .orElseThrow(() -> new IllegalArgumentException("Contract not found: " + contractId));
@@ -184,6 +198,25 @@ public class LoanContractService {
         }
 
         if (!"ACTIVE".equals(contract.status())) throw new IllegalStateException("Loan is not active");
+        requireOfferCurrent(contract);
+        String disburser = Actor.current().subject();
+        record AcceptanceGate(boolean accepted, String reviewedBy, String termsHash, String acceptedBy,
+                              String sweepMandate, String sweepAuthorizedBy) {}
+        var gate = db.sql("""
+                SELECT c.accepted_at IS NOT NULL, a.reviewed_by, c.accepted_terms_sha256, c.accepted_by,
+                       c.sweep_mandate, c.sweep_authorized_by
+                FROM loan_contract c JOIN loan_application a ON a.id = c.application_id WHERE c.id = ?""")
+                .param(contractId).query((rs, n) -> new AcceptanceGate(rs.getBoolean(1), rs.getString(2),
+                        rs.getString(3), rs.getString(4), rs.getString(5), rs.getString(6))).single();
+        if (!gate.accepted() || gate.acceptedBy() == null) throw new IllegalStateException("The borrower has not accepted the loan terms");
+        String currentTermsHash = sha256(termsText(contract));
+        if (!currentTermsHash.equals(gate.termsHash())) throw new IllegalStateException("Accepted loan terms no longer match the contract");
+        if (contract.dailySweepBps() <= 0) throw new IllegalStateException("This loan has no repayment method (no sales sweep)");
+        if (disburser.equals(gate.reviewedBy())) throw new IllegalStateException("The person who approved the loan can't also disburse it");
+        if (!("accepted-terms:" + currentTermsHash).equals(gate.sweepMandate())
+                || !gate.acceptedBy().equals(gate.sweepAuthorizedBy())) {
+            throw new IllegalStateException("A repayment mandate for the accepted terms is required before disbursement");
+        }
         if (db.sql("SELECT count(*) FROM loan_application WHERE id = ? AND reviewed_by IS NOT NULL AND review_evidence IS NOT NULL AND status = 'APPROVED'")
                 .param(contract.applicationId()).query(Long.class).single() != 1) throw new IllegalStateException("Verified credit review required");
         String borrower = borrowerAccount(contract);
@@ -206,11 +239,71 @@ public class LoanContractService {
 
         db.sql("""
             UPDATE loan_contract
-            SET disbursed_at = now(), updated_at = now()
+            SET disbursed_at = now(), disbursed_by = ?, updated_at = now()
             WHERE id = ?
-        """).param(contractId).update();
+        """).params(disburser, contractId).update();
 
         return getContract(contractId).orElseThrow();
+    }
+
+    /** The terms a borrower agrees to, in a fixed text form whose SHA-256 is recorded on acceptance. */
+    public String termsText(LoanContract c) {
+        return String.join("\n",
+                "contract=" + c.contractReference(), "principal_pesewas=" + c.principalPesewas(),
+                "origination_fee_pesewas=" + c.originationFeePesewas(), "total_interest_pesewas=" + c.totalInterestPesewas(),
+                "total_repayment_pesewas=" + c.totalRepaymentPesewas(), "tenor_days=" + c.tenorDays(),
+                "daily_sweep_bps=" + c.dailySweepBps(), "start_date=" + c.startDate(), "maturity_date=" + c.maturityDate());
+    }
+
+    public static String sha256(String text) {
+        try {
+            return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /**
+     * Records the borrower's acceptance of exactly these terms. The caller must have checked the borrower is the
+     * merchant owner. {@code termsSha256} must match the current terms, so a borrower can't accept terms that
+     * changed after they read them.
+     */
+    @Transactional
+    public LoanContract acceptTerms(UUID contractId, String acceptedBy, String termsSha256) {
+        db.sql("SELECT id FROM loan_contract WHERE id = ? FOR UPDATE").param(contractId).query(UUID.class)
+                .optional().orElseThrow(() -> new IllegalArgumentException("Contract not found"));
+        LoanContract c = getContract(contractId).orElseThrow();
+        if (c.disbursedAt() != null || !"ACTIVE".equals(c.status())) throw new IllegalStateException("This loan can no longer be accepted");
+        requireOfferCurrent(c);
+        String expected = sha256(termsText(c));
+        if (!expected.equalsIgnoreCase(termsSha256 == null ? "" : termsSha256.strip())) {
+            throw new IllegalArgumentException("The terms have changed; read them again before accepting");
+        }
+        if (db.sql("SELECT count(*) FROM loan_contract WHERE id = ? AND accepted_at IS NOT NULL AND accepted_terms_sha256 IS DISTINCT FROM ?")
+                .params(contractId, expected).query(Long.class).single() != 0) {
+            throw new IllegalStateException("Previously accepted loan terms changed; reissue the contract");
+        }
+        db.sql("""
+                UPDATE loan_contract SET accepted_at = COALESCE(accepted_at, now()), accepted_by = COALESCE(accepted_by, ?),
+                       accepted_terms_sha256 = COALESCE(accepted_terms_sha256, ?), updated_at = now()
+                WHERE id = ?""").params(acceptedBy, expected, contractId).update();
+        return getContract(contractId).orElseThrow();
+    }
+
+    public boolean accepted(UUID contractId) {
+        return db.sql("SELECT accepted_at IS NOT NULL FROM loan_contract WHERE id = ?").param(contractId)
+                .query(Boolean.class).optional().orElse(false);
+    }
+
+    public List<LoanContract> contractsFor(UUID borrowerId) {
+        return db.sql("SELECT id FROM loan_contract WHERE borrower_id = ? ORDER BY created_at DESC LIMIT 100")
+                .param(borrowerId).query(UUID.class).list().stream()
+                .map(id -> getContract(id).orElseThrow()).toList();
+    }
+
+    public Optional<UUID> contractForApplication(UUID applicationId) {
+        return db.sql("SELECT id FROM loan_contract WHERE application_id = ?").param(applicationId).query(UUID.class).optional();
     }
 
     String borrowerAccount(LoanContract contract) {

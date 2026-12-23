@@ -1,20 +1,25 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import {
   accraToday,
+  canSaveReconciliation,
   colors,
-  DailyReportSummary,
   DECLARABLE_TENDERS,
   DeclarableTender,
   ElepayClient,
   formatMoney,
+  formatRecordedPreviewMeta,
   getMobileConfig,
   MerchantView,
   parseMoney,
   radius,
   Reconciliation,
+  ReconciliationPreview,
+  RecordedTenderMap,
+  resolveReconciliationPreviewLoad,
   spacing,
   tenderLabel,
+  visibleDeclarableTenders,
 } from "@elepay/mobile-core";
 
 interface Props {
@@ -38,7 +43,7 @@ function signed(v: number): string {
 /** End-of-day check: the owner enters what they actually hold and ELEPAY shows any difference. */
 export function TakingsScreen({ client, merchant }: Props) {
   const today = accraToday();
-  const [recorded, setRecorded] = useState<Record<string, { amount: number; count: number }>>({});
+  const [recorded, setRecorded] = useState<RecordedTenderMap | null>(null);
   const [declared, setDeclared] = useState<Record<string, string>>({});
   const [notes, setNotes] = useState("");
   const [result, setResult] = useState<Reconciliation | null>(null);
@@ -46,36 +51,53 @@ export function TakingsScreen({ client, merchant }: Props) {
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setRefreshing(true);
     const id = encodeURIComponent(merchant.id);
     const [d, h] = await Promise.allSettled([
-      client.call<DailyReportSummary>(`/v1/pos/reports/daily?merchantId=${id}&date=${today}`),
+      client.call<ReconciliationPreview>(`/v1/pos/reconciliations/preview?merchantId=${id}&date=${today}`),
       client.call<Reconciliation[]>(`/v1/pos/reconciliations?merchantId=${id}`),
     ]);
+    if (seq !== loadSeqRef.current) return;
+    const errors: string[] = [];
     if (d.status === "fulfilled") {
-      const next: Record<string, { amount: number; count: number }> = {};
-      for (const t of d.value.tenderMix) next[t.tenderType] = { amount: t.amountPesewas, count: t.count };
-      setRecorded(next);
+      setRecorded(resolveReconciliationPreviewLoad({ ok: true, preview: d.value }));
+    } else {
+      setRecorded(resolveReconciliationPreviewLoad({ ok: false }));
+      errors.push(d.reason instanceof Error ? d.reason.message : String(d.reason));
     }
     if (h.status === "fulfilled") {
       setHistory(h.value);
-      const saved = h.value.find((r) => r.businessDate === today && r.branchId === null);
-      if (saved) setResult(saved);
+      const saved = h.value.find((r) => r.businessDate === today && r.branchId === null) ?? null;
+      setResult(saved);
+    } else {
+      errors.push(h.reason instanceof Error ? h.reason.message : String(h.reason));
     }
+    setError(errors.length > 0 ? errors.join(" · ") : null);
     setRefreshing(false);
   }, [client, merchant.id, today]);
 
   useEffect(() => {
+    setRecorded(null);
+    setResult(null);
+    setHistory([]);
     void load();
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [load]);
 
-  const tenders = DECLARABLE_TENDERS.filter(
-    (t) => t === "CASH" || t === "EXTERNAL_MOMO" || (recorded[t]?.amount ?? 0) > 0 || (declared[t] ?? "") !== "",
-  );
+  const tenders = visibleDeclarableTenders(recorded, declared);
+  const canSave = canSaveReconciliation(recorded, busy, refreshing);
 
   async function save() {
+    if (!canSave || recorded === null) {
+      setError("Recorded takings are unavailable. Reload before signing off.");
+      return;
+    }
     setError(null);
     const body: Record<string, number> = {};
     for (const t of DECLARABLE_TENDERS) {
@@ -88,7 +110,7 @@ export function TakingsScreen({ client, merchant }: Props) {
         continue;
       }
       const v = parseMoney(raw);
-      if (v === null) {
+      if (v === null || v < 0) {
         setError(`${tenderLabel(t)}: enter an amount such as 250.00`);
         return;
       }
@@ -126,17 +148,28 @@ export function TakingsScreen({ client, merchant }: Props) {
       {error && (
         <View style={styles.errorBox}>
           <Text style={styles.errorText}>{error}</Text>
+          {recorded === null && !refreshing && (
+            <Pressable style={styles.retryBtn} onPress={() => void load()}>
+              <Text style={styles.retryBtnText}>Retry</Text>
+            </Pressable>
+          )}
         </View>
       )}
 
       <View style={styles.card}>
+        {recorded === null && (
+          <Text style={styles.statusNotice}>
+            {refreshing ? "Loading recorded takings…" : "Recorded takings unavailable. Reload before signing off."}
+          </Text>
+        )}
         {tenders.map((t) => (
           <View key={t} style={{ marginBottom: spacing.md }}>
             <Text style={styles.label}>
-              {tenderLabel(t)} <Text style={styles.meta}>· recorded {formatMoney(recorded[t]?.amount ?? 0)} ({recorded[t]?.count ?? 0})</Text>
+              {tenderLabel(t)} <Text style={styles.meta}>{formatRecordedPreviewMeta(recorded, t, formatMoney)}</Text>
             </Text>
             <TextInput
-              style={styles.input}
+              style={[styles.input, !canSave && styles.inputDisabled]}
+              editable={canSave}
               keyboardType="decimal-pad"
               placeholder={HINTS[t]}
               placeholderTextColor={colors.subtle}
@@ -147,14 +180,15 @@ export function TakingsScreen({ client, merchant }: Props) {
         ))}
         <Text style={styles.label}>Notes (optional)</Text>
         <TextInput
-          style={styles.input}
+          style={[styles.input, !canSave && styles.inputDisabled]}
+          editable={canSave}
           placeholder={`e.g. ${getMobileConfig().currencySymbol.trim()}2 short, given as change`}
           placeholderTextColor={colors.subtle}
           maxLength={1000}
           value={notes}
           onChangeText={setNotes}
         />
-        <Pressable style={[styles.primaryBtn, busy && { opacity: 0.6 }]} disabled={busy} onPress={() => void save()}>
+        <Pressable style={[styles.primaryBtn, !canSave && { opacity: 0.5 }]} disabled={!canSave} onPress={() => void save()}>
           {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>{result ? "Update end of day" : "Save end of day"}</Text>}
         </Pressable>
       </View>
@@ -176,6 +210,12 @@ export function TakingsScreen({ client, merchant }: Props) {
             Recorded {formatMoney(result.recordedTotalPesewas)} · you hold {formatMoney(result.declaredTotalPesewas)}
             {result.revision > 1 ? ` · revision ${result.revision}` : ""}
           </Text>
+          {result.changedSinceSignOff && (
+            <Text style={[styles.meta, { color: colors.danger }]}>
+              Money for this day moved after it was signed off. The tills now record{" "}
+              {formatMoney(result.recordedNowTotalPesewas)}. Count again and update the end of day.
+            </Text>
+          )}
         </View>
       )}
 
@@ -187,8 +227,8 @@ export function TakingsScreen({ client, merchant }: Props) {
           history.slice(0, 14).map((h) => (
             <View key={h.id} style={styles.row}>
               <Text style={styles.rowTitle}>{h.businessDate}</Text>
-              <Text style={[styles.rowAmount, { color: h.status === "MATCHED" ? colors.ok : colors.warn }]}>
-                {h.status === "MATCHED" ? "Matched" : signed(h.varianceTotalPesewas)}
+              <Text style={[styles.rowAmount, { color: h.changedSinceSignOff ? colors.danger : h.status === "MATCHED" ? colors.ok : colors.warn }]}>
+                {h.changedSinceSignOff ? "Changed, recount" : h.status === "MATCHED" ? "Matched" : signed(h.varianceTotalPesewas)}
               </Text>
             </View>
           ))
@@ -208,6 +248,12 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: colors.dangerBorder, marginBottom: spacing.md,
   },
   errorText: { color: colors.danger, fontSize: 13, fontWeight: "600" },
+  retryBtn: {
+    alignSelf: "flex-start", marginTop: 8, paddingHorizontal: 12, paddingVertical: 6,
+    borderRadius: radius.sm, borderWidth: 1, borderColor: colors.dangerBorder, backgroundColor: colors.surface,
+  },
+  retryBtnText: { color: colors.danger, fontSize: 12, fontWeight: "700" },
+  statusNotice: { fontSize: 12, fontWeight: "600", color: colors.muted, marginBottom: spacing.sm },
   card: {
     backgroundColor: colors.surface, borderRadius: radius.md, borderWidth: 1, borderColor: colors.line,
     padding: spacing.md, marginBottom: spacing.md,
@@ -218,6 +264,7 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: colors.lineStrong, borderRadius: radius.sm, paddingHorizontal: 12,
     paddingVertical: 10, fontSize: 16, color: colors.ink, backgroundColor: colors.surfaceAlt, marginBottom: spacing.sm,
   },
+  inputDisabled: { opacity: 0.55 },
   primaryBtn: { backgroundColor: colors.green, paddingVertical: 14, borderRadius: radius.sm, alignItems: "center", marginTop: spacing.sm },
   primaryBtnText: { color: "#fff", fontSize: 15, fontWeight: "700" },
   status: { fontSize: 16, fontWeight: "800", marginBottom: spacing.sm },

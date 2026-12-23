@@ -7,12 +7,9 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -30,9 +27,23 @@ public class Iso20022MessageFactory {
 
     private static final DateTimeFormatter ISO_DT = DateTimeFormatter.ISO_OFFSET_DATE_TIME;
     private final JdbcClient db;
+    private volatile String defaultCurrency = "GHS";
+    private volatile String defaultBic = "ELEPGHAC";
 
     public Iso20022MessageFactory(JdbcClient db) {
         this.db = db;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setDefaults(
+            @org.springframework.beans.factory.annotation.Value("${elepay.currency.default:GHS}") String currency,
+            @org.springframework.beans.factory.annotation.Value("${elepay.iso20022.bic:ELEPGHAC}") String bic) {
+        if (currency != null && !currency.isBlank()) {
+            this.defaultCurrency = currency.strip().toUpperCase(java.util.Locale.ROOT);
+        }
+        if (bic != null && !bic.isBlank()) {
+            this.defaultBic = bic.strip().toUpperCase(java.util.Locale.ROOT);
+        }
     }
 
     public record Pain001CreditTransfer(
@@ -99,7 +110,11 @@ public class Iso20022MessageFactory {
             throw ApiException.badRequest("empty_transfers", "pain.001 requires at least one transfer instruction");
         }
 
+        var uniqueReferences = new java.util.HashSet<String>();
         for (var tx : transfers) {
+            if (tx.endToEndId() == null || tx.endToEndId().isBlank() || tx.endToEndId().length() > 64 || !uniqueReferences.add(tx.endToEndId()))
+                throw ApiException.badRequest("invalid_reference", "Each ISO transfer needs a unique reference");
+            if (!defaultCurrency.equals(tx.currency())) throw ApiException.badRequest("invalid_currency", "Only " + defaultCurrency + " is supported");
             if (tx.amountPesewas() <= 0) {
                 throw ApiException.badRequest("invalid_amount", "Transfer amount must be positive");
             }
@@ -108,7 +123,7 @@ public class Iso20022MessageFactory {
         String msgId = "PAIN001-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16).toUpperCase();
         OffsetDateTime now = OffsetDateTime.now();
         int nbOfTxs = transfers.size();
-        long ctrlSumPesewas = transfers.stream().mapToLong(Pain001CreditTransfer::amountPesewas).sum();
+        long ctrlSumPesewas = checkedSum(transfers.stream().mapToLong(Pain001CreditTransfer::amountPesewas));
         BigDecimal ctrlSumMajor = BigDecimal.valueOf(ctrlSumPesewas, 2);
 
         StringBuilder xml = new StringBuilder();
@@ -169,7 +184,11 @@ public class Iso20022MessageFactory {
             throw ApiException.badRequest("empty_transfers", "pacs.008 requires at least one transfer instruction");
         }
 
+        var uniqueReferences = new java.util.HashSet<String>();
         for (var tx : transfers) {
+            if (tx.endToEndId() == null || tx.endToEndId().isBlank() || tx.endToEndId().length() > 64 || !uniqueReferences.add(tx.endToEndId()))
+                throw ApiException.badRequest("invalid_reference", "Each ISO transfer needs a unique reference");
+            if (!defaultCurrency.equals(tx.currency())) throw ApiException.badRequest("invalid_currency", "Only " + defaultCurrency + " is supported");
             if (tx.amountPesewas() <= 0) {
                 throw ApiException.badRequest("invalid_amount", "Transfer amount must be positive");
             }
@@ -178,7 +197,7 @@ public class Iso20022MessageFactory {
         String msgId = "PACS008-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16).toUpperCase();
         OffsetDateTime now = OffsetDateTime.now();
         int nbOfTxs = transfers.size();
-        long ctrlSumPesewas = transfers.stream().mapToLong(Pacs008InterbankTransfer::amountPesewas).sum();
+        long ctrlSumPesewas = checkedSum(transfers.stream().mapToLong(Pacs008InterbankTransfer::amountPesewas));
         BigDecimal ctrlSumMajor = BigDecimal.valueOf(ctrlSumPesewas, 2);
 
         StringBuilder xml = new StringBuilder();
@@ -240,14 +259,14 @@ public class Iso20022MessageFactory {
             }
         }
 
-        String safeBic = escapeXml(bankBic != null ? bankBic : "ELEPGHAC");
+        String safeBic = escapeXml(bankBic != null ? bankBic : defaultBic);
         String msgId = "CAMT053-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16).toUpperCase();
         OffsetDateTime now = OffsetDateTime.now();
         int nbOfTxs = statement.entries() != null ? statement.entries().size() : 0;
-        long ctrlSumPesewas = statement.entries() != null ? statement.entries().stream().mapToLong(Camt053Entry::amountPesewas).sum() : 0L;
+        long ctrlSumPesewas = statement.entries() != null ? checkedSum(statement.entries().stream().mapToLong(Camt053Entry::amountPesewas)) : 0L;
         BigDecimal openingMajor = BigDecimal.valueOf(statement.openingBalancePesewas(), 2);
         BigDecimal closingMajor = BigDecimal.valueOf(statement.closingBalancePesewas(), 2);
-        String ccy = escapeXml(statement.currency() != null ? statement.currency() : "GHS");
+        String ccy = escapeXml(statement.currency() != null ? statement.currency() : defaultCurrency);
 
         StringBuilder xml = new StringBuilder();
         xml.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -310,7 +329,7 @@ public class Iso20022MessageFactory {
 
     @Transactional
     public GeneratedIsoMessage buildCamt053(Camt053Statement statement) {
-        return buildCamt053("ELEPGHAC", statement);
+        return buildCamt053(defaultBic, statement);
     }
 
     // =========================================================================
@@ -318,38 +337,10 @@ public class Iso20022MessageFactory {
     // =========================================================================
 
     public List<Pain001CreditTransfer> parsePain001(String xmlPayload) {
-        List<Pain001CreditTransfer> results = new ArrayList<>();
-        Pattern pmtPattern = Pattern.compile("<(?:[a-zA-Z0-9]+:)?CdtTrfTxInf(?:\\s+[^>]*)?>(.*?)</(?:[a-zA-Z0-9]+:)?CdtTrfTxInf>", Pattern.DOTALL);
-        Matcher m = pmtPattern.matcher(xmlPayload);
-
-        while (m.find()) {
-            String block = m.group(1);
-            String endToEndId = extractTag(block, "EndToEndId");
-            String amtStr = extractTagWithAttr(block, "InstdAmt");
-            String ccy = extractAttribute(block, "InstdAmt", "Ccy");
-            String bic = extractTag(block, "BICFI");
-            String cdtrNm = extractTag(block, "Nm");
-            String cdtrAcct = extractTag(block, "Id");
-            String rmt = extractTag(block, "Ustrd");
-
-            long amtPesewas = 0L;
-            if (amtStr != null) {
-                amtPesewas = new BigDecimal(amtStr).multiply(BigDecimal.valueOf(100)).longValue();
-            }
-
-            results.add(new Pain001CreditTransfer(
-                    endToEndId != null ? endToEndId : "UNKNOWN",
-                    amtPesewas,
-                    ccy != null ? ccy : "GHS",
-                    "ORIGINATOR",
-                    "DEBTOR-ACC",
-                    cdtrNm != null ? cdtrNm : "BENEFICIARY",
-                    cdtrAcct != null ? cdtrAcct : "CREDITOR-ACC",
-                    bic != null ? bic : "UNKNOWN",
-                    rmt
-            ));
-        }
-        return results;
+        return Pain001Reader.read(xmlPayload, defaultCurrency).instructions().stream()
+                .map(i -> new Pain001CreditTransfer(i.endToEndId(), i.amountPesewas(), defaultCurrency,
+                        i.debtorName(), i.debtorAccount(), i.accountName(), i.accountNumber(), i.network(), i.remittance()))
+                .toList();
     }
 
     private void logMessage(
@@ -388,26 +379,15 @@ public class Iso20022MessageFactory {
                 .update();
     }
 
-    private String extractTag(String xml, String tag) {
-        Pattern p = Pattern.compile("<(?:[a-zA-Z0-9]+:)?" + tag + "(?:\\s+[^>]*)?>(.*?)</(?:[a-zA-Z0-9]+:)?" + tag + ">", Pattern.DOTALL);
-        Matcher m = p.matcher(xml);
-        return m.find() ? m.group(1).trim() : null;
-    }
-
-    private String extractTagWithAttr(String xml, String tag) {
-        Pattern p = Pattern.compile("<(?:[a-zA-Z0-9]+:)?" + tag + "[^>]*>(.*?)</(?:[a-zA-Z0-9]+:)?" + tag + ">", Pattern.DOTALL);
-        Matcher m = p.matcher(xml);
-        return m.find() ? m.group(1).trim() : null;
-    }
-
-    private String extractAttribute(String xml, String tag, String attr) {
-        Pattern p = Pattern.compile("<(?:[a-zA-Z0-9]+:)?" + tag + "[^>]*" + attr + "=\"([^\"]+)\"");
-        Matcher m = p.matcher(xml);
-        return m.find() ? m.group(1).trim() : null;
+    private long checkedSum(java.util.stream.LongStream amounts) {
+        try { return amounts.reduce(0L, Math::addExact); }
+        catch (ArithmeticException e) { throw ApiException.badRequest("invalid_amount", "ISO control sum exceeds supported range"); }
     }
 
     private String escapeXml(String text) {
         if (text == null) return "";
+        if (text.codePoints().anyMatch(c -> !(c == 9 || c == 10 || c == 13 || (c >= 32 && c <= 0xD7FF) || (c >= 0xE000 && c <= 0xFFFD) || (c >= 0x10000 && c <= 0x10FFFF))))
+            throw ApiException.badRequest("invalid_xml", "Unsupported character in ISO message");
         return text.replace("&", "&amp;")
                 .replace("<", "&lt;")
                 .replace(">", "&gt;")

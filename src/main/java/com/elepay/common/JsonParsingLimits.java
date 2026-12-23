@@ -13,22 +13,30 @@ import tools.jackson.core.StreamReadConstraints;
  *   <li>nesting depth 64: rejects "billion brackets" stack and CPU attacks,</li>
  *   <li>document 8 MiB and 1,000,000 tokens: generous enough for partner responses parsed by outbound
  *       clients; inbound requests are already capped at 1 MiB by {@code EdgeProtectionFilter},</li>
- *   <li>strings 1 MiB, field names 1 KiB, numbers 100 digits: rejects giant-number and giant-string DoS.</li>
+ *   <li>strings 8 MiB (configurable via {@code elepay.json.max-string-length}) to match the 5 MB base64 KYB upload
+ *       cap; all other routes are already capped at 1 MiB by {@code EdgeProtectionFilter},</li>
+ *   <li>field names 1 KiB, numbers 100 digits: rejects giant-number and giant-name DoS.</li>
  * </ul>
  */
 public final class JsonParsingLimits implements ApplicationContextInitializer<ConfigurableApplicationContext> {
 
-    public static final StreamReadConstraints CONSTRAINTS = StreamReadConstraints.builder()
-            .maxNestingDepth(64)
-            .maxDocumentLength(8_388_608L)
-            .maxTokenCount(1_000_000L)
-            .maxStringLength(1_048_576)
-            .maxNameLength(1_024)
-            .maxNumberLength(100)
-            .build();
+    public static final int DEFAULT_MAX_STRING_LENGTH = 8_388_608;
+
+    public static final StreamReadConstraints CONSTRAINTS = build(DEFAULT_MAX_STRING_LENGTH);
 
     static {
         StreamReadConstraints.overrideDefaultStreamReadConstraints(CONSTRAINTS);
+    }
+
+    static StreamReadConstraints build(int maxStringLength) {
+        return StreamReadConstraints.builder()
+                .maxNestingDepth(64)
+                .maxDocumentLength(8_388_608L)
+                .maxTokenCount(1_000_000L)
+                .maxStringLength(Math.max(1_048_576, maxStringLength))
+                .maxNameLength(1_024)
+                .maxNumberLength(100)
+                .build();
     }
 
     /** Applies the limits; safe to call repeatedly. */
@@ -38,6 +46,8 @@ public final class JsonParsingLimits implements ApplicationContextInitializer<Co
 
     @Override
     public void initialize(ConfigurableApplicationContext context) {
-        apply();
+        int configured = context.getEnvironment()
+                .getProperty("elepay.json.max-string-length", Integer.class, DEFAULT_MAX_STRING_LENGTH);
+        StreamReadConstraints.overrideDefaultStreamReadConstraints(build(configured));
     }
 }

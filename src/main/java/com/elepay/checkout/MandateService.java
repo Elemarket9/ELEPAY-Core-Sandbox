@@ -62,7 +62,7 @@ public class MandateService {
     @org.springframework.beans.factory.annotation.Autowired
     public MandateService(JdbcClient db, Ledger ledger, MerchantAccess merchants, CustomerDirectory customers,
                           Idempotency idempotency, Outbox outbox, Audit audit, PlatformTransactionManager tm,
-                          @org.springframework.beans.factory.annotation.Value("${elepay.mandates.supported-currencies:GHS,USD,EUR,GBP}") String supportedCurrencies) {
+                          @org.springframework.beans.factory.annotation.Value("${elepay.mandates.supported-currencies:GHS}") String supportedCurrencies) {
         this.db = db;
         this.ledger = ledger;
         this.merchants = merchants;
@@ -202,7 +202,7 @@ public class MandateService {
         return db.sql("""
                 SELECT id, customer_id, merchant_id, currency, max_amount_pesewas, frequency, status,
                        consent_reference, created_at, updated_at
-                FROM mandate WHERE customer_id = :cust ORDER BY created_at DESC""")
+                FROM mandate WHERE customer_id = :cust ORDER BY created_at DESC LIMIT 200""")
                 .param("cust", customerId)
                 .query(MandateService::mapMandate).list();
     }
@@ -248,7 +248,7 @@ public class MandateService {
         return db.sql("""
                 SELECT id, customer_id, merchant_id, currency, max_amount_pesewas, frequency, status,
                        consent_reference, created_at, updated_at
-                FROM mandate WHERE merchant_id = :m ORDER BY created_at DESC""")
+                FROM mandate WHERE merchant_id = :m ORDER BY created_at DESC LIMIT 200""")
                 .param("m", merchantId)
                 .query(MandateService::mapMandate).list();
     }
@@ -484,18 +484,20 @@ public class MandateService {
             return;
         }
 
-        // Actually re-attempt the customer wallet debit before advancing dunning
+        // Pre-check locked balance before ledger.post so insufficient_funds never marks the enclosing tx rollbackOnly.
         Ledger.Posted retryPosted = null;
         try {
             if (transferLimits != null) {
                 transferLimits.check(mandate.customerId(), charge.amountPesewas());
             }
             String customerAccount = ledger.open("customer", mandate.customerId(), "available", mandate.currency());
-            String merchantAccount = ledger.open("merchant", mandate.merchantId(), "pending", mandate.currency());
-            retryPosted = ledger.post(Ledger.Posting.of("mandate-charge", charge.id().toString(), "mandate_charge", List.of(
-                    Leg.debit(customerAccount, charge.amountPesewas()),
-                    Leg.credit(merchantAccount, charge.amountPesewas())
-            )).describedAs("Dunning retry for mandate charge " + charge.id()));
+            if (ledger.lockBalance(customerAccount) >= charge.amountPesewas()) {
+                String merchantAccount = ledger.open("merchant", mandate.merchantId(), "pending", mandate.currency());
+                retryPosted = ledger.post(Ledger.Posting.of("mandate-charge", charge.id().toString(), "mandate_charge", List.of(
+                        Leg.debit(customerAccount, charge.amountPesewas()),
+                        Leg.credit(merchantAccount, charge.amountPesewas())
+                )).describedAs("Dunning retry for mandate charge " + charge.id()));
+            }
         } catch (ApiException ignored) {
             retryPosted = null;
         }

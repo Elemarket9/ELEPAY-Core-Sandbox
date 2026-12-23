@@ -19,24 +19,35 @@ class CriticalControlsCheckTest {
 
     @Test
     void aFullyWiredApplicationStarts() {
-        assertThat(CriticalControlsCheck.problems(List.of(report("Wallets"), report("Payouts")))).isEmpty();
+        assertThat(CriticalControlsCheck.problems(List.of(
+                report("Wallets"),
+                report("Payouts"),
+                report("CheckoutCompletionService"),
+                report("CheckoutRefundService")))).isEmpty();
     }
 
     @Test
     void aMissingControlIsReported() {
         assertThat(CriticalControlsCheck.problems(List.of(
                 report("Wallets", "RiskEngineService"),
-                report("Payouts", "KillSwitchService", "SanctionsScreener"))))
-                .hasSize(3)
+                report("Payouts", "KillSwitchService", "SanctionsScreener"),
+                report("CheckoutCompletionService", "PaymentGate"),
+                report("CheckoutRefundService", "KillSwitchService"))))
+                .hasSize(5)
                 .anyMatch(p -> p.startsWith("Wallets was built without RiskEngineService"))
                 .anyMatch(p -> p.startsWith("Payouts was built without KillSwitchService"))
-                .anyMatch(p -> p.startsWith("Payouts was built without SanctionsScreener"));
+                .anyMatch(p -> p.startsWith("Payouts was built without SanctionsScreener"))
+                .anyMatch(p -> p.startsWith("CheckoutCompletionService was built without PaymentGate"))
+                .anyMatch(p -> p.startsWith("CheckoutRefundService was built without KillSwitchService"));
     }
 
     @Test
     void aMissingMoneyComponentIsReported() {
         assertThat(CriticalControlsCheck.problems(List.of(report("Wallets"))))
-                .containsExactly("Payouts is not in the application context, so its controls cannot be verified");
+                .containsExactly(
+                        "CheckoutCompletionService is not in the application context, so its controls cannot be verified",
+                        "CheckoutRefundService is not in the application context, so its controls cannot be verified",
+                        "Payouts is not in the application context, so its controls cannot be verified");
     }
 
     @Test
@@ -45,7 +56,9 @@ class CriticalControlsCheckTest {
         assertThatThrownBy(check::afterSingletonsInstantiated)
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Wallets")
-                .hasMessageContaining("Payouts");
+                .hasMessageContaining("Payouts")
+                .hasMessageContaining("CheckoutCompletionService")
+                .hasMessageContaining("CheckoutRefundService");
     }
 
     @Test
@@ -53,6 +66,8 @@ class CriticalControlsCheckTest {
         var beans = new StaticListableBeanFactory();
         beans.addBean("wallets", report("Wallets"));
         beans.addBean("payouts", report("Payouts", "SanctionsScreener"));
+        beans.addBean("checkoutCompletion", report("CheckoutCompletionService"));
+        beans.addBean("checkoutRefund", report("CheckoutRefundService"));
         var check = new CriticalControlsCheck(beans.getBeanProvider(MoneyControlsReport.class));
         assertThatThrownBy(check::afterSingletonsInstantiated)
                 .isInstanceOf(IllegalStateException.class)

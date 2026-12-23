@@ -233,8 +233,17 @@ public class Retention {
 
         // Genuine database redaction: overwrite PII with redacted placeholder tokens in compliance-owned tables
         if (db != null) {
-            // Customer record (name, email, phone; account closed) through its owning module.
-            new com.elepay.wallet.CustomerDirectory(db).redactPii(customerId);
+            // Customer record (name, email, phone; account closed) through its owning module. Read the
+            // sign-in subject first: the person's account identity checks are keyed by it.
+            var customers = new com.elepay.wallet.CustomerDirectory(db);
+            var subject = customers.subjectOf(customerId);
+            customers.redactPii(customerId);
+            subject.ifPresent(s -> db.sql("""
+                UPDATE account_identity_verification
+                SET document_hash = 'REDACTED', document_last3 = '***',
+                    registry_name = CASE WHEN registry_name IS NULL THEN NULL ELSE 'REDACTED' END
+                WHERE subject = ?
+                """).param(s).update());
 
             // Redact Ghana Card verification records
             db.sql("""
@@ -265,8 +274,8 @@ public class Retention {
 
             // Record tamper-evident redaction audit: one row per table (target_table is varchar(64), so the
             // former single comma-joined row never fit and was silently dropped).
-            for (String table : List.of("customer", "ghana_card_verification", "biometric_face_verification",
-                    "pep_screening_case")) {
+            for (String table : List.of("customer", "ghana_card_verification", "account_identity_verification",
+                    "biometric_face_verification", "pep_screening_case")) {
                 db.sql("""
                     INSERT INTO redaction_audit
                     (id, target_table, record_id, fields_redacted, reason, executed_by, executed_at)

@@ -127,6 +127,27 @@ class Operations {
                 .query().listOfRows();
     }
 
+    @GetMapping("/reconciliation/statements")
+    @Transactional(readOnly = true)
+    public List<Map<String, Object>> statementHistory() {
+        Actor.current().require(Duty.VIEW_FINANCE);
+        return db.sql("""
+                SELECT u.id, u.rail, u.filename, u.uploaded_at, counts.total_lines,
+                       counts.matched_lines, counts.proposed_lines, counts.unmatched_lines
+                FROM (
+                    SELECT id, rail, filename, uploaded_at FROM statement_upload
+                    ORDER BY uploaded_at DESC, id DESC LIMIT 100
+                ) u
+                CROSS JOIN LATERAL (
+                    SELECT count(*) AS total_lines,
+                           count(*) FILTER (WHERE match_status = 'MATCHED') AS matched_lines,
+                           count(*) FILTER (WHERE match_status = 'PROPOSED_MATCH') AS proposed_lines,
+                           count(*) FILTER (WHERE match_status = 'UNMATCHED') AS unmatched_lines
+                    FROM statement_line WHERE upload_id = u.id
+                ) counts
+                ORDER BY u.uploaded_at DESC, u.id DESC""").query().listOfRows();
+    }
+
     @GetMapping("/me")
     public Map<String, Object> me() {
         Actor actor = Actor.current();

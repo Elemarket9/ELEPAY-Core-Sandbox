@@ -40,7 +40,11 @@ class FxRemediationTest {
 
     @Test
     void mon6DualReconciliationRejectsNullOrBlankReference() {
-        FxDualReconciliationService recon = new FxDualReconciliationService(null, null, null, null, null);
+        var db = org.mockito.Mockito.mock(org.springframework.jdbc.core.simple.JdbcClient.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
+        org.mockito.Mockito.when(db.sql("SELECT exponent FROM currency WHERE code = :c")
+                .param(org.mockito.ArgumentMatchers.eq("c"), org.mockito.ArgumentMatchers.anyString())
+                .query(Integer.class).optional()).thenReturn(java.util.Optional.of(2));
+        FxDualReconciliationService recon = new FxDualReconciliationService(db, null, null, null, null);
         var nullRefLine = new FxDualReconciliationService.DualStatementLine(
                 null, "GHS", 1000, "USD", 65, 0, "GHS", "paid");
         assertThatThrownBy(() -> recon.reconcileDual("sandbox", "2026-12-12", "GHS", "USD",
@@ -51,6 +55,69 @@ class FxRemediationTest {
                     assertThat(api.status()).isEqualTo(HttpStatus.BAD_REQUEST);
                     assertThat(api.code()).isEqualTo("invalid_statement_line");
                 });
+    }
+
+    @Test
+    void dualReconciliationValidatesCurrenciesUpfrontBeforeDbInsert() {
+        var db = org.mockito.Mockito.mock(org.springframework.jdbc.core.simple.JdbcClient.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
+        org.mockito.Mockito.when(db.sql("SELECT exponent FROM currency WHERE code = :c")
+                .param(org.mockito.ArgumentMatchers.eq("c"), org.mockito.ArgumentMatchers.eq("GHS"))
+                .query(Integer.class).optional()).thenReturn(java.util.Optional.of(2));
+        org.mockito.Mockito.when(db.sql("SELECT exponent FROM currency WHERE code = :c")
+                .param(org.mockito.ArgumentMatchers.eq("c"), org.mockito.ArgumentMatchers.eq("ZZZ"))
+                .query(Integer.class).optional()).thenReturn(java.util.Optional.empty());
+        FxDualReconciliationService recon = new FxDualReconciliationService(db, null, null, null, null);
+
+        assertThatThrownBy(() -> recon.reconcileDual("sandbox", "2026-12-12", "ZZZ", "GHS",
+                0L, List.of(), "ops"))
+                .isInstanceOf(ApiException.class)
+                .satisfies(ex -> {
+                    ApiException api = (ApiException) ex;
+                    assertThat(api.status()).isEqualTo(HttpStatus.BAD_REQUEST);
+                    assertThat(api.code()).isEqualTo("unknown_currency");
+                });
+
+        assertThatThrownBy(() -> recon.reconcileDual("sandbox", "2026-12-12", "GHS", "ZZZ",
+                0L, List.of(), "ops"))
+                .isInstanceOf(ApiException.class)
+                .satisfies(ex -> {
+                    ApiException api = (ApiException) ex;
+                    assertThat(api.status()).isEqualTo(HttpStatus.BAD_REQUEST);
+                    assertThat(api.code()).isEqualTo("unknown_currency");
+                });
+
+        assertThatThrownBy(() -> recon.reconcileDual("sandbox", "2026-12-12", "GHS", "GHS",
+                0L, List.of(), "ops"))
+                .isInstanceOf(ApiException.class)
+                .satisfies(ex -> {
+                    ApiException api = (ApiException) ex;
+                    assertThat(api.status()).isEqualTo(HttpStatus.BAD_REQUEST);
+                    assertThat(api.code()).isEqualTo("invalid_currency_pair");
+                });
+
+        org.mockito.Mockito.verify(db, org.mockito.Mockito.never())
+                .sql(org.mockito.ArgumentMatchers.contains("INSERT INTO fx_dual_currency_statement"));
+    }
+
+    @Test
+    void estimateDeliveryReturns404ForUnknownCorridor() {
+        var db = org.mockito.Mockito.mock(org.springframework.jdbc.core.simple.JdbcClient.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
+        var estimator = org.mockito.Mockito.mock(FxDeliveryEstimator.class);
+        org.mockito.Mockito.when(db.sql("SELECT * FROM fx_corridor WHERE code = :c")
+                .param("c", "NO-SUCH-CORRIDOR")
+                .query(org.mockito.ArgumentMatchers.<org.springframework.jdbc.core.RowMapper<FxService.Corridor>>any())
+                .optional()).thenReturn(java.util.Optional.empty());
+        FxService fx = new FxService(db, null, List.of(), null, null, null, null, null,
+                null, null, null, estimator, null, null);
+
+        assertThatThrownBy(() -> fx.estimateDelivery("NO-SUCH-CORRIDOR", "bank", null, java.time.OffsetDateTime.now()))
+                .isInstanceOf(ApiException.class)
+                .satisfies(ex -> {
+                    ApiException api = (ApiException) ex;
+                    assertThat(api.status()).isEqualTo(HttpStatus.NOT_FOUND);
+                    assertThat(api.code()).isEqualTo("not_found");
+                });
+        org.mockito.Mockito.verifyNoInteractions(estimator);
     }
 
     @Test

@@ -80,6 +80,10 @@ public final class CallbackAuthenticity {
     }
 
     public static void verify(String secret, Map<String, String> headers, String body, String... signatureHeaderNames) {
+        verifyScoped(null, secret, headers, body, signatureHeaderNames);
+    }
+
+    public static void verifyScoped(String scope, String secret, Map<String, String> headers, String body, String... signatureHeaderNames) {
         if (secret == null || secret.isBlank()) {
             throw new IllegalArgumentException("Callback secret is not configured");
         }
@@ -119,7 +123,9 @@ public final class CallbackAuthenticity {
         if (asyncAlreadyVerified) {
             return;
         }
-        String key = nonce + ":" + timestamp.trim();
+        String key = (scope == null || scope.isBlank())
+                ? nonce + ":" + timestamp.trim()
+                : "scoped|" + scope.trim() + "|" + nonce + ":" + timestamp.trim();
         StringRedisTemplate redisClient = redis;
         if (redisClient != null) {
             try {

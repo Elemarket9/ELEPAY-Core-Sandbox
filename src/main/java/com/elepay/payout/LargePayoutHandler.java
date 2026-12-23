@@ -25,6 +25,12 @@ class LargePayoutHandler implements ApprovedActionHandler {
     @Override
     public void execute(MakerCheckerService.Proposal proposal) {
         var payload = proposal.payload();
+        // The approver sees the proposal's merchant; the money must come from that same merchant.
+        if (proposal.merchantId() == null || payload == null
+                || !proposal.merchantId().toString().equals(String.valueOf(payload.get("merchantId")))) {
+            throw com.elepay.common.ApiException.conflict("proposal_merchant_mismatch",
+                    "This payout request names a different merchant from the one approved");
+        }
         if ("payout-retry".equals(proposal.resourceType())) {
             UUID merchant = UUID.fromString(String.valueOf(payload.get("merchantId")));
             String reference = String.valueOf(payload.get("reference"));

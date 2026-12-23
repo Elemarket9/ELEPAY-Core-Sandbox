@@ -118,8 +118,24 @@ public class RestaurantTableService {
         if (capacity <= 0) {
             throw new IllegalArgumentException("Table capacity must be positive");
         }
+        boolean exists = Boolean.TRUE.equals(db.sql("""
+                SELECT EXISTS (
+                    SELECT 1 FROM restaurant_table
+                    WHERE merchant_id = :merchantId
+                      AND COALESCE(branch_id, waiter_branch_id) IS NOT DISTINCT FROM CAST(:branchId AS uuid)
+                      AND lower(table_number) = lower(:tableNumber)
+                )""")
+                .param("merchantId", merchantId)
+                .param("branchId", branchId)
+                .param("tableNumber", tableNumber)
+                .query(Boolean.class)
+                .single());
+        if (exists) {
+            throw ApiException.conflict("table_number_exists", "A table with that number already exists in this branch");
+        }
         UUID id = UUID.randomUUID();
-        db.sql("""
+        try {
+            db.sql("""
             INSERT INTO restaurant_table (id, merchant_id, section_id, table_number, capacity, status, branch_id)
             VALUES (:id, :merchantId, :sectionId, :tableNumber, :capacity, 'AVAILABLE', :branchId)
             """)
@@ -130,6 +146,9 @@ public class RestaurantTableService {
             .param("capacity", capacity)
             .param("branchId", branchId)
             .update();
+        } catch (org.springframework.dao.DuplicateKeyException e) {
+            throw ApiException.conflict("table_number_exists", "A table with that number already exists in this branch");
+        }
 
         return getTable(id).orElseThrow();
     }
@@ -236,16 +255,50 @@ public class RestaurantTableService {
 
     @Transactional
     public RestaurantTable seatTable(UUID tableId, UUID orderId) {
-        int changed = db.sql("""
-            UPDATE restaurant_table
-            SET status = 'OCCUPIED', current_order_id = :orderId
-            WHERE id = :id AND (current_order_id IS NULL OR current_order_id = :orderId)
-            """)
-            .param("orderId", orderId)
-            .param("id", tableId)
-            .update();
-        if (changed != 1) throw ApiException.conflict("table_in_use", "Table already has an order");
+        return seatTable(tableId, orderId, "system");
+    }
 
+    /**
+     * Seats an open bill at a free table (restaurant audit 2026-12-20): one bill sits at one table, a paid or voided
+     * bill is not seated, a dirty or reserved table is not used, and the table and bill are in the same branch.
+     * Seating the same bill again at its own table is a harmless repeat.
+     */
+    @Transactional
+    public RestaurantTable seatTable(UUID tableId, UUID orderId, String actor) {
+        var table = db.sql("""
+                SELECT COALESCE(branch_id, waiter_branch_id) AS branch_id, status, current_order_id
+                FROM restaurant_table WHERE id = :table FOR UPDATE
+                """)
+                .param("table", tableId)
+                .query((rs, row) -> new PosTableClaim(
+                        rs.getObject("branch_id", UUID.class), rs.getString("status"),
+                        rs.getObject("current_order_id", UUID.class)))
+                .optional().orElseThrow(() -> ApiException.notFound("Table not found"));
+        if (orderId.equals(table.orderId())) return getTable(tableId).orElseThrow();
+        var order = db.sql("SELECT status, branch_id FROM pos_order WHERE id = :o FOR UPDATE")
+                .param("o", orderId)
+                .query((rs, row) -> new Object[]{rs.getString("status"), rs.getObject("branch_id", UUID.class)})
+                .optional().orElseThrow(() -> ApiException.notFound("Order not found"));
+        if (table.orderId() != null || !"AVAILABLE".equals(table.status())) {
+            throw ApiException.conflict("table_in_use", "Table is not available. Choose another table or open its active order.");
+        }
+        String status = (String) order[0];
+        if (!"PENDING".equals(status) && !"PARTIAL".equals(status)) {
+            throw ApiException.conflict("order_not_open", "Only an open bill can be seated at a table");
+        }
+        UUID orderBranch = (UUID) order[1];
+        if (orderBranch != null && table.branchId() != null && !orderBranch.equals(table.branchId())) {
+            throw ApiException.notFound("Table not found in branch");
+        }
+        long elsewhere = db.sql("SELECT count(*) FROM restaurant_table WHERE current_order_id = :o AND id <> :t")
+                .param("o", orderId).param("t", tableId).query(Long.class).single();
+        if (elsewhere > 0) {
+            throw ApiException.conflict("order_already_seated", "This bill is already at another table; move it instead");
+        }
+        db.sql("UPDATE restaurant_table SET status = 'OCCUPIED', current_order_id = :o WHERE id = :t")
+                .param("o", orderId).param("t", tableId).update();
+        audit.record(actor != null && !actor.isBlank() ? actor : "system", "restaurant.table_seated",
+                "restaurant_table:" + tableId, java.util.Map.of("orderId", orderId));
         return getTable(tableId).orElseThrow();
     }
 
@@ -507,16 +560,20 @@ public class RestaurantTableService {
             throw ApiException.conflict("source_order_has_payments", "Source order must be PENDING with no payments recorded");
         }
 
+        com.elepay.merchanttools.pos.CardReaderGuard.requireNoWaitingSale(db, targetOrderId);
+        com.elepay.merchanttools.pos.CardReaderGuard.requireNoWaitingSale(db, sourceOrderId);
+
         long activeCheckouts = db.sql("""
             SELECT count(*) FROM pos_checkout_link
-            WHERE order_id = :sourceOrderId
+            WHERE order_id IN (:targetOrderId, :sourceOrderId)
               AND status IN ('open', 'applied')
             """)
+            .param("targetOrderId", targetOrderId)
             .param("sourceOrderId", sourceOrderId)
             .query(Long.class)
             .single();
         if (activeCheckouts > 0) {
-            throw ApiException.conflict("source_order_has_active_checkout", "Source order has an active or applied checkout link");
+            throw ApiException.conflict("order_has_active_checkout", "Cannot merge tables while either order has an active or applied checkout link");
         }
 
         long paidSplits = db.sql("""

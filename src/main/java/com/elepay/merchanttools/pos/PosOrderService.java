@@ -45,7 +45,7 @@ public class PosOrderService {
         configuredNetworks = com.elepay.common.MomoNetworks.parse(csv);
     }
 
-    private static final String OFFLINE_ORDER_TYPE = "OFFLINE_SYNC";
+    static final String OFFLINE_ORDER_TYPE = "OFFLINE_SYNC";
     private static final Set<String> PAYABLE_STATUSES = Set.of("PENDING", "PARTIAL");
     private static final Set<String> RESTAURANT_ORDER_TYPES = Set.of("DINE_IN", "TAKEAWAY", "TAKEOUT", "DELIVERY", "RESTAURANT");
 
@@ -61,6 +61,12 @@ public class PosOrderService {
     private final ObjectProvider<PosReceiptService> receiptServiceProvider;
     private final MerchantAccess merchants;
     private final ObjectMapper json;
+    private com.elepay.common.Audit audit;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setAudit(com.elepay.common.Audit audit) {
+        this.audit = audit;
+    }
     /** Savepoint-scoped template so a failed stock deduction never rolls back the payment. */
     private final TransactionTemplate savepointTx;
 
@@ -93,6 +99,26 @@ public class PosOrderService {
         this.savepointTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
     }
 
+    /**
+     * A dish the kitchen cancelled without a manager stays on the bill until a manager takes it off at the till, and
+     * until then the bill cannot be paid, so the guest is not charged for food that never came (restaurant audit
+     * 2026-12-20).
+     */
+    private void requireNoUnapprovedKitchenCancel(UUID orderId) {
+        long waiting = db.sql("""
+                SELECT count(*) FROM pos_order_item oi
+                WHERE oi.order_id = :o AND NOT oi.voided
+                  AND EXISTS (SELECT 1 FROM restaurant_kds_item k JOIN restaurant_kds_ticket t ON t.id = k.ticket_id
+                              WHERE k.order_item_id = oi.id AND (k.item_status = 'CANCELLED' OR t.status = 'CANCELLED'))
+                  AND NOT EXISTS (SELECT 1 FROM restaurant_kds_item k JOIN restaurant_kds_ticket t ON t.id = k.ticket_id
+                                  WHERE k.order_item_id = oi.id AND k.item_status <> 'CANCELLED' AND t.status <> 'CANCELLED')
+                """).param("o", orderId).query(Long.class).single();
+        if (waiting > 0) {
+            throw ApiException.conflict("kitchen_cancel_needs_manager",
+                    "The kitchen cancelled a dish on this bill; a manager must take it off before it is paid");
+        }
+    }
+
     private static void requirePayable(PosOrder order) {
         if ("PAID".equals(order.status())) {
             throw ApiException.conflict("order_paid", "Order is already fully paid");
@@ -111,6 +137,11 @@ public class PosOrderService {
                 .param("id", orderId)
                 .param("splitKey", normalized)
                 .query(Long.class).single() > 0;
+    }
+
+    long splitCount(UUID orderId) {
+        return db.sql("SELECT count(*) FROM pos_order_split WHERE order_id = :id")
+                .param("id", orderId).query(Long.class).single();
     }
 
     private long openDigitalCheckoutAmount(UUID orderId) {
@@ -244,6 +275,50 @@ public class PosOrderService {
 
     private static boolean isRestaurantOrderType(String orderType) {
         return orderType != null && RESTAURANT_ORDER_TYPES.contains(orderType.trim().toUpperCase(Locale.ROOT));
+    }
+
+    /**
+     * A catalogue dish keeps its catalogue name, so the bill, the kitchen ticket and the receipt name what was
+     * charged; a till cannot ring up Sobolo as "Jollof special" (restaurant audit 2026-12-20). Items without a
+     * catalogue entry keep the till's name and price, and each one is written to the audit log.
+     */
+    private List<OrderItemInput> withCatalogueNames(UUID merchantId, UUID orderId, List<OrderItemInput> items) {
+        List<OrderItemInput> named = new ArrayList<>(items.size());
+        for (OrderItemInput item : items) {
+            if (item == null || item.variantId() == null) {
+                if (item != null && audit != null) {
+                    var details = new java.util.HashMap<String, Object>();
+                    details.put("merchantId", merchantId);
+                    details.put("itemName", item.itemName());
+                    details.put("unitPricePesewas", item.unitPricePesewas());
+                    details.put("quantity", item.quantity());
+                    audit.record(currentActor(), "pos.open_price_item", "pos_order:" + orderId, details);
+                }
+                named.add(item);
+                continue;
+            }
+            String label = db.sql("""
+                    SELECT CASE WHEN v.variant_name IS NULL OR v.variant_name = 'Standard' THEN p.name
+                                ELSE p.name || ' (' || v.variant_name || ')' END
+                    FROM inventory_variant v JOIN inventory_product p ON p.id = v.product_id
+                    WHERE v.id = :id AND v.merchant_id = :m""")
+                    .param("id", item.variantId()).param("m", merchantId)
+                    .query(String.class).optional()
+                    .orElseThrow(() -> ApiException.notFound("Variant not found"));
+            named.add(new OrderItemInput(item.variantId(), label, item.quantity(), item.unitPricePesewas(),
+                    item.discountPesewas(), item.taxPesewas(), item.modifiersJson(), item.seatNumber(), item.course(),
+                    item.notes()));
+        }
+        return named;
+    }
+
+    private static String currentActor() {
+        try {
+            String subject = com.elepay.identity.Actor.current().subject();
+            return subject == null || subject.isBlank() ? "system" : subject;
+        } catch (RuntimeException e) {
+            return "system";
+        }
     }
 
     private long resolveAuthoritativeUnitPrice(UUID merchantId, OrderItemInput item, String orderType) {
@@ -457,6 +532,7 @@ public class PosOrderService {
 
         if (items == null || items.isEmpty() || discountPesewas < 0 || taxPesewas < 0 || tipPesewas < 0)
             throw new IllegalArgumentException("Invalid order amounts or empty items");
+        items = withCatalogueNames(merchantId, orderId, items);
 
         UUID effectiveCashierId = cashierId;
         if (terminalId != null) {
@@ -609,17 +685,20 @@ public class PosOrderService {
             throw ApiException.badRequest("items_required", "At least one item is required");
         }
         PosOrder order = lockOrder(orderId);
+        CardReaderGuard.requireNoWaitingSale(db, orderId);
         if (!PAYABLE_STATUSES.contains(order.status())) {
             throw ApiException.conflict("order_not_modifiable",
                     "Order is " + order.status() + " and cannot accept additional items");
         }
+        items = withCatalogueNames(order.merchantId(), orderId, items);
         long paidSplits = db.sql("""
                 SELECT count(*) FROM pos_order_split
                 WHERE order_id = :id AND paid_pesewas > 0
                 """).param("id", orderId).query(Long.class).single();
         if (paidSplits > 0 || openDigitalCheckoutAmount(orderId) > 0) {
             throw ApiException.conflict("split_already_in_progress",
-                    "Cannot add items while split bill payments or digital checkouts are in progress");
+                    "Cannot add items while a payment is open on this bill. Cancel the open payment (including a "
+                            + "printed Dial to pay code) and print the bill again after adding items.");
         }
         db.sql("DELETE FROM pos_order_split WHERE order_id = :id").param("id", orderId).update();
 
@@ -791,7 +870,7 @@ public class PosOrderService {
         return Optional.of(ticket);
     }
 
-    public record DigitalCheckout(UUID id, UUID orderId, String reference, long amount, String status, String payUrl) {}
+    public record DigitalCheckout(UUID id, UUID orderId, String reference, long amount, String status, String payUrl, com.elepay.checkout.UssdBillPayments.DialDetails ussd) {}
     private record Link(UUID id, UUID orderId, String checkoutRef, long amount, String status, String splitKey) {}
     private record OrderSplitRow(UUID id, UUID orderId, String splitKey, long amountPesewas, long paidPesewas, String status) {}
 
@@ -801,12 +880,15 @@ public class PosOrderService {
         return getOrder(orderId).orElseThrow();
     }
 
-    private Optional<Link> link(UUID orderId) {
-        return db.sql("""
-                SELECT id, order_id, checkout_ref, amount, status, split_key FROM pos_checkout_link
-                WHERE order_id = :id AND status IN ('open','applied')
-                ORDER BY (status = 'open') DESC, created_at DESC LIMIT 1
-                """).param("id", orderId).query(Link.class).optional();
+    /** A split reference is not optional when a split plan exists. Never select an arbitrary guest's checkout. */
+    private void requireSplitSelection(UUID orderId, String splitKey) {
+        boolean hasSplits = splitCount(orderId) > 0;
+        if (hasSplits && splitKey == null) {
+            throw ApiException.badRequest("split_key_required", "Order has active split bills; specify splitKey");
+        }
+        if (!hasSplits && splitKey != null) {
+            throw ApiException.badRequest("split_not_found", "This bill has no split plan; pay it without a splitKey");
+        }
     }
 
     private Optional<Link> linkForSplit(UUID orderId, String splitKey) {
@@ -832,17 +914,47 @@ public class PosOrderService {
                 .optional();
     }
 
+    public boolean offersUssdBill() { return checkout.offersUssdBill(); }
+
+    public boolean hasAppliedDigitalCheckout(UUID orderId) {
+        return db.sql("SELECT count(*) FROM pos_checkout_link WHERE order_id = :id AND status = 'applied'")
+                .param("id", orderId).query(Long.class).single() > 0;
+    }
+
     @Transactional
     public DigitalCheckout startDigital(UUID orderId, String actor) {
+        return startDigital(orderId, actor, false);
+    }
+
+    @Transactional
+    public DigitalCheckout startDigital(UUID orderId, String actor, boolean ussd) {
+        if (ussd && !checkout.offersUssdBill()) {
+            throw ApiException.conflict("ussd_not_available", "USSD bill payment is not available at this till");
+        }
         PosOrder order = lockOrder(orderId);
+        // A printed or shown code must be payable: replace a checkout that already lapsed instead of reusing it.
+        if (ussd) releaseLapsedCheckout(orderId, null, actor);
         Optional<Link> existing = linkForSplit(orderId, null);
         // An applied link on a bill that still owes money was an earlier part payment: start a new checkout for the rest.
         if (existing.isPresent() && ("open".equals(existing.get().status()) || !PAYABLE_STATUSES.contains(order.status()))) {
             Link l = existing.get();
-            return new DigitalCheckout(l.id(), orderId, l.checkoutRef(), l.amount(), l.status(), checkout.payUrl(l.checkoutRef()));
+            if ("open".equals(l.status())) {
+                requireNoUnapprovedKitchenCancel(orderId);
+                CardReaderGuard.requireNoWaitingSale(db, orderId);
+                custody.requireCustodial(order.merchantId(), "ELEPAY digital checkout");
+            }
+            return new DigitalCheckout(l.id(), orderId, l.checkoutRef(), l.amount(), l.status(), checkout.payUrl(l.checkoutRef()), ussd ? requireUssdBill(l.checkoutRef(), order.merchantId()) : null);
         }
         requirePayable(order);
+        requireNoUnapprovedKitchenCancel(orderId);
+        CardReaderGuard.requireNoWaitingSale(db, orderId);
         custody.requireCustodial(order.merchantId(), "ELEPAY digital checkout");
+        // A whole-bill checkout beside a split plan or another open checkout would charge the customer for more than
+        // the bill: each share is paid through its own split checkout, and an open checkout must be settled first.
+        if (splitCount(orderId) > 0)
+            throw ApiException.badRequest("split_key_required", "Order has active split bills; pay each share by its splitKey");
+        if (openDigitalCheckoutAmount(orderId) > 0)
+            throw ApiException.conflict("digital_payment_active", "Resolve the open checkout on this bill first");
         long amount = Math.subtractExact(order.totalPesewas(), order.paidPesewas());
         if (amount <= 0)
             throw ApiException.conflict("order_paid", "Order already paid");
@@ -852,7 +964,52 @@ public class PosOrderService {
                 INSERT INTO pos_checkout_link (id, order_id, checkout_ref, amount, status, split_key)
                 VALUES (:id, :order, :ref, :amount, 'open', NULL)
                 """).param("id", linkId).param("order", orderId).param("ref", ref).param("amount", amount).update();
-        return new DigitalCheckout(linkId, orderId, ref, amount, "open", checkout.payUrl(ref));
+        return new DigitalCheckout(linkId, orderId, ref, amount, "open", checkout.payUrl(ref), ussd ? requireUssdBill(ref, order.merchantId()) : null);
+    }
+
+    /**
+     * Dial to pay for one share of a split bill. Reuses the share's open checkout or opens one for what the share
+     * still owes, under the same limits as a mobile money tender on that share.
+     */
+    @Transactional
+    public DigitalCheckout startUssdSplit(UUID orderId, String splitKey, String actor) {
+        if (!checkout.offersUssdBill()) {
+            throw ApiException.conflict("ussd_not_available", "USSD bill payment is not available at this till");
+        }
+        String key = splitKey == null ? "" : splitKey.trim();
+        if (key.isEmpty()) return startDigital(orderId, actor, true);
+        PosOrder order = lockOrder(orderId);
+        releaseLapsedCheckout(orderId, key, actor);
+        requirePayable(order);
+        requireNoUnapprovedKitchenCancel(orderId);
+        CardReaderGuard.requireNoWaitingSale(db, orderId);
+        custody.requireCustodial(order.merchantId(), "ELEPAY digital checkout");
+        OrderSplitRow split = lockOrderSplit(orderId, key).orElseThrow(() -> ApiException.notFound("Split bill not found"));
+        long remaining = Math.subtractExact(order.totalPesewas(), order.paidPesewas());
+        long owed = Math.min(remaining, Math.subtractExact(split.amountPesewas(), split.paidPesewas()));
+        if (owed <= 0 || "PAID".equals(split.status())) throw ApiException.conflict("split_already_paid", "This share is already paid");
+        Optional<Link> open = linkForSplit(orderId, key).filter(l -> "open".equals(l.status()));
+        if (open.isPresent()) {
+            Link l = open.get();
+            return new DigitalCheckout(l.id(), orderId, l.checkoutRef(), l.amount(), l.status(), checkout.payUrl(l.checkoutRef()),
+                    requireUssdBill(l.checkoutRef(), order.merchantId()));
+        }
+        if (Math.addExact(openDigitalCheckoutAmount(orderId), owed) > remaining) {
+            throw ApiException.conflict("open_checkouts_exceed_balance", "Open split checkouts exceed remaining balance");
+        }
+        UUID linkId = UUID.randomUUID();
+        String ref = checkout.createSplitAware(order.merchantId(), order.branchId(), linkId, owed, key, actor);
+        db.sql("""
+                INSERT INTO pos_checkout_link (id, order_id, checkout_ref, amount, status, split_key)
+                VALUES (:id, :order, :ref, :amount, 'open', :split)
+                """).param("id", linkId).param("order", orderId).param("ref", ref).param("amount", owed).param("split", key).update();
+        return new DigitalCheckout(linkId, orderId, ref, owed, "open", checkout.payUrl(ref), requireUssdBill(ref, order.merchantId()));
+    }
+
+    private com.elepay.checkout.UssdBillPayments.DialDetails requireUssdBill(String reference, UUID merchantId) {
+        var dial = checkout.ussdBill(reference, merchantId);
+        if (dial == null) throw ApiException.conflict("ussd_not_available", "USSD is not available for this bill");
+        return dial;
     }
 
     @Transactional
@@ -864,7 +1021,8 @@ public class PosOrderService {
     public PosOrder confirmDigital(UUID orderId, String splitKey) {
         PosOrder order = lockOrder(orderId);
         String normalizedSplit = (splitKey != null && !splitKey.isBlank()) ? splitKey.trim() : null;
-        Link l = (normalizedSplit != null ? linkForSplit(orderId, normalizedSplit) : link(orderId))
+        requireSplitSelection(orderId, normalizedSplit);
+        Link l = linkForSplit(orderId, normalizedSplit)
                 .orElseThrow(() -> ApiException.notFound("Digital checkout not found"));
         if ("applied".equals(l.status())) return order;
         if (l.amount() > Math.subtractExact(order.totalPesewas(), order.paidPesewas()))
@@ -885,7 +1043,8 @@ public class PosOrderService {
     public void cancelDigital(UUID orderId, String splitKey, String actor) {
         PosOrder order = lockOrder(orderId);
         String normalizedSplit = (splitKey != null && !splitKey.isBlank()) ? splitKey.trim() : null;
-        Link l = (normalizedSplit != null ? linkForSplit(orderId, normalizedSplit) : link(orderId))
+        requireSplitSelection(orderId, normalizedSplit);
+        Link l = linkForSplit(orderId, normalizedSplit)
                 .orElseThrow(() -> ApiException.notFound("Digital checkout not found"));
         if (!"open".equals(l.status()))
             throw ApiException.conflict("checkout_paid", "Paid checkout cannot be cancelled");
@@ -919,6 +1078,23 @@ public class PosOrderService {
                 .divide(java.math.BigDecimal.valueOf(10_000), 0, java.math.RoundingMode.HALF_UP).longValueExact();
     }
 
+    /** Puts a tax rate on a new, unpaid order, works out its tax and returns it with its final total. */
+    @Transactional
+    public PosOrder setOrderTaxRate(UUID orderId, int bps) {
+        if (bps < 0 || bps > 5000) throw ApiException.badRequest("invalid_tax_rate", "Tax rate must be between 0 and 5000 basis points");
+        PosOrder order = lockOrder(orderId);
+        if (!"PENDING".equals(order.status()) || order.paidPesewas() > 0) {
+            throw ApiException.conflict("order_not_modifiable", "Tax can only be set on an unpaid order");
+        }
+        long taxable = Math.subtractExact(order.subtotalPesewas(), order.discountPesewas());
+        long tax = taxAt(taxable, bps);
+        db.sql("UPDATE pos_order SET tax_bps = :bps, tax_pesewas = :tax, total_pesewas = :total WHERE id = :id")
+                .param("bps", bps).param("tax", tax)
+                .param("total", Math.addExact(Math.addExact(taxable, tax), order.tipPesewas()))
+                .param("id", orderId).update();
+        return getOrder(orderId).orElseThrow();
+    }
+
     /** Puts the restaurant's table-service tax rate on a new, unpaid order and returns it with its final total. */
     @Transactional
     public PosOrder applyTableTax(UUID orderId) {
@@ -947,6 +1123,7 @@ public class PosOrderService {
         if (!"PENDING".equals(order.status()) || order.paidPesewas() > 0) {
             throw ApiException.conflict("order_cannot_be_voided", "Only unpaid pending orders can be voided");
         }
+        CardReaderGuard.requireNoWaitingSale(db, orderId);
         List<Link> links = db.sql("""
                 SELECT id, order_id, checkout_ref, amount, status, split_key
                 FROM pos_checkout_link
@@ -966,6 +1143,9 @@ public class PosOrderService {
             }
         }
         db.sql("UPDATE pos_order SET status = 'VOIDED' WHERE id = :id")
+                .param("id", orderId).update();
+        // A voided bill gives its table back (restaurant audit 2026-12-20); the kitchen-cancel path already did.
+        db.sql("UPDATE restaurant_table SET status = 'AVAILABLE', current_order_id = NULL WHERE current_order_id = :id")
                 .param("id", orderId).update();
         List<UUID> openTicketIds = db.sql("""
                 SELECT id FROM restaurant_kds_ticket
@@ -991,16 +1171,14 @@ public class PosOrderService {
         }
         PosOrder order = lockOrder(orderId);
         requirePayable(order);
+        CardReaderGuard.requireNoWaitingSale(db, orderId);
+        requireNoUnapprovedKitchenCancel(orderId);
         long remaining = Math.subtractExact(order.totalPesewas(), order.paidPesewas());
         String splitKey = (req.splitKey() != null && !req.splitKey().isBlank()) ? req.splitKey().trim() : null;
 
         long effectiveRemaining = remaining;
-        long splitCount = db.sql("SELECT count(*) FROM pos_order_split WHERE order_id = :id")
-                .param("id", orderId).query(Long.class).single();
-        if (splitCount > 0) {
-            if (splitKey == null) {
-                throw ApiException.badRequest("split_key_required", "Order has active split bills; specify splitKey");
-            }
+        requireSplitSelection(orderId, splitKey);
+        if (splitKey != null) {
             OrderSplitRow split = lockOrderSplit(orderId, splitKey)
                     .orElseThrow(() -> ApiException.notFound("Split bill not found"));
             long splitRemaining = Math.subtractExact(split.amountPesewas(), split.paidPesewas());
@@ -1174,6 +1352,19 @@ public class PosOrderService {
                 .param("journal", journalTx)
                 .param("id", l.id())
                 .update();
+        long remaining = Math.max(0, Math.subtractExact(order.totalPesewas(), order.paidPesewas()));
+        if (l.amount() > remaining) {
+            // The customer has paid more than the bill still owed. The money is recorded as received, and finance
+            // is told to return the excess.
+            opsQueue.raise("pos_overpayment", "high", "pos-checkout:" + l.checkoutRef(), Map.of(
+                    "orderId", order.id().toString(),
+                    "merchantId", order.merchantId().toString(),
+                    "orderStatus", String.valueOf(order.status()),
+                    "checkoutRef", l.checkoutRef(),
+                    "amountPesewas", String.valueOf(l.amount()),
+                    "excessPesewas", String.valueOf(l.amount() - remaining),
+                    "journalTx", String.valueOf(journalTx)));
+        }
         recordTender(order, tenderType, l.amount(), l.checkoutRef(), l.splitKey());
     }
 
@@ -1192,12 +1383,24 @@ public class PosOrderService {
 
     @Transactional
     PosOrder takeTableCash(UUID orderId, UUID terminalId, UUID cashierId, long cashReceived) {
+        return takeTableCash(orderId, terminalId, cashierId, cashReceived, null);
+    }
+
+    /** As above; with a split key, one guest's share is paid (restaurant audit 2026-12-20). */
+    PosOrder takeTableCash(UUID orderId, UUID terminalId, UUID cashierId, long cashReceived, String splitKey) {
         PosOrder order = lockOrder(orderId);
         requirePayable(order);
         if (!"DINE_IN".equals(order.orderType()) || (order.terminalId() != null && !order.terminalId().equals(terminalId))) {
             throw ApiException.conflict("incorrect_register", "This table order cannot be paid at this register");
         }
-        if (cashReceived < Math.subtractExact(order.totalPesewas(), order.paidPesewas())) {
+        String share = splitKey == null || splitKey.isBlank() ? null : splitKey.trim();
+        long due = Math.subtractExact(order.totalPesewas(), order.paidPesewas());
+        if (share != null) {
+            OrderSplitRow split = lockOrderSplit(orderId, share)
+                    .orElseThrow(() -> ApiException.notFound("Split bill not found"));
+            due = Math.subtractExact(split.amountPesewas(), split.paidPesewas());
+        }
+        if (cashReceived < due) {
             throw ApiException.badRequest("insufficient_cash", "Cash received is less than the outstanding balance");
         }
         // Lock the drawer until the tender is recorded, so close-shift cannot omit it.
@@ -1211,7 +1414,7 @@ public class PosOrderService {
                 .orElseThrow(() -> ApiException.conflict("shift_required", "Open a shift with this cashier and terminal first"));
         db.sql("UPDATE pos_order SET terminal_id=:terminal, cashier_id=:cashier WHERE id=:order")
                 .param("terminal", terminalId).param("cashier", cashierId).param("order", orderId).update();
-        return addTenderPayment(orderId, TenderType.CASH, cashReceived, null);
+        return addTenderPayment(orderId, TenderType.CASH, cashReceived, null, share);
     }
 
     @Transactional
@@ -1231,15 +1434,13 @@ public class PosOrderService {
             throw ApiException.unprocessable("digital_payment_unverified", "Use the linked ELEPAY checkout");
         PosOrder order = lockOrder(orderId);
         requirePayable(order);
+        CardReaderGuard.requireNoWaitingSale(db, orderId);
+        requireNoUnapprovedKitchenCancel(orderId);
         String normalizedSplit = (splitKey != null && !splitKey.isBlank()) ? splitKey.trim() : null;
         long remaining = Math.subtractExact(order.totalPesewas(), order.paidPesewas());
         long effectiveRemaining = remaining;
-        long splitCount = db.sql("SELECT count(*) FROM pos_order_split WHERE order_id = :id")
-                .param("id", orderId).query(Long.class).single();
-        if (splitCount > 0) {
-            if (normalizedSplit == null) {
-                throw ApiException.badRequest("split_key_required", "Order has active split bills; specify splitKey");
-            }
+        requireSplitSelection(orderId, normalizedSplit);
+        if (normalizedSplit != null) {
             OrderSplitRow split = lockOrderSplit(orderId, normalizedSplit)
                     .orElseThrow(() -> ApiException.notFound("Split bill not found"));
             long splitRemaining = Math.subtractExact(split.amountPesewas(), split.paidPesewas());
@@ -1342,11 +1543,29 @@ public class PosOrderService {
 
         // Update active shift ONLY for CASH (external tenders are excluded from shift cash drawer)
         if (tenderType == TenderType.CASH && order.terminalId() != null) {
-            if (OFFLINE_ORDER_TYPE.equals(order.orderType()) && order.cashierId() != null) {
-                cashierService.recordOfflineCash(order.terminalId(), order.cashierId(), applied);
+            if (OFFLINE_ORDER_TYPE.equals(order.orderType())) {
+                if (order.cashierId() != null) {
+                    OffsetDateTime saleAt = db.sql("SELECT offline_till_sale_at FROM pos_order WHERE id = :id")
+                            .param("id", order.id()).query(OffsetDateTime.class).optional().orElse(null);
+                    if (cashierService.recordOfflineCash(order.terminalId(), order.cashierId(), applied, saleAt) == 0) {
+                        // The cashier never had a shift on this till: the cash is in no drawer, so a person checks it.
+                        opsQueue.raise("pos_offline_cash_without_shift", "medium", "pos_order:" + order.id(),
+                                Map.of("merchantId", order.merchantId().toString(),
+                                        "terminalId", order.terminalId().toString(), "amountPesewas", applied));
+                    }
+                } else {
+                    var shift = cashierService.getActiveShift(order.terminalId());
+                    if (shift.isPresent()) {
+                        cashierService.recordCashTender(shift.get().id(), applied);
+                    } else {
+                        // No cashier and no open shift: the cash is in no counted drawer, so a person checks it.
+                        opsQueue.raise("pos_offline_cash_without_shift", "medium", "pos_order:" + order.id(),
+                                Map.of("merchantId", order.merchantId().toString(),
+                                        "terminalId", order.terminalId().toString(), "amountPesewas", applied));
+                    }
+                }
             } else {
-                cashierService.getActiveShift(order.terminalId())
-                        .ifPresent(shift -> cashierService.recordCashTender(shift.id(), applied));
+                cashierService.recordOnlineCash(order.terminalId(), order.merchantId(), applied);
             }
         }
 

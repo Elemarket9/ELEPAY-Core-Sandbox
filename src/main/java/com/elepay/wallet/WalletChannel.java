@@ -184,11 +184,12 @@ public class WalletChannel {
         if (Boolean.TRUE.equals(row[2])) return PinCheck.LOCKED;
         if (row[1] != null && ((OffsetDateTime) row[1]).isAfter(OffsetDateTime.now())) return PinCheck.LOCKED;
         if (pin != null && pin.matches("[0-9]{4,6}") && encoder.matches(pin, (String) row[0])) {
-            db.sql("UPDATE customer SET ussd_pin_failures = 0, ussd_locked_until = NULL WHERE id = :id").param("id", customer).update();
+            db.sql("UPDATE customer SET ussd_pin_failures = 0, ussd_pin_total_failures = 0, ussd_locked_until = NULL WHERE id = :id")
+                    .param("id", customer).update();
             return PinCheck.OK;
         }
         boolean expiredTempLock = row[1] != null;
-        int failures = db.sql("""
+        var updated = db.sql("""
                 UPDATE customer SET ussd_pin_failures = CASE WHEN :expiredLock THEN 1 ELSE ussd_pin_failures + 1 END,
                        ussd_pin_total_failures = ussd_pin_total_failures + 1,
                        ussd_pin_hard_locked = ussd_pin_total_failures + 1 >= :hardMax,
@@ -197,15 +198,18 @@ public class WalletChannel {
                            WHEN (CASE WHEN :expiredLock THEN 1 ELSE ussd_pin_failures + 1 END) >= :max THEN now() + make_interval(mins => :lockMinutes)
                            ELSE NULL
                        END
-                WHERE id = :id RETURNING ussd_pin_failures""")
+                WHERE id = :id RETURNING ussd_pin_failures, ussd_pin_hard_locked""")
                 .param("expiredLock", expiredTempLock)
                 .param("hardMax", hardLockFailures)
                 .param("max", maxPinFailures)
                 .param("lockMinutes", tempLockMinutes)
                 .param("id", customer)
-                .query(Integer.class).single();
-        audit.record("ussd", "customer.ussd_pin_failed", "customer:" + customer, Map.of("failures", failures));
-        if (failures >= maxPinFailures) return PinCheck.LOCKED;
+                .query((rs, i) -> new Object[]{rs.getInt(1), rs.getBoolean(2)}).single();
+        int failures = (Integer) updated[0];
+        boolean hardLocked = Boolean.TRUE.equals(updated[1]);
+        audit.record("ussd", "customer.ussd_pin_failed", "customer:" + customer,
+                Map.of("failures", failures, "hardLocked", hardLocked));
+        if (hardLocked || failures >= maxPinFailures) return PinCheck.LOCKED;
         return PinCheck.WRONG;
     }
 
@@ -213,10 +217,15 @@ public class WalletChannel {
         return ledger.balance(CustomerDirectory.available(customer));
     }
 
+    @Transactional(noRollbackFor = ApiException.class)
     public Recipient lookupWallet(Customer sender, String phone) {
         var r = confirmations.lookupFor("ussd:" + sender.subject(), sender.id(),
                 new RecipientConfirmations.LookupRequest("wallet", phone, null, null, null));
         return new Recipient(r.status(), r.verifiedName(), r.destination(), r.confirmationId(), r.message());
+    }
+
+    public long transferFee(long amount) {
+        return RecipientConfirmations.transferFee(amount);
     }
 
     public Sent send(Customer sender, UUID confirmationId, long amount, String idempotencyKey) {

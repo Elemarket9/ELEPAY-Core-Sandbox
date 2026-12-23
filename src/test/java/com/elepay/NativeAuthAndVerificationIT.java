@@ -100,6 +100,8 @@ class NativeAuthAndVerificationIT extends PostgresTestBase {
         JsonNode forgot = http.post().uri("/v1/auth/forgot-password")
                 .body(Map.of("identifier", email))
                 .retrieve().body(JsonNode.class);
+        assertThat(forgot.get("maskedEmail").asString()).isEqualTo("***");
+        assertThat(forgot.get("maskedPhone").asString()).isEqualTo("****");
         String resetChallengeId = forgot.get("challengeId").asString();
         var resetEmail = verificationDelivery.lastDispatchedForTest("email", email);
         var resetSms = verificationDelivery.lastDispatchedForTest("sms", phone);

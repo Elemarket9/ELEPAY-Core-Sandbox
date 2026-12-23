@@ -81,9 +81,13 @@ class CheckoutDisputeService {
         UUID id = UUID.randomUUID();
         List<Leg> legs = CheckoutStore.takeLegs(ledger, c, a, t);
         legs.add(Leg.credit(reserved, amount));
+        // A chargeback is not optional: the network has already taken the money. Whatever a merchant's available
+        // balance cannot cover (it was paid out) is booked as owed and recovered before the merchant's next payout.
+        long uncovered = coverShortfall(legs);
         Ledger.Posted hold;
         try {
-            hold = ledger.post(Ledger.Posting.of("dispute-hold", id.toString(), "dispute_hold", legs).relatedTo(c.journalTx()));
+            hold = ledger.post(Ledger.Posting.of("dispute-hold", id.toString(), "dispute_hold", netted(legs))
+                    .relatedTo(c.journalTx()));
         } catch (ApiException e) {
             if (e.code().equals("insufficient_funds")) {
                 requiresNewTx.executeWithoutResult(status ->
@@ -106,12 +110,17 @@ class CheckoutDisputeService {
                 .param("c", c.id()).param("l", line).update();
         db.sql("""
                 INSERT INTO dispute (id, checkout_id, line, amount, reason, status, hold_tx, rail_case, opened_by,
-                    seller_part, seller_reserved_part, fee_part, platform_part)
-                VALUES (:id, :c, :l, :amount, :reason, 'open', :tx, :case, :by, :seller, :sellerReserved, :fee, :platform)""")
+                    seller_part, seller_reserved_part, fee_part, platform_part, uncovered_amount)
+                VALUES (:id, :c, :l, :amount, :reason, 'open', :tx, :case, :by, :seller, :sellerReserved, :fee, :platform,
+                    :uncovered)""")
                 .param("id", id).param("c", c.id()).param("l", line).param("amount", amount).param("reason", reason)
                 .param("tx", hold.transactionId()).param("case", providerCase).param("by", actor)
                 .param("seller", t.seller()).param("sellerReserved", t.sellerFromReserved())
-                .param("fee", t.fee()).param("platform", t.platform()).update();
+                .param("fee", t.fee()).param("platform", t.platform()).param("uncovered", uncovered).update();
+        if (uncovered > 0) {
+            ops.raise("dispute_owed_by_merchant", "medium", "checkout:" + reference + ":" + line,
+                    Map.of("amount", amount, "uncovered", uncovered, "merchant", a.merchantId().toString()));
+        }
         audit.record(actor, "dispute.opened", "checkout:" + reference, Map.of("line", line, "amount", amount));
         outbox.publish("dispute", id, "dispute.opened", Map.of("dispute", id.toString(), "checkout", reference,
                 "line", line, "amount", amount), CheckoutStore.setOf(a.merchantId(), c.collectorId()));
@@ -147,7 +156,8 @@ class CheckoutDisputeService {
         String refundRef = null;
         UUID refundId = null;
         if (outcome.equals("merchant_won")) {
-            // Each party gets back exactly what the hold took, into the bucket the line is now in.
+            // Each party gets back exactly what the hold took, into the bucket the line is now in. A settled line's
+            // settled and recognised totals are unchanged: the hold never took them off, so they are not added again.
             // Any portion originally pulled from the rolling reserve must return to reserved, not pending/available.
             boolean pending = !settled && !legacy;
             long sellerReserved = legacy ? 0L : Math.min(seller, Math.max(0L, d.sellerReserved()));
@@ -167,8 +177,6 @@ class CheckoutDisputeService {
                            disputed_platform_fee = disputed_platform_fee - :platform,
                            pending_amount = pending_amount + :p, platform_pending = platform_pending + :pp,
                            fee_deferred = fee_deferred + :fd,
-                           settled_amount = settled_amount + :sa, platform_settled = platform_settled + :ps,
-                           fee_recognized = fee_recognized + :fr,
                            reserve_released = greatest(reserve_released - :sr, 0),
                            release_status = CASE
                                WHEN :sr > 0 AND greatest(reserve_released - :sr, 0) = 0 THEN 'HELD'
@@ -178,13 +186,16 @@ class CheckoutDisputeService {
                     WHERE checkout_id = :c AND line = :l""")
                     .param("amount", d.amount()).param("fee", legacy ? 0 : fee).param("platform", platform)
                     .param("p", pending ? sellerNonReserved : 0).param("pp", pending ? platform : 0).param("fd", pending ? fee : 0)
-                    .param("sa", pending ? 0 : sellerNonReserved).param("ps", pending ? 0 : platform)
-                    .param("fr", pending || legacy ? 0 : fee)
                     .param("sr", sellerReserved)
                     .param("c", c.id()).param("l", a.line()).update();
         } else {
             boolean toWallet = "wallet".equals(c.paymentMethod());
-            legs.add(Leg.credit(toWallet ? CustomerDirectory.available(c.customerId()) : Ledger.REFUNDS_IN_FLIGHT, d.amount()));
+            refundId = UUID.randomUUID();
+            refundRef = References.next("RF");
+            String refundsInFlight = toWallet
+                    ? CustomerDirectory.available(c.customerId())
+                    : ledger.openStripedSystem(Ledger.REFUNDS_IN_FLIGHT, "refunds_in_flight", Ledger.GHS, false, refundId);
+            legs.add(Leg.credit(refundsInFlight, d.amount()));
             db.sql("""
                     UPDATE checkout_allocation SET disputed = disputed - :amount, refunded = refunded + :amount,
                            disputed_fee = greatest(disputed_fee - :fee, 0), refunded_fee = refunded_fee + :fee,
@@ -193,10 +204,9 @@ class CheckoutDisputeService {
                     WHERE checkout_id = :c AND line = :l""")
                     .param("amount", d.amount()).param("fee", legacy ? 0 : fee).param("platform", platform)
                     .param("c", c.id()).param("l", a.line()).update();
-            refundId = UUID.randomUUID();
-            refundRef = References.next("RF");
         }
-        var posted = ledger.post(Ledger.Posting.of("dispute-resolution", id.toString(), "dispute_" + outcome, legs));
+        if (outcome.equals("merchant_won")) repayOwedFirst(legs);
+        var posted = ledger.post(Ledger.Posting.of("dispute-resolution", id.toString(), "dispute_" + outcome, netted(legs)));
         if (refundId != null) {
             boolean toWallet = "wallet".equals(c.paymentMethod());
             UUID railTx = toWallet ? null : store.railRefund(c, refundId, d.amount());
@@ -226,6 +236,63 @@ class CheckoutDisputeService {
         return dispute(id);
     }
 
+    /**
+     * Books the part of each merchant available debit that the balance cannot cover to that merchant's
+     * chargeback debt. Locks each available account first, so a payout cannot take the money in between.
+     */
+    private long coverShortfall(List<Leg> legs) {
+        Map<String, Long> debits = new TreeMap<>();
+        for (Leg leg : legs) {
+            if (leg.amount() < 0 && leg.account().startsWith("merchant:") && leg.account().endsWith(":available:" + Ledger.GHS)) {
+                debits.merge(leg.account(), -leg.amount(), Math::addExact);
+            }
+        }
+        long uncovered = 0;
+        for (var e : debits.entrySet()) {
+            long shortfall = e.getValue() - Math.max(0L, ledger.lockBalance(e.getKey()));
+            if (shortfall <= 0) continue;
+            UUID merchant = merchantOf(e.getKey());
+            legs.add(Leg.credit(e.getKey(), shortfall));
+            legs.add(Leg.debit(ledger.openChargebackDebt(merchant), shortfall));
+            uncovered = Math.addExact(uncovered, shortfall);
+        }
+        return uncovered;
+    }
+
+    /** Money a merchant wins back repays what it owes from earlier chargebacks before it becomes available. */
+    private void repayOwedFirst(List<Leg> legs) {
+        List<Leg> extra = new ArrayList<>();
+        Map<UUID, Long> owedLeft = new HashMap<>();
+        for (Leg leg : legs) {
+            if (leg.amount() <= 0 || !leg.account().startsWith("merchant:")
+                    || !leg.account().endsWith(":available:" + Ledger.GHS)) continue;
+            UUID merchant = merchantOf(leg.account());
+            long owed = owedLeft.computeIfAbsent(merchant, ledger::lockChargebackOwed);
+            long repay = Math.min(owed, leg.amount());
+            if (repay <= 0) continue;
+            extra.add(Leg.debit(leg.account(), repay));
+            extra.add(Leg.credit(Ledger.code("merchant", merchant, Ledger.CHARGEBACK_DEBT, Ledger.GHS), repay));
+            owedLeft.put(merchant, owed - repay);
+        }
+        legs.addAll(extra);
+    }
+
+    /** One leg per account: the journal applies each line to the balance in turn, so an account debited and
+     *  credited in the same posting must carry the net amount or it can pass below zero partway through. */
+    static List<Leg> netted(List<Leg> legs) {
+        Map<String, Long> net = new LinkedHashMap<>();
+        for (Leg leg : legs) net.merge(leg.account(), leg.amount(), Math::addExact);
+        List<Leg> out = new ArrayList<>();
+        net.forEach((account, amount) -> {
+            if (amount != 0) out.add(new Leg(account, amount));
+        });
+        return out;
+    }
+
+    private static UUID merchantOf(String merchantAccountCode) {
+        return UUID.fromString(merchantAccountCode.split(":")[1]);
+    }
+
     /** The rail refund a customer-won dispute started, if it still needs submitting. */
     Optional<UUID> disputeRefundRailTx(UUID disputeId) {
         return db.sql("""
@@ -236,12 +303,13 @@ class CheckoutDisputeService {
 
     Dispute dispute(UUID id) {
         return db.sql("""
-                SELECT d.id, c.reference, d.line, d.amount, d.reason, d.status, d.hold_tx, d.resolution_tx, r.reference
+                SELECT d.id, c.reference, d.line, d.amount, d.reason, d.status, d.hold_tx, d.resolution_tx, r.reference,
+                       d.uncovered_amount
                 FROM dispute d JOIN checkout c ON c.id = d.checkout_id LEFT JOIN refund r ON r.id = d.refund_id
                 WHERE d.id = :id""").param("id", id)
                 .query((rs, i) -> new Dispute(rs.getObject(1, UUID.class), rs.getString(2), rs.getInt(3), rs.getLong(4),
                         rs.getString(5), rs.getString(6), rs.getObject(7, UUID.class), rs.getObject(8, UUID.class),
-                        rs.getString(9)))
+                        rs.getString(9), rs.getLong(10)))
                 .single();
     }
 }

@@ -48,7 +48,7 @@ public final class GhanaPhoneValidator {
 
         // A portable phone number does not identify its current network.
         String network = "unknown";
-        if (!Set.of("24", "54", "55", "59", "25", "20", "50", "27", "57", "26", "56").contains(prefix))
+        if (!Set.of("24", "53", "54", "55", "59", "25", "20", "50", "27", "57", "26", "56").contains(prefix))
             throw ApiException.badRequest("invalid_phone", "Unrecognized Ghana mobile prefix");
 
         String canonicalE164 = "+" + digits;

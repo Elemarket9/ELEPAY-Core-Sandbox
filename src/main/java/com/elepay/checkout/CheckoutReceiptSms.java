@@ -24,7 +24,6 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 @Service
 class CheckoutReceiptSms {
     private static final Logger log = LoggerFactory.getLogger(CheckoutReceiptSms.class);
-    private static final Pattern GHANA_PHONE = Pattern.compile("233[1-9][0-9]{8}");
     private final JdbcClient db;
     private final VerificationDelivery gateway;
     private final boolean production;
@@ -32,6 +31,27 @@ class CheckoutReceiptSms {
     private final AtomicBoolean scheduled = new AtomicBoolean();
     private final ExecutorService worker = Executors.newSingleThreadExecutor(
             Thread.ofVirtual().name("checkout-receipt-sms").factory());
+    private volatile Pattern phonePattern = Pattern.compile("233[1-9][0-9]{8}");
+    private volatile String currencyCode = "GHS";
+    private volatile int expiryHours = 24;
+    private volatile int maxRetrySeconds = 3600;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setLocaleConfig(
+            @Value("${elepay.phone.country-code:233}") String countryCode,
+            @Value("${elepay.phone.national-length:9}") int nationalLength,
+            @Value("${elepay.currency.default:GHS}") String currencyCode,
+            @Value("${elepay.checkout.receipt-sms.expiry-hours:24}") int expiryHours,
+            @Value("${elepay.checkout.receipt-sms.max-retry-seconds:3600}") int maxRetrySeconds) {
+        String cc = (countryCode == null || countryCode.isBlank()) ? "233" : countryCode.strip();
+        int nl = Math.max(6, nationalLength);
+        this.phonePattern = Pattern.compile(Pattern.quote(cc) + "[1-9][0-9]{" + (nl - 1) + "}");
+        if (currencyCode != null && !currencyCode.isBlank()) {
+            this.currencyCode = currencyCode.strip().toUpperCase(Locale.ROOT);
+        }
+        this.expiryHours = Math.max(1, expiryHours);
+        this.maxRetrySeconds = Math.max(15, maxRetrySeconds);
+    }
 
     CheckoutReceiptSms(JdbcClient db, VerificationDelivery gateway, Environment env,
                        @Value("${elepay.checkout.receipt-sms.enabled:false}") boolean requested) {
@@ -47,13 +67,13 @@ class CheckoutReceiptSms {
     }
 
     void queue(UUID event, UUID checkout, String normalizedPhone, long totalPesewas) {
-        if (!enabled || normalizedPhone == null || !GHANA_PHONE.matcher(normalizedPhone).matches()) return;
+        if (!enabled || normalizedPhone == null || !phonePattern.matcher(normalizedPhone).matches()) return;
         if (!TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("Payment receipt must be queued inside the payment transaction");
         }
         // No checkout URL, order token, merchant-controlled text, or other customer data in the SMS.
-        String body = String.format(Locale.ROOT, "ELEPAY: Payment of GHS %d.%02d confirmed.",
-                totalPesewas / 100, totalPesewas % 100);
+        String body = String.format(Locale.ROOT, "ELEPAY: Payment of %s %d.%02d confirmed.",
+                currencyCode, totalPesewas / 100, totalPesewas % 100);
         db.sql("""
                 INSERT INTO checkout_payment_receipt_sms (checkout_id, event_id, recipient, body)
                 VALUES (:checkout, :event, :recipient, :body)
@@ -93,8 +113,9 @@ class CheckoutReceiptSms {
         int expired = db.sql("""
                 UPDATE checkout_payment_receipt_sms
                 SET status = 'expired', recipient = NULL, body = NULL, lease_token = NULL
-                WHERE status = 'pending' AND created_at <= now() - interval '24 hours'
-                  AND (lease_token IS NULL OR next_attempt_at <= now())""").update();
+                WHERE status = 'pending' AND created_at <= now() - make_interval(hours => :expiryHours)
+                  AND (lease_token IS NULL OR next_attempt_at <= now())""")
+                .param("expiryHours", expiryHours).update();
         if (expired > 0) log.warn("{} payment receipt SMS messages expired without gateway acceptance", expired);
         if (!enabled) return;
         for (int i = 0; i < 10; i++) {
@@ -113,13 +134,14 @@ class CheckoutReceiptSms {
                 WITH next AS (
                     SELECT checkout_id FROM checkout_payment_receipt_sms
                     WHERE status = 'pending' AND next_attempt_at <= now()
-                      AND created_at > now() - interval '24 hours'
+                      AND created_at > now() - make_interval(hours => :expiryHours)
                     ORDER BY next_attempt_at, checkout_id LIMIT 1 FOR UPDATE SKIP LOCKED
                 )
                 UPDATE checkout_payment_receipt_sms sms
                 SET lease_token = :lease, next_attempt_at = now() + interval '2 minutes', attempts = attempts + 1
                 FROM next WHERE sms.checkout_id = next.checkout_id
                 RETURNING sms.checkout_id, sms.event_id, sms.recipient, sms.body, sms.attempts""")
+                .param("expiryHours", expiryHours)
                 .param("lease", lease)
                 .query((rs, i) -> new Delivery(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class),
                         lease, rs.getString(3), rs.getString(4), rs.getInt(5))).optional();
@@ -133,7 +155,7 @@ class CheckoutReceiptSms {
             // Provider response/exception text can contain a phone or credentials; don't store or log it.
             log.warn("Payment receipt SMS relay attempt failed for event {} ({})", delivery.event(),
                     e.getClass().getSimpleName());
-            int seconds = Math.min(3600, 15 * (1 << Math.min(8, delivery.attempts() - 1)));
+            int seconds = Math.min(maxRetrySeconds, 15 * (1 << Math.min(8, delivery.attempts() - 1)));
             db.sql("""
                     UPDATE checkout_payment_receipt_sms
                     SET lease_token = NULL, next_attempt_at = now() + make_interval(secs => :delay)

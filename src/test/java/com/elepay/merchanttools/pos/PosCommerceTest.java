@@ -185,8 +185,11 @@ public class PosCommerceTest extends PostgresTestBase {
         assertThat(receipt.receiptNumber()).startsWith("REC-");
         assertThat(receipt.digitalReceiptUrl()).as("no invented receipt page").isNull();
         assertThat(receipt.escposFormattedText()).contains("POS MART").doesNotContain("ELEPAY COMMERCE");
-        assertThat(receipt.escposFormattedText()).contains("TOTAL DUE:");
-        assertThat(receipt.escposFormattedText()).contains("CHANGE GIVEN:");
+        assertThat(receipt.escposFormattedText().lines().toList())
+                .anyMatch(line -> line.matches("TOTAL PAID: +30[.]00 +GHS"))
+                .anyMatch(line -> line.matches("CHANGE GIVEN: +5[.]00 +GHS"));
+        assertThat(receipt.escposFormattedText()).doesNotContain("TOTAL DUE:", "35.00");
+        assertThat(receiptService.generateReceipt(order.id()).id()).isEqualTo(receipt.id());
     }
 
     @Test
@@ -268,6 +271,69 @@ public class PosCommerceTest extends PostgresTestBase {
         var conflictResult = syncService.syncOfflineOrder(conflictPayload);
         assertThat(conflictResult.status()).isEqualTo("REJECTED");
         assertThat(conflictResult.resolutionApplied()).isEqualTo("REJECT_FLAGGED");
+    }
+
+    @Test
+    @DisplayName("An offline cash sale with a discount and no manager PIN is recorded and flagged, not lost")
+    void offlineDiscountWithoutManagerPinIsRecordedForReview() {
+        String sn = "SN-OFFD-" + UUID.randomUUID().toString().substring(0, 8);
+        var terminal = terminalService.registerTerminal(merchantId, null, sn, "PAX A920 Pro");
+        terminalService.pairTerminal(sn, terminal.pairingCode(), "HW-FP-OFFD-" + sn);
+        var cashier = cashierService.registerCashier(merchantId, "Akos Mensah", "2222", "B-" + sn.substring(8));
+        var item = new PosOrderService.OrderItemInput(null, "Jollof", BigDecimal.ONE, 3000L, 0L, 0L, "[]", 1, "MAIN", null);
+        var payload = new PosOfflineSyncService.OfflineOrderPayload(
+                "OFFLINE-TX-" + UUID.randomUUID(), "IDEM-" + UUID.randomUUID(), merchantId, null, terminal.id(), cashier.id(), null,
+                List.of(item), 500L, 0L, 0L, 2500L,
+                List.of(new PosOfflineSyncService.OfflinePayment(TenderType.CASH, 2500L, null)), "SERVER_ADJUSTED",
+                "Regular customer", null, null);
+
+        var result = syncService.syncOfflineOrder(payload);
+
+        assertThat(result.serverOrderId()).isNotNull();
+        assertThat(result.status()).isEqualTo("CONFLICT_RESOLVED");
+        assertThat(result.resolutionApplied()).isEqualTo("DISCOUNT_REVIEW");
+        assertThat(orderService.getOrder(result.serverOrderId()).orElseThrow().status()).isEqualTo("PAID");
+        assertThat(db.sql("SELECT approved_by IS NULL FROM pos_discount_log WHERE order_id = :o")
+                .param("o", result.serverOrderId()).query(Boolean.class).single()).isTrue();
+        assertThat(db.sql("SELECT count(*) FROM ops_item WHERE kind = 'pos_offline_discount_review' AND subject = :s")
+                .param("s", "pos_order:" + result.serverOrderId()).query(Long.class).single()).isEqualTo(1);
+    }
+
+    @Autowired private SharedReceiptService sharedReceiptService;
+
+    @Test
+    void offlineReceiptKeepsTillSaleTimeSeparateFromTheRecordedTime() {
+        String serial = "SN-OFFTIME-" + UUID.randomUUID().toString().substring(0, 8);
+        var terminal = terminalService.registerTerminal(merchantId, null, serial, "PAX A920 Pro");
+        terminalService.pairTerminal(serial, terminal.pairingCode(), "HW-OFFTIME-" + serial);
+        var cashier = cashierService.registerCashier(merchantId, "Receipt Cashier", "2222", "B-" + serial.substring(11));
+        var item = new PosOrderService.OrderItemInput(null, "Rice", BigDecimal.ONE, 1000L, 0L, 0L, "[]", 1, "MAIN", null);
+        var original = java.time.Instant.parse("2026-01-15T23:57:00Z");
+
+        for (Long tillMillis : java.util.Arrays.asList(original.toEpochMilli(), null)) {
+            String transaction = UUID.randomUUID().toString();
+            var payload = new PosOfflineSyncService.OfflineOrderPayload(
+                    "sale-" + transaction, "idem-" + transaction, merchantId, null, terminal.id(), cashier.id(), null,
+                    List.of(item), 0L, 0L, 0L, 1000L,
+                    List.of(new PosOfflineSyncService.OfflinePayment(TenderType.CASH, 1000L, null)), "REJECT_FLAGGED",
+                    null, null, null, tillMillis);
+            var result = syncService.syncOfflineOrder(payload);
+            assertThat(result.status()).isEqualTo("SYNCED");
+            assertThat(syncService.syncOfflineOrder(payload).serverOrderId()).isEqualTo(result.serverOrderId());
+            var receipt = receiptService.generateReceipt(result.serverOrderId());
+            var link = sharedReceiptService.share(result.serverOrderId()).url();
+            var shared = sharedReceiptService.open(link.substring(link.lastIndexOf('/') + 1));
+            assertThat(shared.offlineSale()).isTrue();
+            assertThat(shared.paidAt().toInstant()).isAfter(original);
+            assertThat(shared.totalPesewas()).isEqualTo(1000);
+            if (tillMillis == null) {
+                assertThat(shared.tillSaleAt()).isNull();
+                assertThat(receipt.escposFormattedText()).contains("Recorded");
+            } else {
+                assertThat(shared.tillSaleAt().toInstant()).isEqualTo(original);
+                assertThat(receipt.escposFormattedText()).contains("Paid (till)", "23:57:00");
+            }
+        }
     }
 
     @Autowired private com.elepay.ledger.Ledger ledger;

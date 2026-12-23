@@ -22,6 +22,12 @@ public class RestaurantController {
     private final RecipeCostingService recipeService;
     private final RestaurantSplitBillService splitBillService;
     private final MerchantToolAccess access;
+    private com.elepay.common.Audit audit;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setAudit(com.elepay.common.Audit audit) {
+        this.audit = audit;
+    }
 
     public RestaurantController(
             RestaurantTableService tableService,
@@ -77,9 +83,14 @@ public class RestaurantController {
     }
 
     @GetMapping("/tables/merchant/{merchantId}")
-    public List<RestaurantTableService.RestaurantTable> listTables(@PathVariable UUID merchantId) {
+    public List<RestaurantTableService.RestaurantTable> listTables(@PathVariable UUID merchantId,
+                                                                   @RequestParam(required = false) UUID branchId) {
         var caller = access.viewAccess(merchantId);
-        return tableService.listTables(merchantId, caller.branchId());
+        if (branchId != null) {
+            access.branch(merchantId, branchId);
+            access.requireBranch(caller, branchId);
+        }
+        return tableService.listTables(merchantId, caller.branchScoped() ? caller.branchId() : branchId);
     }
 
     @PostMapping("/tables/{tableId}/status")
@@ -100,7 +111,7 @@ public class RestaurantController {
             access.requireBranch(caller, tableService.tableBranchId(tableId));
             access.requireOrderBranch(caller, orderId);
         }
-        return tableService.seatTable(tableId, orderId);
+        return tableService.seatTable(tableId, orderId, com.elepay.identity.Actor.current().subject());
     }
 
     @PostMapping("/tables/{tableId}/vacate")
@@ -127,6 +138,12 @@ public class RestaurantController {
     public ModifierService.ModifierOption addModifierOption(@PathVariable UUID groupId, @RequestBody AddModifierOptionRequest req) {
         access.manage(MODIFIER_GROUP, groupId);
         return modifierService.addModifierOption(groupId, req.name(), req.additionalPricePesewas());
+    }
+
+    @GetMapping("/modifiers/groups/{groupId}/options")
+    public List<ModifierService.ModifierOption> listModifierOptions(@PathVariable UUID groupId) {
+        access.view(MODIFIER_GROUP, groupId);
+        return modifierService.listOptions(groupId);
     }
 
     @GetMapping("/modifiers/groups/merchant/{merchantId}")
@@ -181,7 +198,7 @@ public class RestaurantController {
             access.belongs(req.merchantId(), ORDER_ITEM, item.orderItemId());
         }
         int round = req.round() == null ? 1 : req.round();
-        return kdsService.createTicket(
+        return kdsService.sendDishes(
                 req.merchantId(), req.orderId(), req.tableId(), req.diningMode(),
                 req.serverName(), req.course(), req.items(), req.notes(), req.clientRef(), round
         );
@@ -206,8 +223,17 @@ public class RestaurantController {
     public KdsService.SyncResult sync(@RequestParam UUID merchantId, @RequestParam(defaultValue = "0") long since,
                                       @RequestParam(required = false) UUID stationId) {
         var caller = access.viewAccess(merchantId);
-        if (stationId != null) access.belongs(merchantId, STATION, stationId);
-        return kdsService.sync(merchantId, since, stationId, caller.branchId());
+        UUID branchId = caller.branchId();
+        if (stationId != null) {
+            access.belongs(merchantId, STATION, stationId);
+            var station = stationService.get(stationId)
+                    .orElseThrow(() -> com.elepay.common.ApiException.notFound("Station not found"));
+            if (station.branchId() != null) {
+                access.requireBranch(caller, station.branchId());
+                branchId = station.branchId();
+            }
+        }
+        return kdsService.sync(merchantId, since, stationId, branchId);
     }
 
     public record AdvanceRequest(String from, String actionId) {}
@@ -228,13 +254,18 @@ public class RestaurantController {
         return kdsService.advanceStation(ticketId, stationId, req.from(), req.actionId());
     }
 
-    public record CancelRequest(String actionId, String reason) {}
+    public record CancelRequest(String actionId, String reason, String managerBadgeNumber, String managerPin) {
+        public CancelRequest(String actionId, String reason) {
+            this(actionId, reason, null, null);
+        }
+    }
 
     @PostMapping("/kds/tickets/{ticketId}/cancel")
     public KdsService.BumpResult cancelTicket(@PathVariable UUID ticketId, @RequestBody CancelRequest req) {
         var caller = access.operateAccess(KDS_TICKET, ticketId);
         access.requireTicketBranch(caller, ticketId);
-        return cancellation.cancel(ticketId, req.actionId(), req.reason());
+        return cancellation.cancel(ticketId, req.actionId(), req.reason(), caller,
+                req.managerBadgeNumber(), req.managerPin());
     }
 
     @PostMapping("/kds/tickets/{ticketId}/reprint")
@@ -260,8 +291,11 @@ public class RestaurantController {
     public List<KitchenStationService.Station> listStations(@PathVariable UUID merchantId,
                                                             @RequestParam(required = false) UUID branchId) {
         var caller = access.viewAccess(merchantId);
+        if (branchId != null) {
+            access.branch(merchantId, branchId);
+            if (caller != null) access.requireBranch(caller, branchId);
+        }
         UUID effectiveBranch = caller != null && caller.branchScoped() ? caller.branchId() : branchId;
-        if (effectiveBranch != null) access.branch(merchantId, effectiveBranch);
         return stationService.list(merchantId, effectiveBranch);
     }
 
@@ -354,7 +388,15 @@ public class RestaurantController {
     public KitchenDeviceService.PairingCode createPairingCode(@RequestBody PairingCodeRequest req) {
         access.manage(req.merchantId());
         if (req.stationId() != null) access.belongs(req.merchantId(), STATION, req.stationId());
-        return deviceService.createCode(req.merchantId(), req.stationId(), com.elepay.identity.Actor.current().subject());
+        String actor = com.elepay.identity.Actor.current().subject();
+        var code = deviceService.createCode(req.merchantId(), req.stationId(), actor);
+        if (audit != null) {
+            var details = new java.util.HashMap<String, Object>();
+            details.put("merchantId", req.merchantId());
+            details.put("stationId", req.stationId());
+            audit.record(actor, "restaurant.kitchen_pairing_code_issued", "merchant:" + req.merchantId(), details);
+        }
+        return code;
     }
 
     @GetMapping("/kds/devices/merchant/{merchantId}")
@@ -367,6 +409,10 @@ public class RestaurantController {
     public ResponseEntity<Void> revokeDevice(@PathVariable UUID deviceId, @RequestParam UUID merchantId) {
         access.manage(merchantId);
         deviceService.revoke(merchantId, deviceId);
+        if (audit != null) {
+            audit.record(com.elepay.identity.Actor.current().subject(), "restaurant.kitchen_device_revoked",
+                    "api_credential:" + deviceId, java.util.Map.of("merchantId", merchantId));
+        }
         return ResponseEntity.ok().build();
     }
 

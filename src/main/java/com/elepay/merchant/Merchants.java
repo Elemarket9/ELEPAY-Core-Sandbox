@@ -12,6 +12,7 @@ import com.elepay.ledger.Ledger;
 import com.elepay.outbox.Webhooks;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -41,11 +42,38 @@ class Merchants {
     private final ApiKeys apiKeys;
     private final Webhooks webhooks;
     private final com.elepay.rails.NameVerifications verifications;
+    private java.util.List<com.elepay.common.AccountHolderName> accountHolderNames = java.util.List.of();
+
+    private java.util.List<com.elepay.common.VerifiedIdentityName> verifiedIdentityNames = java.util.List.of();
+    private com.elepay.common.PlatformSettings settings;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setAccountHolderNames(java.util.List<com.elepay.common.AccountHolderName> names) {
+        this.accountHolderNames = names == null ? java.util.List.of() : java.util.List.copyOf(names);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setVerifiedIdentityNames(java.util.List<com.elepay.common.VerifiedIdentityName> names) {
+        this.verifiedIdentityNames = names == null ? java.util.List.of() : java.util.List.copyOf(names);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setPlatformSettings(com.elepay.common.PlatformSettings settings) {
+        this.settings = settings;
+    }
     private final tools.jackson.databind.ObjectMapper json;
     private final com.elepay.outbox.Outbox outbox;
     private final com.elepay.security.DualControl dualControl;
     private final OobDelivery oobDelivery;
+    private final com.elepay.common.Idempotency idempotency;
+    private final com.elepay.common.PaymentCustody paymentCustody;
     private final com.elepay.common.SecretCodeHasher codeHasher;
+    private MerchantKyb kyb;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setMerchantKyb(MerchantKyb kyb) {
+        this.kyb = kyb;
+    }
     static final String OOB_PURPOSE = "destination-oob-code";
 
     @org.springframework.beans.factory.annotation.Value("${elepay.security.destination-cooling-off-hours:24}")
@@ -76,6 +104,7 @@ class Merchants {
               com.elepay.rails.NameVerifications verifications, tools.jackson.databind.ObjectMapper json,
               com.elepay.outbox.Outbox outbox, com.elepay.security.DualControl dualControl, OobDelivery oobDelivery,
               com.elepay.common.SecretCodeHasher codeHasher,
+              com.elepay.common.Idempotency idempotency, com.elepay.common.PaymentCustody paymentCustody,
               @org.springframework.beans.factory.annotation.Autowired(required = false)
               org.springframework.context.ApplicationEventPublisher events) {
         this.events = events;
@@ -83,6 +112,8 @@ class Merchants {
         this.outbox = outbox;
         this.dualControl = dualControl;
         this.oobDelivery = oobDelivery;
+        this.idempotency = idempotency;
+        this.paymentCustody = paymentCustody;
         this.db = db;
         this.access = access;
         this.ledger = ledger;
@@ -107,7 +138,8 @@ class Merchants {
                        @Size(max = 50) String registrationNumber) {}
 
     record MerchantView(UUID id, String legalName, String tradingName, String kind, String status, String merchantCode,
-                        int feeBps, long feeFixed, int settlementDelayHours, String role) {}
+                        int feeBps, long feeFixed, int settlementDelayHours, String role, boolean restaurantPilot,
+                        OffsetDateTime restaurantPilotFirstShiftCheckedAt) {}
 
     record Review(@NotBlank @Pattern(regexp = "approve|reject|suspend") String decision,
                   @Min(0) @Max(10000) Integer feeBps, @Min(0) Long feeFixed,
@@ -171,25 +203,52 @@ class Merchants {
     public MerchantView apply(@Valid @RequestBody Application request) {
         Actor actor = Actor.current();
         actor.requireUser();
-        UUID id = provision(request, actor.subject());
+        return applyForOwner(request, actor.subject(), false);
+    }
+
+    @PostMapping("/merchants/restaurant-pilot")
+    @Transactional
+    public MerchantView applyForRestaurantPilot(@Valid @RequestBody Application request,
+            @RequestHeader("Idempotency-Key") String key) {
+        Actor actor = Actor.current();
+        actor.requireUser();
+        if (!"merchant".equals(request.kind())) {
+            throw ApiException.badRequest("restaurant_kind_required", "The restaurant pilot accepts merchant applications only");
+        }
+        UUID id = idempotency.execute("restaurant-pilot:" + com.elepay.common.Idempotency.sha256(actor.subject()),
+                key, request, UUID.class, () -> applyForOwner(request, actor.subject(), true).id());
+        return view(id, access.requireMember(id).role());
+    }
+
+    private MerchantView applyForOwner(Application request, String subject, boolean pilot) {
+        UUID id = provision(request, subject, pilot);
+        if (pilot) {
+            // Scope the non-custodial pin to this newly provisioned business only.
+            paymentCustody.setMerchantMode(id, com.elepay.common.CustodyMode.NON_CUSTODIAL,
+                    "Restaurant POS and kitchen pilot", subject);
+        }
         db.sql("INSERT INTO merchant_member (merchant_id, subject, role) VALUES (:m, :s, 'owner')")
-                .param("m", id).param("s", actor.subject()).update();
+                .param("m", id).param("s", subject).update();
         return view(id, "owner");
     }
 
     UUID provision(Application request, String subject) {
+        return provision(request, subject, false);
+    }
+
+    private UUID provision(Application request, String subject, boolean pilot) {
         UUID id = UUID.randomUUID();
         String phone = References.msisdn(request.contactPhone());
         for (int attempt = 0; ; attempt++) {
             int inserted = db.sql("""
-                        INSERT INTO merchant (id, legal_name, trading_name, kind, contact_phone, contact_email,
-                            registration_number, merchant_code, created_by)
-                        VALUES (:id, :legal, :trading, :kind, :phone, :email, :reg, :code, :by)
+                        INSERT INTO merchant (id, legal_name, trading_name, kind, contact_phone, ussd_withdrawal_phone,
+                            contact_email, registration_number, merchant_code, created_by, restaurant_pilot)
+                        VALUES (:id, :legal, :trading, :kind, :phone, :phone, :email, :reg, :code, :by, :pilot)
                         ON CONFLICT (merchant_code) DO NOTHING""")
                         .param("id", id).param("legal", request.legalName()).param("trading", request.tradingName())
                         .param("kind", request.kind()).param("phone", phone).param("email", request.contactEmail())
                         .param("reg", request.registrationNumber()).param("code", References.digits(6))
-                        .param("by", subject).update();
+                        .param("by", subject).param("pilot", pilot).update();
             if (inserted == 1) break;
             if (attempt > 5) throw ApiException.conflict("retry", "Could not allocate a merchant code; retry");
         }
@@ -198,6 +257,11 @@ class Merchants {
         // Every merchant is PEP-screened, whether its owner applied or a marketplace provisioned it.
         if (events != null) {
             events.publishEvent(new com.elepay.common.SubjectOnboarded("merchant", id, request.legalName()));
+            // The name customers see is screened too when it differs (restaurant audit 2026-12-20).
+            if (request.tradingName() != null && !request.tradingName().isBlank()
+                    && !request.tradingName().trim().equalsIgnoreCase(request.legalName().trim())) {
+                events.publishEvent(new com.elepay.common.SubjectOnboarded("merchant", id, request.tradingName().trim()));
+            }
         }
         return id;
     }
@@ -208,7 +272,7 @@ class Merchants {
         if (actor.isApiKey()) return List.of(view(actor.apiKeyMerchant(), "api_key"));
         return db.sql("""
                 SELECT m.id, m.legal_name, m.trading_name, m.kind, m.status, m.merchant_code,
-                       m.fee_bps, m.fee_fixed, m.settlement_delay_hours, mm.role
+                       m.fee_bps, m.fee_fixed, m.settlement_delay_hours, mm.role, m.restaurant_pilot, m.restaurant_pilot_first_shift_checked_at
                 FROM merchant_member mm
                 JOIN merchant m ON m.id = mm.merchant_id
                 WHERE mm.subject = :s
@@ -216,7 +280,7 @@ class Merchants {
                 .param("s", actor.subject())
                 .query((rs, i) -> new MerchantView(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3),
                         rs.getString(4), rs.getString(5), rs.getString(6), rs.getInt(7), rs.getLong(8),
-                        rs.getInt(9), rs.getString(10))).list();
+                        rs.getInt(9), rs.getString(10), rs.getBoolean(11), rs.getObject(12, OffsetDateTime.class))).list();
     }
 
     @GetMapping("/merchants/{id}")
@@ -227,30 +291,88 @@ class Merchants {
 
     private MerchantView view(UUID id, String role) {
         return db.sql("""
-                SELECT id, legal_name, trading_name, kind, status, merchant_code, fee_bps, fee_fixed, settlement_delay_hours
+                SELECT id, legal_name, trading_name, kind, status, merchant_code, fee_bps, fee_fixed, settlement_delay_hours, restaurant_pilot, restaurant_pilot_first_shift_checked_at
                 FROM merchant WHERE id = :id""").param("id", id)
                 .query((rs, i) -> new MerchantView(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3),
-                        rs.getString(4), rs.getString(5), rs.getString(6), rs.getInt(7), rs.getLong(8), rs.getInt(9), role))
+                        rs.getString(4), rs.getString(5), rs.getString(6), rs.getInt(7), rs.getLong(8), rs.getInt(9), role, rs.getBoolean(10), rs.getObject(11, OffsetDateTime.class)))
                 .single();
     }
 
     @GetMapping("/ops/merchants")
-    public List<MerchantView> queue(@RequestParam(required = false) String status) {
+    public List<MerchantView> queue(@RequestParam(required = false) String status,
+                                    @RequestParam(defaultValue = "false") boolean restaurantPilot) {
         Actor.current().require(com.elepay.identity.Duty.VIEW_MERCHANTS);
         if (status == null || status.isBlank() || "all".equalsIgnoreCase(status)) {
             return db.sql("""
-                    SELECT id, legal_name, trading_name, kind, status, merchant_code, fee_bps, fee_fixed, settlement_delay_hours
-                    FROM merchant ORDER BY created_at DESC LIMIT 200""")
+                    SELECT id, legal_name, trading_name, kind, status, merchant_code, fee_bps, fee_fixed, settlement_delay_hours, restaurant_pilot, restaurant_pilot_first_shift_checked_at
+                    FROM merchant WHERE (NOT :pilot OR restaurant_pilot) ORDER BY created_at DESC, id LIMIT 200""")
+                    .param("pilot", restaurantPilot)
                     .query((rs, i) -> new MerchantView(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3),
                             rs.getString(4), rs.getString(5), rs.getString(6), rs.getInt(7), rs.getLong(8),
-                            rs.getInt(9), "ops")).list();
+                            rs.getInt(9), "ops", rs.getBoolean(10), rs.getObject(11, OffsetDateTime.class))).list();
         }
         return db.sql("""
-                SELECT id, legal_name, trading_name, kind, status, merchant_code, fee_bps, fee_fixed, settlement_delay_hours
-                FROM merchant WHERE status = :s ORDER BY created_at DESC LIMIT 200""").param("s", status)
+                SELECT id, legal_name, trading_name, kind, status, merchant_code, fee_bps, fee_fixed, settlement_delay_hours, restaurant_pilot, restaurant_pilot_first_shift_checked_at
+                FROM merchant WHERE status = :s AND (NOT :pilot OR restaurant_pilot)
+                ORDER BY created_at DESC, id LIMIT 200""").param("s", status).param("pilot", restaurantPilot)
                 .query((rs, i) -> new MerchantView(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3),
                         rs.getString(4), rs.getString(5), rs.getString(6), rs.getInt(7), rs.getLong(8),
-                        rs.getInt(9), "ops")).list();
+                        rs.getInt(9), "ops", rs.getBoolean(10), rs.getObject(11, OffsetDateTime.class))).list();
+    }
+
+    record PilotShiftCheck(@NotBlank @Size(max = 1000) String note) {}
+
+    @PostMapping("/ops/merchants/{id}/restaurant-pilot/first-shift")
+    @Transactional
+    public MerchantView recordPilotFirstShift(@PathVariable UUID id, @Valid @RequestBody PilotShiftCheck request) {
+        Actor actor = Actor.current();
+        actor.requireOnboarding();
+        var existing = db.sql("""
+                SELECT status FROM merchant WHERE id = :id AND restaurant_pilot FOR UPDATE
+                """).param("id", id).query(String.class).optional()
+                .orElseThrow(() -> ApiException.notFound("Restaurant pilot application not found"));
+        if (!"active".equals(existing)) {
+            throw ApiException.conflict("pilot_not_active", "Approve the restaurant before recording its first test shift");
+        }
+        int changed = db.sql("""
+                UPDATE merchant SET restaurant_pilot_first_shift_checked_at = now()
+                WHERE id = :id AND restaurant_pilot_first_shift_checked_at IS NULL
+                """).param("id", id).update();
+        if (changed == 1) {
+            audit.record(actor.subject(), "merchant.restaurant_pilot_first_shift_checked", "merchant:" + id,
+                    Map.of("note", request.note().trim()));
+        }
+        return view(id, "ops");
+    }
+
+    private com.elepay.common.OnboardingScreeningStatus screening;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setScreening(com.elepay.common.OnboardingScreeningStatus screening) {
+        this.screening = screening;
+    }
+
+    private com.elepay.identity.StaffRoleGrants staffGrants;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setStaffGrants(com.elepay.identity.StaffRoleGrants staffGrants) {
+        this.staffGrants = staffGrants;
+    }
+
+    /**
+     * The creator is the same person when the stored subject matches the caller's, ignoring case, or names the
+     * caller's own staff account by id or e-mail. One account signs in with either, so an exact string compare let
+     * the creator approve their own merchant from a second sign-in (audit 2026-12-20, G1).
+     */
+    private boolean createdByCaller(String createdBy, Actor actor) {
+        if (createdBy.trim().equalsIgnoreCase(actor.subject() == null ? "" : actor.subject().trim())) return true;
+        if (staffGrants == null) return false;
+        java.util.Set<UUID> creator = staffGrants.accountsFor(List.of(createdBy));
+        if (creator.isEmpty()) return false;
+        // Every identifier the caller presents (subject, uid, verified e-mail), so an ambiguous match fails closed.
+        java.util.Set<UUID> caller = staffGrants.accountsFor(
+                com.elepay.security.MakerCheckerService.currentActorIdentityTokens(actor.subject()));
+        return caller.stream().anyMatch(creator::contains);
     }
 
     @PostMapping("/ops/merchants/{id}/review")
@@ -260,10 +382,24 @@ class Merchants {
         actor.requireOnboarding();
         String createdBy = db.sql("SELECT created_by FROM merchant WHERE id = :id").param("id", id)
                 .query(String.class).optional().orElseThrow(() -> ApiException.notFound("Merchant not found"));
-        if (createdBy.equals(actor.subject())) {
+        if (createdByCaller(createdBy, actor)) {
             throw ApiException.forbidden("The person who created the merchant cannot review it");
         }
-        String currentStatus = db.sql("SELECT status FROM merchant WHERE id = :id").param("id", id).query(String.class).single();
+        // Locked, so two reviews at once cannot both see pending_review and skip the fee-change approval.
+        String currentStatus = db.sql("SELECT status FROM merchant WHERE id = :id FOR UPDATE").param("id", id)
+                .query(String.class).single();
+        // A flagged sanctions or PEP screening holds activation until compliance clears it (audit 2026-12-20, CMP-2).
+        if ("approve".equals(request.decision()) && screening != null && screening.blocksActivation("merchant", id)) {
+            throw ApiException.conflict("screening_hold",
+                    "This merchant's screening is flagged; compliance must clear it before it can be approved");
+        }
+        // First approval needs a submitted KYB file with every document accepted.
+        if (kyb != null && "pending_review".equals(currentStatus)) {
+            kyb.onReview(id, request.decision(), actor.subject());
+        } else if (kyb != null && "approve".equals(request.decision()) && !"active".equals(currentStatus)) {
+            // Suspending or rejecting first must not turn activation into a fee change that skips KYB.
+            kyb.requireApprovableForActivation(id);
+        }
         if (!"pending_review".equals(currentStatus)) {
             dualControl.hold("FEE_SCHEDULE_CHANGE", "merchant", id.toString(), id,
                     Map.of("decision", request.decision(), "feeBps", String.valueOf(request.feeBps()),
@@ -435,6 +571,30 @@ class Merchants {
 
     // ---- settlement destinations ----------------------------------------------------------
 
+    record DestinationNameRequest(@NotBlank @Pattern(regexp = "momo|bank") String type,
+                                  @NotBlank @Size(max = 34) String accountNumber,
+                                  @NotBlank @Size(max = 20) String network) {}
+
+    @PostMapping("/merchants/{id}/settlement-destinations/account-name-preview")
+    public com.elepay.rails.AccountNamePreview destinationNamePreview(
+            @PathVariable UUID id, @Valid @RequestBody DestinationNameRequest request,
+            jakarta.servlet.http.HttpServletResponse response) {
+        response.setHeader("Cache-Control", "no-store");
+        var actor = access.require(id, MANAGE).actor();
+        actor.requireUser();
+        String network = canonicalNetwork(request.type(), request.network());
+        if (!verifications.configured(request.type(), network)) return com.elepay.rails.AccountNamePreview.disabled();
+        String account = destinationAccount(request.type(), network, request.accountNumber());
+        if (access.find(id).filter(merchant -> "active".equals(merchant.status())).isEmpty()) {
+            return com.elepay.rails.AccountNamePreview.unconfirmed();
+        }
+        var result = verifications.verifyPreview(actor.subject(), request.type(), network, account);
+        String name = com.elepay.rails.AccountNamePreview.registeredName(result);
+        if (name == null) return com.elepay.rails.AccountNamePreview.unavailable();
+        if (!matchesApprovedPayoutName(id, name)) return com.elepay.rails.AccountNamePreview.unconfirmed();
+        return com.elepay.rails.AccountNamePreview.masked(name);
+    }
+
     @PostMapping("/merchants/{id}/settlement-destinations")
     @Transactional
     public Destination addDestination(@PathVariable UUID id, @Valid @RequestBody DestinationRequest request) {
@@ -443,23 +603,86 @@ class Merchants {
         return registerDestination(id, request, a.actor().subject());
     }
 
-    Destination registerDestination(UUID id, DestinationRequest request, String subject) {
-        String account = request.accountNumber();
-        if (request.type().equals("momo")) {
-            if (request.network() == null || !momoNetworks.contains(request.network())) throw ApiException.badRequest("invalid_network", "Choose a network from " + String.join(", ", momoNetworks));
-            account = References.msisdn(account);
-        } else if (!account.matches("[0-9]{6,34}")) {
+    /**
+     * Names a merchant payout destination may be registered to: the business's legal name, or the founding
+     * owner's own name (a business name is often different from its owner's). Only the founder counts
+     * (merchant.created_by: set once at application, never changed, and seen by ops at review), and only
+     * while still an owner. Owners can add owners, so accepting any owner would let a hijacked account add
+     * a new "owner" named after the attacker's wallet. Marketplace-managed sellers have no founding owner
+     * member, so they match on the legal name only.
+     */
+    java.util.List<String> approvedPayoutNames(UUID id) {
+        var row = db.sql("""
+                SELECT m.legal_name, m.created_by,
+                       EXISTS (SELECT 1 FROM merchant_member mm WHERE mm.merchant_id = m.id
+                               AND mm.subject = m.created_by AND mm.role = 'owner') AS founder_is_owner
+                FROM merchant m WHERE m.id = :id""").param("id", id)
+                .query((rs, n) -> new Object[]{rs.getString(1), rs.getString(2), rs.getBoolean(3)}).single();
+        var names = new java.util.ArrayList<String>();
+        names.add((String) row[0]);
+        if ((Boolean) row[2]) {
+            String founder = (String) row[1];
+            var signedUpAs = accountHolderNames.stream().map(n -> n.accountHolderName(founder))
+                    .flatMap(java.util.Optional::stream).filter(n -> !n.isBlank()).findFirst();
+            // A live Ghana Card check ties the registry's full name to the account (it contains every word of the
+            // sign-up name), so both are the owner's. Without one, the sign-up name counts only while operations
+            // have not made the ID check a requirement.
+            var idChecked = verifiedIdentityNames.stream().map(n -> n.verifiedIdentityName(founder))
+                    .flatMap(java.util.Optional::stream).filter(n -> !n.isBlank()).findFirst();
+            if (idChecked.isPresent()) {
+                names.add(idChecked.get());
+                signedUpAs.ifPresent(names::add);
+            } else if (!Boolean.parseBoolean(com.elepay.common.PlatformSettings.valueOf(settings,
+                    MerchantPayoutSettings.OWNER_NAME_REQUIRES_ID_CHECK))) {
+                signedUpAs.ifPresent(names::add);
+            }
+        }
+        return java.util.List.copyOf(names);
+    }
+
+    private boolean matchesApprovedPayoutName(UUID id, String providerName) {
+        return approvedPayoutNames(id).stream()
+                .anyMatch(name -> com.elepay.rails.AccountNamePreview.matchesLegalName(name, providerName));
+    }
+
+    /** Configured mobile money network codes are lower-case (elepay.momo.networks is parsed that way), so
+     * "Net-A" and "net-a" name the same network. Bank codes are left exactly as given. */
+    static String canonicalNetwork(String type, String network) {
+        return "momo".equals(type) && network != null ? network.strip().toLowerCase(java.util.Locale.ROOT) : network;
+    }
+
+    private String destinationAccount(String type, String network, String value) {
+        if ("momo".equals(type)) {
+            if (network == null || !momoNetworks.contains(network)) {
+                throw ApiException.badRequest("invalid_network", "Choose a network from " + String.join(", ", momoNetworks));
+            }
+            return References.msisdn(value);
+        }
+        if (!value.matches("[0-9]{6,34}")) {
             throw ApiException.badRequest("invalid_account", "Enter the full bank account number");
         }
-        var check = verifications.verify(request.type(), request.network(), account);
+        return value;
+    }
+
+    Destination registerDestination(UUID id, DestinationRequest request, String subject) {
+        String network = canonicalNetwork(request.type(), request.network());
+        String account = destinationAccount(request.type(), network, request.accountNumber());
+        var check = verifications.verify(request.type(), network, account);
         if (check.outcome() == com.elepay.rails.NameVerification.Outcome.NOT_FOUND) {
             throw ApiException.unprocessable("account_not_found", "The receiving network did not find this account");
         }
-        String legalName = db.sql("SELECT legal_name FROM merchant WHERE id = :id").param("id", id).query(String.class).single();
-        int nameScore = NameMatch.score(legalName, check.name());
+        var approvedNames = approvedPayoutNames(id);
+        // Similarity is a review signal only: a different beneficiary can share most of a name's tokens.
+        // When matching is required, only an exact full match with the business's legal name or the founding
+        // owner's name qualifies for automatic verification.
+        boolean exactName = approvedNames.stream()
+                .anyMatch(name -> com.elepay.rails.AccountNamePreview.matchesLegalName(name, check.name()));
+        int nameScore = exactName ? 100 : approvedNames.stream()
+                .mapToInt(name -> NameMatch.score(name, check.name())).max().orElse(0);
         boolean networkVerified = check.outcome() == com.elepay.rails.NameVerification.Outcome.VERIFIED;
-        boolean nameOk = !destinationNameMatchRequired || nameScore >= destinationNameMatchMinScore;
+        boolean nameOk = !destinationNameMatchRequired || (exactName && nameScore >= destinationNameMatchMinScore);
         boolean verified = networkVerified && nameOk;
+        String verifiedName = verified ? check.name() : null;
         UUID dest = UUID.randomUUID();
         // A client may only lengthen the hold. Zero or a shorter value cannot clear the server minimum.
         int requestedHours = request.coolingOffHours() == null ? destinationCoolingOffHours : request.coolingOffHours();
@@ -485,9 +708,9 @@ class Merchants {
                     oob_token_hash, oob_confirmed_at, oob_expires_at, name_match_score, updated_at)
                 VALUES (:id, 'merchant', :m, :type, :network, :account, :name, :by, :v, :vname, :vby,
                         :cooling, :oobStatus, :oobHash, :oobAt, :oobExp, :score, now())""")
-                .param("id", dest).param("m", id).param("type", request.type()).param("network", request.network())
+                .param("id", dest).param("m", id).param("type", request.type()).param("network", network)
                 .param("account", account).param("name", request.accountName()).param("by", subject)
-                .param("v", verified ? "verified" : "unverified").param("vname", check.name())
+                .param("v", verified ? "verified" : "unverified").param("vname", verifiedName)
                 .param("vby", verified ? "network:" + check.source() : null)
                 .param("cooling", coolingOffUntil)
                 .param("oobStatus", oobStatus)
@@ -497,15 +720,15 @@ class Merchants {
                 .param("score", nameScore)
                 .update();
         audit.record(subject, "merchant.destination_added", "merchant:" + id,
-                Map.of("destination", dest.toString(), "type", request.type(), "network", request.network(),
+                Map.of("destination", dest.toString(), "type", request.type(), "network", network,
                         "accountLast4", account.substring(account.length() - 4),
                         "coolingOffHours", String.valueOf(effectiveCoolingHours),
                         "nameMatchScore", String.valueOf(nameScore)));
         outbox.publish("merchant", id, "merchant.destination_added",
-                Map.of("destination", dest.toString(), "network", request.network(), "oob", oobStatus),
+                Map.of("destination", dest.toString(), "network", network, "oob", oobStatus),
                 java.util.List.of(id));
-        return new Destination(dest, request.type(), request.network(), account, request.accountName(), "active",
-                verified ? "verified" : "unverified", check.name(), coolingOffUntil, oobStatus);
+        return new Destination(dest, request.type(), network, account, request.accountName(), "active",
+                verified ? "verified" : "unverified", verifiedName, coolingOffUntil, oobStatus);
     }
 
     @PostMapping("/merchants/{id}/settlement-destinations/{destination}/confirm-oob")
@@ -655,7 +878,8 @@ class Merchants {
     public List<Destination> destinations(@PathVariable UUID id) {
         access.require(id, FINANCE_VIEW);
         return db.sql("""
-                SELECT id, type, network, account_number, account_name, status, verification, verified_name,
+                SELECT id, type, network, account_number, account_name, status, verification,
+                       CASE WHEN verification = 'verified' THEN verified_name END,
                        cooling_off_until, COALESCE(oob_verification_status, 'confirmed')
                 FROM settlement_destination
                 WHERE owner_type = 'merchant' AND owner_id = :m AND status = 'active' ORDER BY created_at""")
@@ -664,7 +888,11 @@ class Merchants {
                         rs.getString(8), rs.getObject(9, java.time.OffsetDateTime.class), rs.getString(10))).list();
     }
 
-    /** Operations verify a destination from documents when no network name enquiry is available. */
+    /**
+     * Operations verify a destination from documents when no network name enquiry is available. This checks who owns
+     * the account; it does not stand in for the owner's own confirmation code, which a destination added by someone
+     * other than the owner still needs before money can go to it.
+     */
     @PostMapping("/ops/merchants/{id}/settlement-destinations/{destination}/verify")
     @Transactional
     public Map<String, String> verifyDestination(@PathVariable UUID id, @PathVariable UUID destination) {
@@ -676,7 +904,6 @@ class Merchants {
         int updated = db.sql("""
                 UPDATE settlement_destination SET verification = 'verified', verified_by = :by,
                        verified_name = coalesce(verified_name, account_name),
-                       oob_verification_status = 'confirmed',
                        updated_at = now()
                 WHERE id = :d AND owner_type = 'merchant' AND owner_id = :m AND status = 'active'""")
                 .param("by", "ops:" + actor.subject()).param("d", destination).param("m", id).update();
@@ -724,9 +951,81 @@ class Merchants {
     private List<Seller> sellers(UUID marketplace) {
         return db.sql("""
                 SELECT m.id, m.trading_name, m.kind, s.status FROM marketplace_seller s JOIN merchant m ON m.id = s.seller_id
-                WHERE s.marketplace_id = :m ORDER BY m.trading_name""").param("m", marketplace)
+                WHERE s.marketplace_id = :m ORDER BY m.trading_name LIMIT 500""").param("m", marketplace)
                 .query((rs, i) -> new Seller(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3),
                         rs.getString(4))).list();
+    }
+
+    // ---- USSD single-SIM withdrawal binding ------------------------------------------------
+
+    record UssdBindingView(UUID merchantId, String ussdWithdrawalPhone, OffsetDateTime coolingOffUntil,
+                           boolean active, int coolingOffHours) {}
+
+    record UssdBindingRequest(@NotBlank @Size(max = 40) String phone) {}
+
+    private int effectiveUssdCoolingOffHours() {
+        return Math.max(destinationCoolingOffHours, 24);
+    }
+
+    @GetMapping("/merchants/{id}/ussd-binding")
+    public UssdBindingView ussdBinding(@PathVariable UUID id) {
+        access.require(id, FINANCE_VIEW);
+        return readUssdBinding(id);
+    }
+
+    @PutMapping("/merchants/{id}/ussd-binding")
+    @Transactional
+    public UssdBindingView updateUssdBinding(@PathVariable UUID id, @Valid @RequestBody UssdBindingRequest request) {
+        var a = access.require(id, MANAGE);
+        a.actor().requireUser();
+        if (!"owner".equals(a.role())) {
+            throw ApiException.forbidden("Only the merchant owner can change the bound USSD withdrawal SIM");
+        }
+        String normalized = References.msisdn(request.phone());
+        String previous = db.sql("SELECT ussd_withdrawal_phone FROM merchant WHERE id = :id FOR UPDATE")
+                .param("id", id)
+                .query(String.class)
+                .optional()
+                .orElseThrow(() -> ApiException.notFound("Merchant not found"));
+        if (normalized.equals(previous)) {
+            return readUssdBinding(id);
+        }
+        int coolingHours = effectiveUssdCoolingOffHours();
+        db.sql("""
+                UPDATE merchant
+                SET ussd_withdrawal_phone = :phone,
+                    ussd_withdrawal_phone_cooling_off_until = now() + make_interval(hours => :hours)
+                WHERE id = :id""")
+                .param("phone", normalized)
+                .param("hours", coolingHours)
+                .param("id", id)
+                .update();
+        audit.record(a.actor().subject(), "merchant.ussd_withdrawal_phone_changed", "merchant:" + id, Map.of(
+                "previousLast4", last4(previous),
+                "newLast4", last4(normalized),
+                "coolingOffHours", String.valueOf(coolingHours)));
+        return readUssdBinding(id);
+    }
+
+    private UssdBindingView readUssdBinding(UUID id) {
+        int coolingHours = effectiveUssdCoolingOffHours();
+        return db.sql("""
+                SELECT ussd_withdrawal_phone, ussd_withdrawal_phone_cooling_off_until
+                FROM merchant WHERE id = :id""")
+                .param("id", id)
+                .query((rs, i) -> {
+                    String phone = rs.getString(1);
+                    OffsetDateTime coolingOffUntil = rs.getObject(2, OffsetDateTime.class);
+                    boolean active = coolingOffUntil == null || !coolingOffUntil.isAfter(OffsetDateTime.now());
+                    return new UssdBindingView(id, phone, coolingOffUntil, active, coolingHours);
+                })
+                .optional()
+                .orElseThrow(() -> ApiException.notFound("Merchant not found"));
+    }
+
+    private static String last4(String value) {
+        if (value == null || value.length() <= 4) return value == null ? "" : value;
+        return value.substring(value.length() - 4);
     }
 
     // ---- balances, keys, webhooks ---------------------------------------------------------
@@ -744,6 +1043,10 @@ class Merchants {
     public ApiKeys.Created createKey(@PathVariable UUID id, @Valid @RequestBody KeyRequest request) {
         var a = access.require(id, MANAGE);
         a.actor().requireUser();
+        var merchant = access.find(id).orElseThrow(() -> ApiException.notFound("Merchant not found"));
+        if (!"active".equals(merchant.status())) {
+            throw ApiException.conflict("merchant_not_active", "The merchant account must be approved and active before creating API keys");
+        }
         var created = apiKeys.create(id, request.label(), request.scopes(), request.keyType(),
                 request.allowedIps(), a.actor().subject());
         audit.record(a.actor().subject(), "merchant.api_key_created", "merchant:" + id,
@@ -766,10 +1069,20 @@ class Merchants {
         return Map.of("status", "revoked");
     }
 
+    private boolean allowHttpWebhooks;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setAllowHttpWebhooks(@org.springframework.beans.factory.annotation.Value("${elepay.outbound.allow-http:false}") boolean allowHttpWebhooks) {
+        this.allowHttpWebhooks = allowHttpWebhooks;
+    }
+
     @PostMapping("/merchants/{id}/webhooks")
     public Webhooks.Endpoint addWebhook(@PathVariable UUID id, @Valid @RequestBody WebhookRequest request) {
         var a = access.require(id, MANAGE);
         a.actor().requireUser();
+        if (!allowHttpWebhooks && (request.url() == null || !request.url().matches("^https://.+"))) {
+            throw ApiException.badRequest("invalid_url", "Live webhook URLs must start with https://");
+        }
         var endpoint = webhooks.register(id, request.url());
         audit.record(a.actor().subject(), "merchant.webhook_added", "merchant:" + id, Map.of("url", request.url()));
         return endpoint;

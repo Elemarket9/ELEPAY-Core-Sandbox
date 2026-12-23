@@ -4,7 +4,8 @@ import { formatMoney, parseMoney } from "../money";
 import type { PosCartLine } from "./posHelpers";
 import { deviceSales, newOfflineSale, persistOfflineSale, sendOfflineSales, type OfflineSale } from "./offlineSales";
 
-const RETRY_MS = 30_000;
+import { config } from "../config";
+const RETRY_MS = config.offlineSalesRetryMs;
 
 /** Lets a till finish a cash sale without a connection, and sends saved sales once it is back. */
 export function OfflineSalesPanel({ merchantId, sale, onSaved, onConnected }: {

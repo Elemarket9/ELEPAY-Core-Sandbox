@@ -70,61 +70,178 @@ const DEV_TABS = ["API Keys", "Checkout Return", "Webhooks", "Delivery Logs & Re
 
 export function DeveloperPortal() {
   const [merchants, setMerchants] = useState<MerchantView[]>([]);
+  const [loading, setLoading] = useState(true);
   const [currentMerchantId, setCurrentMerchantId] = useState<string | null>(null);
   const [tab, setTab] = useState<(typeof DEV_TABS)[number]>(() => sandboxView(DEV_TABS, "API Keys"));
   const [error, setError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError(null);
     api<MerchantView[]>("/v1/merchants")
-      .then((m) => {
-        setMerchants(m);
-        if (m.length > 0) setCurrentMerchantId(m[0].id);
+      .then((rows) => {
+        if (!active) return;
+        const eligible = rows.filter((m) => m.role === "owner" || m.role === "admin");
+        setMerchants(eligible);
+        setCurrentMerchantId((prev) => eligible.some((m) => m.id === prev) ? prev : eligible[0]?.id ?? null);
       })
-      .catch((e) => setError(String(e.message ?? e)));
-  }, []);
+      .catch((e) => {
+        if (active) setError(String(e.message ?? e));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
+  }, [reloadKey]);
 
   const merchant = merchants.find((m) => m.id === currentMerchantId);
 
   return (
-    <main>
-      <div className="flex-between">
-        <div>
-          <h1>Developer Platform</h1>
-          <p className="muted">API keys, webhooks, interactive explorer, SDK code snippets & WooCommerce gateway.</p>
+    <main className="workspace-main">
+      {error && (
+        <p className="notice error" role="alert">
+          Could not load merchant accounts. {error}{" "}
+          <button type="button" className="secondary small" onClick={() => setReloadKey((n) => n + 1)}>Retry</button>
+        </p>
+      )}
+      {loading && !error && (
+        <div className="panel" style={{ maxWidth: "480px", margin: "2rem auto", textAlign: "center" }}>
+          <p className="muted" role="status" style={{ margin: 0 }}>Loading developer workspace…</p>
         </div>
-        {merchants.length > 1 && (
-          <select value={currentMerchantId ?? ""} onChange={(e) => setCurrentMerchantId(e.target.value)}>
-            {merchants.map((m) => (
-              <option key={m.id} value={m.id}>{m.tradingName} ({m.merchantCode})</option>
-            ))}
-          </select>
-        )}
-      </div>
+      )}
+      {!loading && !error && !merchant && (
+        <div className="panel" style={{ maxWidth: "560px", margin: "2rem auto" }}>
+          <span className="tag info" style={{ marginBottom: "0.4rem" }}>Developer Platform</span>
+          <h1 style={{ marginBottom: "0.25rem" }}>No merchant account available</h1>
+          <p className="muted">
+            API keys and webhooks require a merchant owner or admin membership.{" "}
+            <a href="/merchant">Open Merchant Portal</a> to register or select a business.
+          </p>
+        </div>
+      )}
+      {merchant && (
+        <div className="workspace-shell">
+          <aside className="workspace-sidebar" aria-label="Developer navigation">
+            <div className="sidebar-context">
+              <div className="sidebar-context-title">Developer Platform</div>
+              <div className="sidebar-context-meta">
+                <span className="tag info">API &amp; Webhooks</span>
+                <span className="mono" style={{ fontSize: "0.75rem" }}>{merchant.merchantCode}</span>
+              </div>
+              <div className="small muted" style={{ marginTop: "0.35rem" }}>{merchant.tradingName}</div>
+              {merchants.length > 1 && (
+                <select
+                  aria-label="Select merchant"
+                  value={currentMerchantId ?? ""}
+                  onChange={(e) => setCurrentMerchantId(e.target.value)}
+                  style={{ marginTop: "0.65rem", padding: "0.42rem 0.6rem", fontSize: "0.82rem" }}
+                >
+                  {merchants.map((m) => (
+                    <option key={m.id} value={m.id}>{m.tradingName} ({m.merchantCode})</option>
+                  ))}
+                </select>
+              )}
+            </div>
+            <div className="sidebar-group">
+              <div className="sidebar-group-label">Integration Tools</div>
+              <nav className="sidebar-nav">
+                {DEV_TABS.map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    className={`sidebar-btn${t === tab ? " active" : ""}`}
+                    aria-pressed={t === tab}
+                    onClick={() => setTab(t)}
+                  >
+                    <span>{t}</span>
+                  </button>
+                ))}
+              </nav>
+            </div>
+          </aside>
 
-      {error && <p className="error">{error}</p>}
+          <section className="workspace-content">
+            <div className="page-header">
+              <div>
+                <h1 style={{ marginBottom: "0.15rem" }}>{tab}</h1>
+                <p className="page-header-subtitle">
+                  {merchant.tradingName} · Code <span className="mono">{merchant.merchantCode}</span> · Role: <strong>{merchant.role}</strong>
+                </p>
+              </div>
+            </div>
 
-      {merchant ? (
-        <>
-          <nav className="tabs">
-            {DEV_TABS.map((t) => (
-              <button key={t} className={t === tab ? "active" : ""} onClick={() => setTab(t)}>
-                {t}
-              </button>
-            ))}
-          </nav>
+            <DeveloperReadinessBanner key={`ready:${merchant.id}`} merchant={merchant} onSelectTab={setTab} />
 
-          {tab === "API Keys" && <ApiKeysView merchantId={merchant.id} />}
-          {tab === "Checkout Return" && <CheckoutReturnView key={merchant.id} merchantId={merchant.id} />}
-          {tab === "Webhooks" && <WebhooksView merchantId={merchant.id} />}
-          {tab === "Delivery Logs & Replay" && <DeliveryLogsView merchantId={merchant.id} />}
-          {tab === "API Explorer" && <ApiExplorerView key={merchant.id} merchantId={merchant.id} />}
-          {tab === "SDK Snippets" && <SdkSnippetsView />}
-          {tab === "WooCommerce Plugin" && <WooCommerceView merchantId={merchant.id} />}
-        </>
-      ) : (
-        <p className="muted">No merchant accounts found. Please register or select an active merchant account.</p>
+            {tab === "API Keys" && <ApiKeysView key={merchant.id} merchantId={merchant.id} merchantStatus={merchant.status} />}
+            {tab === "Checkout Return" && <CheckoutReturnView key={merchant.id} merchantId={merchant.id} />}
+            {tab === "Webhooks" && <WebhooksView key={merchant.id} merchantId={merchant.id} />}
+            {tab === "Delivery Logs & Replay" && <DeliveryLogsView key={merchant.id} merchantId={merchant.id} />}
+            {tab === "API Explorer" && <ApiExplorerView key={merchant.id} merchantId={merchant.id} />}
+            {tab === "SDK Snippets" && <SdkSnippetsView />}
+            {tab === "WooCommerce Plugin" && <WooCommerceView key={merchant.id} merchantId={merchant.id} />}
+          </section>
+        </div>
       )}
     </main>
+  );
+}
+
+function DeveloperReadinessBanner({ merchant, onSelectTab }: {
+  merchant: MerchantView;
+  onSelectTab: (tab: (typeof DEV_TABS)[number]) => void;
+}) {
+  const id = encodeURIComponent(merchant.id);
+  const keys = useApiQuery<ApiKey[]>(`/v1/developer/merchants/${id}/keys`);
+  const hooks = useApiQuery<WebhookEndpoint[]>(`/v1/developer/merchants/${id}/webhooks`);
+  const ret = useApiQuery<StoreReturnSettings>(`/v1/merchants/${id}/checkout-return`);
+
+  const activeKeys = keys.data?.filter((k) => keyState(k).kind === "active").length ?? 0;
+  const activeHooks = hooks.data?.filter((h) => h.active).length ?? 0;
+  const returnVerified = Boolean(ret.data?.verifiedAt);
+  const kybApproved = merchant.status === "active";
+
+  const statusTone = kybApproved ? "ok" : merchant.status === "pending_review" ? "warn" : "error";
+  const statusHeadline = kybApproved
+    ? "Live API approved"
+    : merchant.status === "pending_review"
+      ? config.testKeysEnabled
+        ? "Pending KYB verification — live API keys require approval (test keys available now)"
+        : "Pending KYB verification — live API keys and payments require approval"
+      : `Account status: ${merchant.status} — live API keys and payments are paused`;
+
+  return (
+    <section className="panel" aria-label="API integration readiness" style={{ marginBottom: "1rem" }}>
+      <div className="flex-between" style={{ flexWrap: "wrap", gap: "0.5rem", marginBottom: "0.65rem" }}>
+        <div>
+          <strong style={{ fontSize: "0.95rem" }}>Integration Readiness</strong>
+          <div className={`small ${statusTone === "ok" ? "" : "muted"}`} style={{ marginTop: "0.15rem" }}>
+            <span className={`tag ${statusTone === "ok" ? "active" : statusTone === "warn" ? "pending" : "failed"}`} style={{ marginRight: "0.45rem" }}>
+              {merchant.status.replace(/_/g, " ")}
+            </span>
+            {statusHeadline}
+          </div>
+        </div>
+        {!kybApproved && merchant.status === "pending_review" && (
+          <a href="/merchant" className="code-chip" style={{ textDecoration: "none" }}>Complete KYB in Merchant Portal</a>
+        )}
+      </div>
+      <div className="flex-row" style={{ flexWrap: "wrap", gap: "0.5rem" }}>
+        <button type="button" className="secondary small" onClick={() => onSelectTab("API Keys")}>
+          {activeKeys > 0 ? "✓" : "○"} API Keys ({keys.loading ? "…" : activeKeys > 0 ? `${activeKeys} active` : "none"})
+        </button>
+        <button type="button" className="secondary small" onClick={() => onSelectTab("Webhooks")}>
+          {activeHooks > 0 ? "✓" : "○"} Webhooks ({hooks.loading ? "…" : activeHooks > 0 ? `${activeHooks} active` : "none"})
+        </button>
+        <button type="button" className="secondary small" onClick={() => onSelectTab("Checkout Return")}>
+          {returnVerified ? "✓" : "○"} Return domain ({ret.loading ? "…" : returnVerified ? "verified" : "optional"})
+        </button>
+        <button type="button" className="secondary small" onClick={() => onSelectTab("API Explorer")}>
+          Test checkout →
+        </button>
+      </div>
+    </section>
   );
 }
 
@@ -140,22 +257,30 @@ interface StoreReturnSettings {
 }
 
 function CheckoutReturnView({ merchantId }: { merchantId: string }) {
-  const path = `/v1/merchants/${merchantId}/checkout-return`;
+  const path = `/v1/merchants/${encodeURIComponent(merchantId)}/checkout-return`;
   const [settings, setSettings] = useState<StoreReturnSettings | null>(null);
+  const [loading, setLoading] = useState(true);
   const [host, setHost] = useState("");
   const [template, setTemplate] = useState("/order/{orderReference}");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [reloadKey, setReloadKey] = useState(0);
   useEffect(() => {
     let current = true;
+    setLoading(true);
+    setError("");
     api<StoreReturnSettings>(path).then(value => {
       if (!current) return;
       setSettings(value);
       setHost(value.host ?? "");
       setTemplate(value.pathTemplate ?? "/order/{orderReference}");
-    }).catch(e => { if (current) setError(e instanceof Error ? e.message : String(e)); });
+    }).catch(e => {
+      if (current) setError(e instanceof Error ? e.message : String(e));
+    }).finally(() => {
+      if (current) setLoading(false);
+    });
     return () => { current = false; };
-  }, [path]);
+  }, [path, reloadKey]);
   async function update(method: "PUT" | "POST" | "DELETE") {
     setBusy(true);
     setError("");
@@ -184,7 +309,13 @@ function CheckoutReturnView({ merchantId }: { merchantId: string }) {
     <p>Use your store’s HTTPS domain. If a checkout has order reference <code>1042</code>, a path of
       <code> /order/{"{orderReference}"}</code> returns the buyer to <code>/order/1042</code>.</p>
     <p className="small muted">Use the order API or a verified webhook to show payment status. A return is not proof of payment.</p>
-    {error && <p className="error" role="alert">{error}</p>}
+    {loading && <p className="muted" role="status">Loading checkout return settings…</p>}
+    {error && (
+      <p className="notice error" role="alert">
+        {error}{" "}
+        {!settings && <button type="button" className="secondary small" onClick={() => setReloadKey((n) => n + 1)}>Retry</button>}
+      </p>
+    )}
     {settings && <>
       <form onSubmit={event => { event.preventDefault(); void update("PUT"); }}>
         <label>Store hostname <input required value={host} maxLength={253} placeholder="Your store hostname"
@@ -206,30 +337,38 @@ function CheckoutReturnView({ merchantId }: { merchantId: string }) {
   </section>;
 }
 
-function ApiKeysView({ merchantId }: { merchantId: string }) {
+function ApiKeysView({ merchantId, merchantStatus }: { merchantId: string; merchantStatus: string }) {
+  const isActive = merchantStatus === "active";
   const [keys, setKeys] = useState<ApiKey[]>([]);
+  const [loading, setLoading] = useState(true);
   const [envFilter, setEnvFilter] = useState<string>("all");
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [copyStatus, setCopyStatus] = useState<string | null>(null);
   const [showModal, setShowModal] = useState(false);
   const [newKeyBundle, setNewKeyBundle] = useState<{ apiKey: string; signingSecret?: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
 
   // Form state
   const [label, setLabel] = useState("");
-  const [env, setEnv] = useState<"live" | "test">("live");
+  const [env, setEnv] = useState<"live" | "test">(isActive || !config.testKeysEnabled ? "live" : "test");
   const [scopes, setScopes] = useState<string[]>(["view", "collect", "refund"]);
   const [keyType, setKeyType] = useState<"publishable" | "secret" | "payout">("secret");
   const [allowedIps, setAllowedIps] = useState("");
 
-  const load = () => {
-    const q = envFilter === "all" ? "" : `?environment=${envFilter}`;
-    api<ApiKey[]>(`/v1/developer/merchants/${merchantId}/keys${q}`)
-      .then((res) => { setKeys(res); setError(null); })
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
-  };
+  const load = () => setReloadKey((n) => n + 1);
 
-  useEffect(() => { load(); }, [merchantId, envFilter]);
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    const q = envFilter === "all" ? "" : `?environment=${encodeURIComponent(envFilter)}`;
+    api<ApiKey[]>(`/v1/developer/merchants/${encodeURIComponent(merchantId)}/keys${q}`)
+      .then((res) => { if (active) { setKeys(res); setError(null); } })
+      .catch((e) => { if (active) setError(e instanceof Error ? e.message : String(e)); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [merchantId, envFilter, reloadKey]);
 
   async function createKey() {
     if (busy) return;
@@ -310,8 +449,14 @@ function ApiKeysView({ merchantId }: { merchantId: string }) {
         <button onClick={() => setShowModal(true)}>+ Generate New API Key</button>
       </div>
 
-      {error && <p className="error">{error}</p>}
-      {msg && <p className="notice ok">{msg}</p>}
+      {error && !showModal && (
+        <p className="notice error" role="alert">
+          {error}{" "}
+          <button type="button" className="secondary small" onClick={load}>Retry</button>
+        </p>
+      )}
+      {msg && <p className="notice ok" role="status">{msg}</p>}
+      {loading && <p className="muted" role="status">Loading API keys…</p>}
 
       {newKeyBundle && (
         <div className="notice warn">
@@ -331,11 +476,12 @@ function ApiKeysView({ merchantId }: { merchantId: string }) {
             )}
           </div>
           <p className="small">Copy these credentials now. They are stored protected and will never be displayed again!</p>
-          <button className="small" onClick={() => void navigator.clipboard.writeText(newKeyBundle.apiKey)}>Copy API Key</button>
+          <button type="button" className="small" onClick={() => void navigator.clipboard.writeText(newKeyBundle.apiKey).then(() => setCopyStatus("API key copied.")).catch(() => setCopyStatus("Clipboard unavailable. Copy the key manually."))}>Copy API Key</button>
           {newKeyBundle.signingSecret && (
-            <button className="small" onClick={() => void navigator.clipboard.writeText(newKeyBundle.signingSecret!)}>Copy Signing Secret</button>
+            <button type="button" className="small" onClick={() => void navigator.clipboard.writeText(newKeyBundle.signingSecret!).then(() => setCopyStatus("Signing secret copied.")).catch(() => setCopyStatus("Clipboard unavailable. Copy the signing secret manually."))}>Copy Signing Secret</button>
           )}
-          <button className="small secondary" onClick={() => setNewKeyBundle(null)}>Dismiss</button>
+          <button type="button" className="small secondary" onClick={() => { setCopyStatus(null); setNewKeyBundle(null); }}>Dismiss</button>
+          {copyStatus && <p className="small" role="status" style={{ margin: "0.35rem 0 0" }}>{copyStatus}</p>}
         </div>
       )}
 
@@ -369,19 +515,19 @@ function ApiKeysView({ merchantId }: { merchantId: string }) {
               <td>
                 {(keyState(k).kind === "active" || keyState(k).kind === "expiring") && (
                   <>
-                    {keyState(k).kind === "active" && (
+                    {keyState(k).kind === "active" && (k.environment !== "live" || isActive) && (
                       <>
-                        <button className="small secondary" disabled={busy} onClick={() => void rotate(k.id, 24)}>Rotate</button>
-                        <button className="small secondary" disabled={busy} onClick={() => void rotate(k.id, 0)}>Replace now</button>
+                        <button type="button" className="small secondary" disabled={busy} onClick={() => void rotate(k.id, 24)}>Rotate</button>
+                        <button type="button" className="small secondary" disabled={busy} onClick={() => void rotate(k.id, 0)}>Replace now</button>
                       </>
                     )}
-                    <button className="small secondary" disabled={busy} style={{ color: "#a12a1f" }} onClick={() => void revoke(k.id)}>Revoke</button>
+                    <button type="button" className="small secondary" disabled={busy} style={{ color: "#a12a1f" }} onClick={() => void revoke(k.id)}>Revoke</button>
                   </>
                 )}
               </td>
             </tr>
           ))}
-          {keys.length === 0 && (
+          {!loading && !error && keys.length === 0 && (
             <tr><td colSpan={7} className="muted">No API keys found. Click "+ Generate New API Key" to create one.</td></tr>
           )}
         </tbody>
@@ -391,9 +537,18 @@ function ApiKeysView({ merchantId }: { merchantId: string }) {
         <div className="modal-backdrop">
           <div className="modal-content">
             <h3>Generate API Key</h3>
+            {error && <p className="notice error" role="alert">{error}</p>}
+            {!isActive && (
+              <p className="notice warn small" role="status">
+                Live API keys require an active, KYB-verified merchant account.
+                {config.testKeysEnabled ? " You can create test keys now while verification is pending." : ""}
+              </p>
+            )}
             <label>Environment
               <select value={env} onChange={(e) => setEnv(e.target.value as "live" | "test")}>
-                <option value="live">Live (Production transactions)</option>
+                <option value="live" disabled={!isActive}>
+                  {isActive ? "Live (Production transactions)" : "Live (requires active verified account)"}
+                </option>
                 {config.testKeysEnabled && <option value="test">Test (no real money)</option>}
               </select>
             </label>
@@ -429,8 +584,8 @@ function ApiKeysView({ merchantId }: { merchantId: string }) {
               ))}
             </fieldset>
             <div style={{ marginTop: "1rem" }}>
-              <button disabled={busy} onClick={() => void createKey()}>{busy ? "Generating…" : "Generate Key"}</button>
-              <button className="secondary" disabled={busy} onClick={() => setShowModal(false)}>Cancel</button>
+              <button type="button" disabled={busy || (env === "live" && !isActive)} onClick={() => void createKey()}>{busy ? "Generating…" : "Generate Key"}</button>
+              <button type="button" className="secondary" disabled={busy} onClick={() => setShowModal(false)}>Cancel</button>
             </div>
           </div>
         </div>
@@ -473,6 +628,7 @@ export function validateWebhookInput(url: string, selectedEvents: string[]): str
 
 function WebhooksView({ merchantId }: { merchantId: string }) {
   const [endpoints, setEndpoints] = useState<WebhookEndpoint[]>([]);
+  const [loading, setLoading] = useState(true);
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
@@ -481,14 +637,19 @@ function WebhooksView({ merchantId }: { merchantId: string }) {
   const [desc, setDesc] = useState("");
   const [selectedEvents, setSelectedEvents] = useState<string[]>(["*"]);
   const [busy, setBusy] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
 
-  const load = () => {
-    api<WebhookEndpoint[]>(`/v1/developer/merchants/${merchantId}/webhooks`)
-      .then((res) => { setEndpoints(res); setError(null); })
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
-  };
+  const load = () => setReloadKey((n) => n + 1);
 
-  useEffect(() => { load(); }, [merchantId]);
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    api<WebhookEndpoint[]>(`/v1/developer/merchants/${encodeURIComponent(merchantId)}/webhooks`)
+      .then((res) => { if (active) { setEndpoints(res); setError(null); } })
+      .catch((e) => { if (active) setError(e instanceof Error ? e.message : String(e)); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [merchantId, reloadKey]);
 
   async function register(e: React.FormEvent) {
     e.preventDefault();
@@ -502,7 +663,7 @@ function WebhooksView({ merchantId }: { merchantId: string }) {
     }
     setBusy(true);
     try {
-      const created = await api<{ secret?: string }>(`/v1/developer/merchants/${merchantId}/webhooks`, {
+      const created = await api<{ secret?: string }>(`/v1/developer/merchants/${encodeURIComponent(merchantId)}/webhooks`, {
         body: { url: url.trim(), environment: env, description: desc, eventTypes: selectedEvents },
       });
       setMsg(created.secret
@@ -525,7 +686,7 @@ function WebhooksView({ merchantId }: { merchantId: string }) {
     setBusy(true);
     try {
       const res = await api<{ success: boolean; statusCode: number; durationMs: number }>(
-        `/v1/developer/merchants/${merchantId}/webhooks/${id}/ping`,
+        `/v1/developer/merchants/${encodeURIComponent(merchantId)}/webhooks/${encodeURIComponent(id)}/ping`,
         { method: "POST" }
       );
       setMsg(`Ping test completed: HTTP ${res.statusCode} in ${res.durationMs}ms (${res.success ? "Success" : "Failed"})`);
@@ -544,7 +705,7 @@ function WebhooksView({ merchantId }: { merchantId: string }) {
     setMsg(null);
     setBusy(true);
     try {
-      const res = await api<{ secret: string }>(`/v1/developer/merchants/${merchantId}/webhooks/${id}/secret/rotate`, { method: "POST" });
+      const res = await api<{ secret: string }>(`/v1/developer/merchants/${encodeURIComponent(merchantId)}/webhooks/${encodeURIComponent(id)}/secret/rotate`, { method: "POST" });
       setMsg(`New secret generated: ${res.secret}`);
       load();
     } catch (e) {
@@ -558,11 +719,17 @@ function WebhooksView({ merchantId }: { merchantId: string }) {
     <div>
       <div className="flex-between">
         <p className="muted">ELEPAY sends signed JSON payloads to your endpoints with the <code className="mono">Elepay-Signature</code> HMAC header.</p>
-        <button onClick={() => { setError(null); setShowAdd(true); }}>+ Register Webhook Endpoint</button>
+        <button type="button" onClick={() => { setError(null); setShowAdd(true); }}>+ Register Webhook Endpoint</button>
       </div>
 
-      {error && <p className="notice error" role="alert">{error}</p>}
-      {msg && <p className="notice ok">{msg}</p>}
+      {error && !showAdd && (
+        <p className="notice error" role="alert">
+          {error}{" "}
+          <button type="button" className="secondary small" onClick={load}>Retry</button>
+        </p>
+      )}
+      {msg && <p className="notice ok" role="status">{msg}</p>}
+      {loading && <p className="muted" role="status">Loading webhook endpoints…</p>}
 
       <table className="grid" style={{ marginTop: "1rem" }}>
         <thead>
@@ -586,18 +753,18 @@ function WebhooksView({ merchantId }: { merchantId: string }) {
               <td className="small">{ep.eventTypes.join(", ")}</td>
               <td>
                 <div className="mono small">{ep.secret ?? "Configured"}</div>
-                <button className="small secondary" disabled={busy} onClick={() => void rotateSecret(ep.id)}>Rotate</button>
+                <button type="button" className="small secondary" disabled={busy} onClick={() => void rotateSecret(ep.id)}>Rotate</button>
               </td>
               <td>
                 {ep.active ? <span className="tag active">Active</span> : <span className="tag warn">Disabled</span>}
                 {ep.failureCount > 0 && <span className="tag failed" style={{ marginLeft: ".25rem" }}>{ep.failureCount} fails</span>}
               </td>
               <td>
-                <button className="small" disabled={busy} onClick={() => void ping(ep.id)}>Test Ping</button>
+                <button type="button" className="small" disabled={busy} onClick={() => void ping(ep.id)}>Test Ping</button>
               </td>
             </tr>
           ))}
-          {endpoints.length === 0 && (
+          {!loading && !error && endpoints.length === 0 && (
             <tr><td colSpan={6} className="muted">No webhook endpoints registered. Click "+ Register Webhook Endpoint" to add one.</td></tr>
           )}
         </tbody>
@@ -652,36 +819,34 @@ function WebhooksView({ merchantId }: { merchantId: string }) {
 // -------------------------------------------------------------------------------------------------
 // 3. Webhook Delivery Logs & Manual Retry Replay
 // -------------------------------------------------------------------------------------------------
-function DeliveryLogsView({ merchantId }: { merchantId: string }) {
-  const [logs, setLogs] = useState<WebhookLog[]>([]);
+export function DeliveryLogsView({ merchantId }: { merchantId: string }) {
   const [statusFilter, setStatusFilter] = useState("all");
-  const [inspectLog, setInspectLog] = useState<WebhookLog | null>(null);
+  const path = `/v1/developer/merchants/${encodeURIComponent(merchantId)}/webhooks/deliveries`;
+  const query = useApiQuery<WebhookLog[]>(statusFilter === "all" ? path : `${path}?status=${encodeURIComponent(statusFilter)}`);
+  const logs = query.data ?? [];
+  const [inspectId, setInspectId] = useState<string | null>(null);
+  const inspectLog = logs.find((log) => log.id === inspectId);
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const load = () => {
-    const q = statusFilter === "all" ? "" : `?status=${statusFilter}`;
-    api<WebhookLog[]>(`/v1/developer/merchants/${merchantId}/webhooks/deliveries${q}`)
-      .then((res) => { setLogs(res); setError(null); })
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
-  };
-
-  useEffect(() => { load(); }, [merchantId, statusFilter]);
+  function refreshLogs() {
+    setInspectId(null);
+    query.reload();
+  }
 
   async function replay(id: string) {
-    if (busy) return;
+    if (busy || !logs.some((log) => log.id === id)) return;
     setError(null);
     setMsg(null);
     setBusy(true);
     try {
       const res = await api<{ success: boolean; statusCode: number; durationMs: number }>(
-        `/v1/developer/merchants/${merchantId}/webhooks/deliveries/${id}/replay`,
+        `${path}/${encodeURIComponent(id)}/replay`,
         { method: "POST" }
       );
       setMsg(`Manual retry executed: Status HTTP ${res.statusCode} (${res.success ? "DELIVERED" : "FAILED"}) in ${res.durationMs}ms`);
-      load();
-      if (inspectLog && inspectLog.id === id) setInspectLog(null);
+      refreshLogs();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -695,7 +860,12 @@ function DeliveryLogsView({ merchantId }: { merchantId: string }) {
         <div className="flex-row">
           <label className="choice">
             Status:
-            <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} style={{ width: "auto", display: "inline" }}>
+            <select value={statusFilter} disabled={busy} onChange={(e) => {
+              setInspectId(null);
+              setError(null);
+              setMsg(null);
+              setStatusFilter(e.target.value);
+            }} style={{ width: "auto", display: "inline" }}>
               <option value="all">All Deliveries</option>
               <option value="DELIVERED">Delivered (2xx)</option>
               <option value="FAILED">Failed</option>
@@ -703,11 +873,13 @@ function DeliveryLogsView({ merchantId }: { merchantId: string }) {
             </select>
           </label>
         </div>
-        <button className="small secondary" onClick={() => load()}>Refresh Logs</button>
+        <button type="button" className="small secondary" disabled={busy || query.loading} onClick={refreshLogs}>Refresh Logs</button>
       </div>
 
-      {error && <p className="error">{error}</p>}
+      {error && <p className="notice error" role="alert">{error}</p>}
       {msg && <p className="notice ok">{msg}</p>}
+      {query.error && <p className="notice error" role="alert">Delivery logs unavailable: {query.error}</p>}
+      {query.loading && <p className="muted" role="status">Loading delivery logs…</p>}
 
       <table className="grid" style={{ marginTop: "1rem" }}>
         <thead>
@@ -738,13 +910,15 @@ function DeliveryLogsView({ merchantId }: { merchantId: string }) {
                 {l.isManualRetry && <span className="tag info" style={{ marginLeft: ".25rem" }}>Retry</span>}
               </td>
               <td>
-                <button className="small secondary" onClick={() => setInspectLog(l)}>Inspect</button>
+                <button className="small secondary" onClick={() => setInspectId(l.id)}>Inspect</button>
                 <button className="small" disabled={busy} onClick={() => void replay(l.id)}>Replay</button>
               </td>
             </tr>
           ))}
-          {logs.length === 0 && (
-            <tr><td colSpan={7} className="muted">No delivery logs recorded yet. Send a test ping to generate one.</td></tr>
+          {query.data?.length === 0 && (
+            <tr><td colSpan={7} className="muted">{statusFilter === "all"
+              ? "No delivery logs recorded yet. Send a test ping to generate one."
+              : "No delivery logs match this status."}</td></tr>
           )}
         </tbody>
       </table>
@@ -754,7 +928,7 @@ function DeliveryLogsView({ merchantId }: { merchantId: string }) {
           <div className="modal-content" style={{ maxWidth: "800px" }}>
             <div className="flex-between">
               <h3>Delivery Inspection ({inspectLog.eventType})</h3>
-              <button className="small secondary" onClick={() => setInspectLog(null)}>✕ Close</button>
+              <button className="small secondary" onClick={() => setInspectId(null)}>✕ Close</button>
             </div>
             <p><strong>Endpoint URL:</strong> <code className="mono">{inspectLog.requestUrl}</code></p>
             <p><strong>Status:</strong> <span className={`tag ${inspectLog.status === "DELIVERED" ? "active" : "failed"}`}>{inspectLog.status}</span> (HTTP {inspectLog.responseCode ?? "ERR"}) in {inspectLog.durationMs}ms</p>
@@ -770,7 +944,7 @@ function DeliveryLogsView({ merchantId }: { merchantId: string }) {
 
             <div style={{ marginTop: "1rem" }}>
               <button disabled={busy} onClick={() => void replay(inspectLog.id)}>{busy ? "Replaying…" : "Replay Delivery Now"}</button>
-              <button className="secondary" disabled={busy} onClick={() => setInspectLog(null)}>Close</button>
+              <button className="secondary" disabled={busy} onClick={() => setInspectId(null)}>Close</button>
             </div>
           </div>
         </div>
@@ -838,7 +1012,7 @@ function ApiExplorerView({ merchantId }: { merchantId: string }) {
       <p className="muted">Test ELEPAY endpoints directly from your browser with live session credentials.</p>
 
       <label>Select Endpoint
-        <select value={selectedEndpoint} onChange={(e) => setSelectedEndpoint(e.target.value)}>
+        <select value={selectedEndpoint} onChange={(e) => { setSelectedEndpoint(e.target.value); setResData(null); }}>
           {ENDPOINTS.map((x) => (
             <option key={x.id} value={x.id}>[{x.method}] {x.path} — {x.label}</option>
           ))}
@@ -967,9 +1141,9 @@ function WooCommerceView({ merchantId }: { merchantId: string }) {
         <p>Checkout offers only the methods configured for this deployment. External payments require an installed adapter.</p>
 
         <h4>2. Plugin Installation</h4>
-        <p>The plugin is located in <code className="mono">plugins/woocommerce-elepay/</code> in your repository.</p>
+        <p>Obtain the <code className="mono">woocommerce-elepay</code> plugin package from ELEPAY.</p>
         <ol>
-          <li>Copy the <code className="mono">plugins/woocommerce-elepay</code> folder into your WordPress site's <code className="mono">/wp-content/plugins/</code> directory.</li>
+          <li>Copy the <code className="mono">woocommerce-elepay</code> folder into your WordPress site&apos;s <code className="mono">/wp-content/plugins/</code> directory.</li>
           <li>In WordPress Admin, navigate to <strong>Plugins &gt; Installed Plugins</strong> and click <strong>Activate</strong> on ELEPAY Payment Gateway.</li>
         </ol>
 

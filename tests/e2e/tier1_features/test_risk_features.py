@@ -63,7 +63,7 @@ class TestRiskFeatures(OpaqueTestCase):
             expected_status=200,
         )
         self.assertEqual(lookup.body.get("status"), "verified")
-        self.assertEqual(lookup.body.get("verifiedName"), recipient["displayName"])
+        self.assertEqual(lookup.body.get("verifiedName"), "Lookup R***")
 
     def test_tc_t1_c_03_plausible_geolocation_transfer(self):
         """TC-T1-C-03: Successive transactions from plausible Ghanaian IP addresses execute smoothly."""

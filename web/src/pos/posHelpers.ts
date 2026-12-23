@@ -283,6 +283,15 @@ export function computeLineTotal(line: Pick<PosCartLine, "unitPricePesewas" | "q
   return Number((product + divisor / 2n) / divisor);
 }
 
+/** Maximum allowed tax rate percentage (50% / 5000 bps, matching backend validation). */
+export const MAX_TAX_PERCENT = 50;
+
+/** A tax percentage as basis points, or null when it is not a usable rate. */
+export function taxPercentToBps(taxRatePercent: number): number | null {
+  if (!Number.isFinite(taxRatePercent) || taxRatePercent < 0 || taxRatePercent > MAX_TAX_PERCENT) return null;
+  return Math.round(taxRatePercent * 100);
+}
+
 export function computeCartTotals(
   lines: Pick<PosCartLine, "unitPricePesewas" | "qty">[],
   discountPesewas: number | null,
@@ -292,7 +301,7 @@ export function computeCartTotals(
   const clampedDiscount = discountPesewas !== null && discountPesewas > 0
     ? Math.min(discountPesewas, subtotal)
     : 0;
-  const taxValid = Number.isFinite(taxRatePercent) && taxRatePercent >= 0 && taxRatePercent <= 100;
+  const taxValid = Number.isFinite(taxRatePercent) && taxRatePercent >= 0 && taxRatePercent <= MAX_TAX_PERCENT;
   const tax = taxValid ? Math.round(((subtotal - clampedDiscount) * taxRatePercent) / 100) : 0;
   return {
     subtotal,
@@ -312,6 +321,8 @@ export function buildPosOrderPayload(params: {
   lines: PosCartLine[];
   discountPesewas: number;
   taxPesewas: number;
+  /** The order's tax rate in basis points. Sent so the server recalculates tax when the bill changes. */
+  taxBps?: number | null;
   discountReason?: string | null;
   managerBadgeNumber?: string | null;
   managerPin?: string | null;
@@ -337,6 +348,7 @@ export function buildPosOrderPayload(params: {
     })),
     discountPesewas: params.discountPesewas,
     taxPesewas: params.taxPesewas,
+    ...(params.taxBps !== undefined && params.taxBps !== null ? { taxBps: params.taxBps } : {}),
     tipPesewas: 0,
     orderType: params.orderType,
     ...(params.discountPesewas > 0
@@ -406,6 +418,7 @@ export function parseHeldCartPayload(json: string): HeldCartPayload | null {
 /** Payment methods the till may offer (GET /v1/pos/tenders/available), driven by admin switches. */
 export interface AvailableTenders {
   momoNetworks?: string[];
+  ussdBillPayments?: boolean;
   tenders: string[];
   elepayPayments: boolean;
   recordedPayments: boolean;
@@ -417,7 +430,13 @@ export const CASH_ONLY_TENDERS: AvailableTenders = { tenders: ["CASH"], elepayPa
 /** Whether a panel button may be shown. The panel's NFC_CARD button is the server's CARD tender; cash is always shown. */
 export function isTenderModeAllowed(mode: string, available: AvailableTenders | null): boolean {
   if (mode === "CASH") return true;
+  if (mode === "USSD") return available?.elepayPayments === true && available.ussdBillPayments === true;
   if (mode === "TAP") return (available ?? CASH_ONLY_TENDERS).elepayPayments;
   const serverType = mode === "NFC_CARD" ? "CARD" : mode;
   return (available ?? CASH_ONLY_TENDERS).tenders.includes(serverType);
+}
+
+/** True only while the till panel is mounted and no newer order/split/request invalidated this async USSD call. */
+export function isCurrentPosTenderRequest(currentSeq: number, requestSeq: number, mounted: boolean): boolean {
+  return mounted && currentSeq === requestSeq;
 }

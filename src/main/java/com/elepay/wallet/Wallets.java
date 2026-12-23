@@ -234,9 +234,10 @@ public class Wallets implements com.elepay.common.MoneyControlsReport {
         // Verify single-use confirmation token if supplied (Algorithm 038)
         if (confirmationId != null) {
             record ConfRow(UUID id, UUID sender, String rail, UUID recipient, String status, OffsetDateTime expiresAt,
-                           Long amount, String currency) {}
+                           Long amount, String currency, String destination, String recipientAccount) {}
             ConfRow conf = db.sql("""
-                    SELECT id, sender_customer_id, rail, recipient_customer_id, status, expires_at, amount, currency
+                    SELECT id, sender_customer_id, rail, recipient_customer_id, status, expires_at, amount, currency,
+                           destination, recipient_account
                     FROM recipient_confirmation WHERE id = :id FOR UPDATE""")
                     .param("id", confirmationId)
                     .query((rs, i) -> new ConfRow(
@@ -247,7 +248,7 @@ public class Wallets implements com.elepay.common.MoneyControlsReport {
                             rs.getString(5),
                             rs.getObject(6, OffsetDateTime.class),
                             rs.getObject(7, Long.class),
-                            rs.getString(8)
+                            rs.getString(8), rs.getString(9), rs.getString(10)
                     )).optional().orElseThrow(() -> ApiException.notFound("Recipient confirmation not found"));
 
             if (!"wallet".equals(conf.rail())
@@ -255,11 +256,23 @@ public class Wallets implements com.elepay.common.MoneyControlsReport {
                     || !java.util.Objects.equals(conf.recipient(), recipient)) {
                 throw ApiException.conflict("confirmation_mismatch", "Confirmation does not match sender and recipient");
             }
+            if ("revoked".equals(conf.status())) {
+                throw ApiException.conflict("confirmation_revoked", "This recipient confirmation was revoked. Check the recipient again.");
+            }
             if (!"active".equals(conf.status())) {
                 throw ApiException.conflict("confirmation_used", "This recipient confirmation was already used. Check the recipient again.");
             }
             if (!conf.expiresAt().isAfter(OffsetDateTime.now())) {
                 throw ApiException.conflict("confirmation_expired", "The recipient confirmation expired. Check the recipient again.");
+            }
+            // Both customer rows are already locked: revalidate the actual destination binding here,
+            // not in an earlier unlocked preview. A phone change cannot race the subsequent ledger post.
+            String recipientPhone = db.sql("SELECT phone FROM customer WHERE id = :id")
+                    .param("id", recipient).query(String.class).single();
+            if (!java.util.Objects.equals(conf.destination(), recipientPhone)
+                    || !java.util.Objects.equals(conf.recipientAccount(), available(recipient))) {
+                throw ApiException.conflict("confirmation_stale",
+                        "The recipient's wallet changed since you checked it. Check the recipient again.");
             }
             if (requireAmountBinding && (conf.amount() == null || conf.currency() == null)) {
                 throw ApiException.conflict("confirmation_unbound",

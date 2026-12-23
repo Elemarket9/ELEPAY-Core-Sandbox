@@ -51,11 +51,19 @@ public class TransactionMonitor {
     private final long velocityFloorPesewas;
 
     private com.elepay.common.SettingValues liveSettings;
+    private volatile String defaultCurrency = "GHS";
 
     /** Business thresholds are console settings (maker-checker), not environment variables. */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setPlatformSettings(com.elepay.common.PlatformSettings platformSettings) {
         this.liveSettings = platformSettings;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setDefaultCurrency(@org.springframework.beans.factory.annotation.Value("${elepay.currency.default:GHS}") String currency) {
+        if (currency != null && !currency.isBlank()) {
+            this.defaultCurrency = currency.strip().toUpperCase(java.util.Locale.ROOT);
+        }
     }
 
     private long velocityFloorPesewas() {
@@ -154,6 +162,7 @@ public class TransactionMonitor {
         boolean monthOfHistory = stats.firstSeen() != null && !stats.firstSeen().isAfter(baselineFrom);
         long baseline = monthOfHistory && amount >= velocityFloorPesewas() ? stats.thirtyDayVolume() / 30 : 0;
 
+        String cur = defaultCurrency;
         // Rapid movement compares an outflow with the inflows of the last 15 minutes.
         List<AmlMonitoringService.AmlEvent> recent = !"OUTFLOW".equals(direction) ? List.of() : db.sql("""
                 SELECT id, amount_pesewas, occurred_at FROM aml_monitoring_event
@@ -163,9 +172,9 @@ public class TransactionMonitor {
                 .param("t", subjectType).param("s", subject).param("id", id)
                 .param("from", OffsetDateTime.ofInstant(now.minusSeconds(15 * 60), java.time.ZoneOffset.UTC))
                 .query((rs, i) -> new AmlMonitoringService.AmlEvent(rs.getObject(1, UUID.class), subject, "INFLOW",
-                        rs.getLong(2), "GHS", null, null, 0, rs.getObject(3, OffsetDateTime.class).toInstant()))
+                        rs.getLong(2), cur, null, null, 0, rs.getObject(3, OffsetDateTime.class).toInstant()))
                 .list();
-        var event = new AmlMonitoringService.AmlEvent(id, subject, direction, amount, "GHS", null,
+        var event = new AmlMonitoringService.AmlEvent(id, subject, direction, amount, cur, null,
                 stats.lastActivity(), baseline, now);
         List<String> opened = new ArrayList<>();
         for (var c : aml.evaluateTransaction(event, recent, subjectType)) {
@@ -181,7 +190,7 @@ public class TransactionMonitor {
                     .param("t", subjectType).param("s", subject)
                     .param("from", OffsetDateTime.ofInstant(now.minusSeconds(86_400), java.time.ZoneOffset.UTC))
                     .query((rs, i) -> new StructuringDetectionService.TransactionRecord(rs.getObject(1, UUID.class),
-                            subject, rs.getLong(2), "GHS", rs.getObject(3, OffsetDateTime.class).toInstant()))
+                            subject, rs.getLong(2), cur, rs.getObject(3, OffsetDateTime.class).toInstant()))
                     .list();
             var alert = structuring.evaluateCustomerTransactions(subject, day, subjectType);
             if (alert != null) opened.add(alert.caseNumber());

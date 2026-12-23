@@ -14,6 +14,7 @@ export interface OfflineSale {
   problem: string | null;
   payload: {
     offlineTxId: string;
+    tillSaleEpochMillis?: number;
     idempotencyKey: string;
     merchantId: string;
     branchId: string | null;
@@ -91,7 +92,7 @@ export async function sendOfflineSales(
   const sales = (await store.list(merchantId)).filter((s) => includeRefused || !s.problem);
   for (const sale of sales.sort((a, b) => a.savedAt - b.savedAt)) {
     try {
-      const answer = await send(sale.payload);
+      const answer = await send({ ...sale.payload, tillSaleEpochMillis: sale.savedAt });
       if (answer?.status === "REJECTED") {
         const reason = typeof answer.message === "string" ? answer.message.trim() : "";
         await store.put({ ...sale, problem: reason || "The server rejected this sale without a reason." });

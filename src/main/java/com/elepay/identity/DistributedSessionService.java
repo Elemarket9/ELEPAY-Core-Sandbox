@@ -39,9 +39,60 @@ public class DistributedSessionService {
     private final boolean requireRedis;
     private final Duration defaultRevocationTtl;
     private final Duration persistedRevocationCacheTtl;
+    private static final int MAX_LOCAL_ENTRIES = 10_000;
     private final ConcurrentHashMap<String, UserSession> memorySessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Instant> revokedJtis = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Instant> revokedUsersBefore = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong nextLocalPruneMillis = new java.util.concurrent.atomic.AtomicLong(0L);
+
+    private void putBoundedSession(String sessionId, UserSession session) {
+        if (redisTemplate != null && db != null) {
+            return; // Authoritative state lives in Redis + PostgreSQL; do not leak sessions into JVM heap.
+        }
+        if (memorySessions.size() >= MAX_LOCAL_ENTRIES) {
+            pruneLocalMaps();
+        }
+        if (memorySessions.size() < MAX_LOCAL_ENTRIES) {
+            memorySessions.put(sessionId, session);
+        }
+    }
+
+    private void putBoundedRevokedJti(String jti, Instant expiresAt) {
+        if (redisTemplate != null && db != null) {
+            return;
+        }
+        if (revokedJtis.size() >= MAX_LOCAL_ENTRIES) {
+            pruneLocalMaps();
+        }
+        if (revokedJtis.size() < MAX_LOCAL_ENTRIES) {
+            revokedJtis.put(jti, expiresAt);
+        }
+    }
+
+    private void putBoundedRevokedUser(String userKey, Instant revokedAt) {
+        if (redisTemplate != null && db != null) {
+            return;
+        }
+        if (revokedUsersBefore.size() >= MAX_LOCAL_ENTRIES) {
+            pruneLocalMaps();
+        }
+        if (revokedUsersBefore.size() < MAX_LOCAL_ENTRIES) {
+            revokedUsersBefore.put(userKey, revokedAt);
+        }
+    }
+
+    private void pruneLocalMaps() {
+        long nowMs = System.currentTimeMillis();
+        long next = nextLocalPruneMillis.get();
+        if (nowMs < next || !nextLocalPruneMillis.compareAndSet(next, nowMs + 5_000L)) {
+            return;
+        }
+        Instant now = Instant.ofEpochMilli(nowMs);
+        memorySessions.entrySet().removeIf(e -> e.getValue().expiresAt().isBefore(now) || e.getValue().revoked());
+        revokedJtis.entrySet().removeIf(e -> e.getValue().isBefore(now));
+        Instant cutoff = now.minus(defaultRevocationTtl);
+        revokedUsersBefore.entrySet().removeIf(e -> e.getValue().isBefore(cutoff));
+    }
 
     public record UserSession(
             String sessionId,
@@ -99,8 +150,8 @@ public class DistributedSessionService {
 
         UserSession session = new UserSession(sessionId, userId, now, expiresAt, now, attrs, false);
 
-        // 1. In-memory
-        memorySessions.put(sessionId, session);
+        // 1. In-memory (bounded fallback only when Redis+DB are not both configured)
+        putBoundedSession(sessionId, session);
 
         // 2. Redis
         if (redisTemplate != null) {
@@ -210,7 +261,7 @@ public class DistributedSessionService {
                 current.sessionId(), current.userId(), current.createdAt(), newExpiry, now, current.attributes(), false
         );
 
-        memorySessions.put(sessionId, updated);
+        putBoundedSession(sessionId, updated);
 
         if (redisTemplate != null) {
             try {
@@ -240,7 +291,7 @@ public class DistributedSessionService {
     public void revokeSession(String sessionId) {
         if (sessionId == null || sessionId.isBlank()) return;
         memorySessions.remove(sessionId);
-        revokedJtis.put(sessionId, Instant.now().plus(defaultRevocationTtl));
+        putBoundedRevokedJti(sessionId, Instant.now().plus(defaultRevocationTtl));
 
         if (redisTemplate != null) {
             try {
@@ -268,9 +319,11 @@ public class DistributedSessionService {
     public void revokeAllSessionsForUser(String userId) {
         if (userId == null || userId.isBlank()) return;
 
-        memorySessions.entrySet().removeIf(e -> userId.equals(e.getValue().userId()));
+        if (!memorySessions.isEmpty()) {
+            memorySessions.entrySet().removeIf(e -> userId.equals(e.getValue().userId()));
+        }
         Instant now = Instant.now();
-        revokedUsersBefore.put(userId, now);
+        putBoundedRevokedUser(userId, now);
 
         if (redisTemplate != null) {
             try {
@@ -306,7 +359,7 @@ public class DistributedSessionService {
         if (jti == null || jti.isBlank()) return;
         Duration effectiveTtl = (ttl != null && !ttl.isNegative() && !ttl.isZero()) ? ttl : defaultRevocationTtl;
         memorySessions.remove(jti);
-        revokedJtis.put(jti, Instant.now().plus(effectiveTtl));
+        putBoundedRevokedJti(jti, Instant.now().plus(effectiveTtl));
 
         if (redisTemplate != null) {
             try {
@@ -322,11 +375,21 @@ public class DistributedSessionService {
         }
         if (db != null) {
             try {
-                db.sql("UPDATE user_session SET revoked = true WHERE session_id = :sid")
+                int updated = db.sql("UPDATE user_session SET revoked = true WHERE session_id = :sid")
                         .param("sid", jti)
                         .update();
-            } catch (Exception ignored) {
-                // Non-session JWTs may not have a user_session row
+                if (updated == 0 && !jti.startsWith("sess_")) {
+                    persistUserRevocation("jti:" + jti, Instant.now().plus(effectiveTtl));
+                }
+            } catch (Exception e) {
+                if (!jti.startsWith("sess_")) {
+                    log.warn("Failed to persist single-token revocation for {}: {}", jti, e.getMessage());
+                    if (requireRedis) {
+                        throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,
+                                "revocation_store_unavailable",
+                                "Failed to persist token revocation");
+                    }
+                }
             }
         }
     }
@@ -340,7 +403,7 @@ public class DistributedSessionService {
         }
         if (subject != null && !subject.isBlank() && !subject.equals(userId)) {
             String normalized = subject.trim().toLowerCase(Locale.ROOT);
-            revokedUsersBefore.put(normalized, now);
+            putBoundedRevokedUser(normalized, now);
             if (db != null) persistUserRevocation(normalized, now);
             if (redisTemplate != null) {
                 try {
@@ -420,6 +483,11 @@ public class DistributedSessionService {
                         effectiveIssuedAt = activeMem.createdAt();
                     }
                 }
+            } else if (db != null) {
+                Instant persistedExp = persistedRevocation("jti:" + jti);
+                if (persistedExp != null && persistedExp.isAfter(now)) {
+                    return true;
+                }
             }
         }
 
@@ -453,12 +521,12 @@ public class DistributedSessionService {
         Instant revokedBefore = localTs;
         if (redisTs != null && (revokedBefore == null || redisTs.isAfter(revokedBefore))) {
             revokedBefore = redisTs;
-            revokedUsersBefore.put(key, redisTs);
+            putBoundedRevokedUser(key, redisTs);
         }
         Instant dbTs = persistedRevocation(key);
         if (dbTs != null && (revokedBefore == null || dbTs.isAfter(revokedBefore))) {
             revokedBefore = dbTs;
-            revokedUsersBefore.put(key, dbTs);
+            putBoundedRevokedUser(key, dbTs);
         }
         if (revokedBefore == null) {
             return false;
@@ -506,5 +574,48 @@ public class DistributedSessionService {
             // Production fails closed (treat everything as revoked); elsewhere fall back to memory/Redis.
             return requireRedis ? Instant.now().plusSeconds(1) : null;
         }
+    }
+
+    private com.elepay.common.ScheduledJobLock jobLock;
+    private int sessionRetentionDays = 7;
+
+    @Autowired(required = false)
+    void setSessionCleanupConfig(
+            @Value("${elepay.sessions.retention-days:7}") int retentionDays,
+            @Autowired(required = false) com.elepay.common.ScheduledJobLock jobLock) {
+        this.sessionRetentionDays = Math.max(1, retentionDays);
+        this.jobLock = jobLock;
+    }
+
+    @org.springframework.scheduling.annotation.Scheduled(
+            fixedDelayString = "${elepay.sessions.cleanup-ms:900000}",
+            initialDelayString = "${elepay.sessions.cleanup-ms:900000}")
+    void pruneExpiredSessions() {
+        if (db == null) return;
+        if (jobLock != null) {
+            jobLock.runIfLeader("user-session-cleanup", this::pruneExpiredSessionsBatched);
+        } else {
+            pruneExpiredSessionsBatched();
+        }
+    }
+
+    int pruneExpiredSessionsBatched() {
+        if (db == null) return 0;
+        int total = 0;
+        for (int batch = 0; batch < 20; batch++) {
+            int deleted = db.sql("""
+                    DELETE FROM user_session
+                    WHERE ctid IN (
+                        SELECT ctid FROM user_session
+                        WHERE (revoked = true OR expires_at < now())
+                          AND expires_at < now() - make_interval(days => :days)
+                        LIMIT 10000
+                    )""")
+                    .param("days", sessionRetentionDays)
+                    .update();
+            total += deleted;
+            if (deleted < 10_000) break;
+        }
+        return total;
     }
 }

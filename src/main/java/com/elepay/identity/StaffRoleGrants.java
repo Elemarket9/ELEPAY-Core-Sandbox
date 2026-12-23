@@ -215,6 +215,44 @@ public class StaffRoleGrants {
         return Optional.empty();
     }
 
+    /**
+     * Refuses an approval when the person who made the request has since been suspended, or was staff and no
+     * longer holds a role that makes or checks requests: a request outlives its maker only until it expires,
+     * and must not be executed on the word of someone who has lost that authority (audit 2026-12-20, MC-1).
+     */
+    /** Whether any of these active accounts holds the role now. */
+    public boolean anyHoldsRole(Set<UUID> accounts, String role) {
+        for (UUID account : accounts) {
+            var row = db.sql("SELECT status, roles FROM auth_account WHERE id = :id").param("id", account)
+                    .query((rs, i) -> new String[]{rs.getString(1), rs.getString(2)}).optional();
+            if (row.isEmpty() || StaffAccountBinding.isBlocked(row.get()[0])) continue;
+            String csv = row.get()[1] == null ? "" : row.get()[1];
+            if (Arrays.stream(csv.split(",")).map(String::trim).anyMatch(role::equals)) return true;
+        }
+        return false;
+    }
+
+    public Optional<Conflict> makerNoLongerAuthorised(Set<UUID> makerAccounts) {
+        for (UUID account : makerAccounts) {
+            var row = db.sql("SELECT status, roles FROM auth_account WHERE id = :id").param("id", account)
+                    .query((rs, i) -> new String[]{rs.getString(1), rs.getString(2)}).optional();
+            if (row.isEmpty()) continue;
+            if (StaffAccountBinding.isBlocked(row.get()[0])) {
+                return Optional.of(new Conflict("maker_no_longer_authorised",
+                        "The person who made this request has been suspended; it cannot be approved"));
+            }
+            String csv = row.get()[1] == null ? "" : row.get()[1];
+            boolean holdsRole = Arrays.stream(csv.split(",")).map(String::trim).anyMatch(DUAL_CONTROL_ROLES::contains);
+            boolean wasStaff = db.sql("SELECT EXISTS (SELECT 1 FROM staff_role_grant WHERE account_id = :a)")
+                    .param("a", account).query(Boolean.class).single();
+            if (wasStaff && !holdsRole) {
+                return Optional.of(new Conflict("maker_no_longer_authorised",
+                        "The person who made this request no longer holds a staff role that can make it"));
+            }
+        }
+        return Optional.empty();
+    }
+
     /** Whether any of these accounts granted this role. Approving the grant does not count. */
     private static boolean linked(Grant g, Set<UUID> accounts) {
         return g.grantedByAccountId() != null && accounts.contains(g.grantedByAccountId());

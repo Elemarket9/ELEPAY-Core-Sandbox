@@ -15,4 +15,13 @@ class ClientIpResolverTest {
         assertThat(ClientIpResolver.resolve(request, "10.0.0.0/8")).isEqualTo("127.0.0.1");
         assertThat(ClientIpResolver.resolve(request, "127.0.0.1")).isEqualTo("198.51.100.99");
     }
+
+    @Test
+    void multiHeaderForwardedForWalksAllHeadersRightToLeftAndSkipsInvalidHops() {
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setRemoteAddr("10.0.0.5");
+        request.addHeader("X-Forwarded-For", "203.0.113.1");
+        request.addHeader("X-Forwarded-For", "198.51.100.77, not-an-ip, 10.0.0.6");
+        assertThat(ClientIpResolver.resolve(request, "10.0.0.0/8")).isEqualTo("198.51.100.77");
+    }
 }

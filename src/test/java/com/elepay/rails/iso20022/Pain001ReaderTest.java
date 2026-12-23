@@ -87,4 +87,16 @@ class Pain001ReaderTest {
         assertThatThrownBy(() -> Pain001Reader.read("<Document xmlns=\"urn:iso:std:iso:20022:tech:xsd:camt.053.001.08\"/>"))
                 .isInstanceOf(ApiException.class).hasMessageContaining("pain.001");
     }
+
+    @Test void rejectsDuplicateIdsNamespaceSpoofingAndMalformedTotals() {
+        assertThatThrownBy(() -> Pain001Reader.read(file("2","3001.00",BANK_TX+BANK_TX)))
+            .isInstanceOf(ApiException.class).hasMessageContaining("Duplicate");
+        assertThatThrownBy(() -> Pain001Reader.read(file("1","1500.50",BANK_TX.replace("<Nm>","<Nm xmlns=\"urn:spoof\">"))))
+            .isInstanceOf(ApiException.class);
+        assertThatThrownBy(() -> Pain001Reader.read(file("1","oops",BANK_TX)))
+            .isInstanceOf(ApiException.class).hasMessageContaining("CtrlSum");
+        assertThatThrownBy(() -> Pain001Reader.read(file("1","1500.50",BANK_TX.replace("<EndToEndId>SAL-001</EndToEndId>",
+                "<EndToEndId>SAL-001</EndToEndId><EndToEndId>OTHER</EndToEndId>"))))
+            .isInstanceOf(ApiException.class).hasMessageContaining("Duplicate");
+    }
 }

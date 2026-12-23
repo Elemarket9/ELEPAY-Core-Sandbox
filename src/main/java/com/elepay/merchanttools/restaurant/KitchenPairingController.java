@@ -11,6 +11,13 @@ import org.springframework.web.bind.annotation.RestController;
 public class KitchenPairingController {
     private final KitchenDeviceService devices;
 
+    private com.elepay.common.Audit audit;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setAudit(com.elepay.common.Audit audit) {
+        this.audit = audit;
+    }
+
     public KitchenPairingController(KitchenDeviceService devices) {
         this.devices = devices;
     }
@@ -19,6 +26,14 @@ public class KitchenPairingController {
 
     @PostMapping("/pair")
     public KitchenDeviceService.Paired pair(@RequestBody PairRequest req) {
-        return devices.pair(req.merchantCode(), req.code(), req.deviceName());
+        var paired = devices.pair(req.merchantCode(), req.code(), req.deviceName());
+        if (audit != null) {
+            var details = new java.util.HashMap<String, Object>();
+            details.put("merchantId", paired.merchantId());
+            details.put("stationId", paired.stationId());
+            details.put("deviceName", req.deviceName());
+            audit.record("kitchen-pairing", "restaurant.kitchen_device_paired", "api_credential:" + paired.deviceId(), details);
+        }
+        return paired;
     }
 }

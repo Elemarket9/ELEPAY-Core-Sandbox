@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { api } from "./api";
+import { api, ApiError } from "./api";
 import { startApiRead } from "./useApiQuery";
 
-vi.mock("./api", () => ({ api: vi.fn() }));
+vi.mock("./api", async (original) => ({ ...await original<typeof import("./api")>(), api: vi.fn() }));
 
 describe("console requests", () => {
   it("ignores a late result after changing filters", async () => {
@@ -27,6 +27,16 @@ describe("console requests", () => {
     stop();
     await Promise.resolve();
     expect(publish).not.toHaveBeenCalled();
+  });
+
+  it("preserves a server validation code so reports can distinguish it from a timeout", async () => {
+    vi.mocked(api).mockRejectedValueOnce(new ApiError(400, "date_range_too_long", "Choose a date range of one year or less"));
+    const publish = vi.fn();
+    startApiRead("/sales", publish);
+    await Promise.resolve();
+    expect(publish).toHaveBeenCalledWith({
+      data: null, error: "Choose a date range of one year or less", errorCode: "date_range_too_long",
+    });
   });
 
   it("distinguishes an empty listing from missing data and failed reads", async () => {

@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api } from "./api";
+import { config } from "./config";
 import { formatMoney } from "./money";
 
 export interface PaymentRoute {
@@ -243,7 +244,7 @@ export function PaymentRoutes({ canPropose, canApprove, me }: { canPropose: bool
             <label style={{ flex: "1 1 8rem" }}>Expected cost (%)
               <input inputMode="decimal" required value={draft.percent} onChange={(e) => set({ percent: e.target.value })} />
             </label>
-            <label style={{ flex: "1 1 8rem" }}>Plus fixed (GH₵)
+            <label style={{ flex: "1 1 8rem" }}>Plus fixed ({config.defaultCurrencySymbol})
               <input inputMode="decimal" required value={draft.fixed} onChange={(e) => set({ fixed: e.target.value })} />
             </label>
             <label style={{ flex: "2 1 16rem" }}>Reason

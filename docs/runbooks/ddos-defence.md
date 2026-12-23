@@ -33,6 +33,7 @@ Layers 1–2 are infrastructure ELEPAY must deploy; the application cannot absor
 | Property | Default | Notes |
 |----------|---------|-------|
 | `elepay.edge.max-body-bytes` | 1048576 | Keep equal to nginx `client_max_body_size` |
+| `elepay.edge.kyb-max-body-bytes` | 8388608 | Exception for `POST /v1/merchants/{id}/kyb/documents`; matches `client_max_body_size 8m;` in `deploy/edge/nginx.conf` |
 | `elepay.edge.per-client.burst` / `.per-minute` | 300 / 1200 | Per address, all routes. CGNAT: keep generous |
 | `elepay.edge.max-in-flight` | 400 | Per instance. Rule of thumb: 4–8 × DB pool size |
 | `elepay.abuse.strike-threshold` | 60 | Points per 10 min. 401 = 4, 403 = 2, 404/405 = 1, oversize/long URI = 3, rate-limited = 1 |

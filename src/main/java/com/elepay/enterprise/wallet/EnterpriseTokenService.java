@@ -168,6 +168,9 @@ public class EnterpriseTokenService {
                 signature
         );
 
+        if (delegatedTokens.size() >= 10_000) {
+            delegatedTokens.entrySet().removeIf(e -> e.getValue().isExpired());
+        }
         delegatedTokens.put(tokenId, token);
         return token;
     }

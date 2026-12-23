@@ -15,7 +15,13 @@ class DormantModulesTest {
             assertThat(DormantModules.isDormant(c + "$Inner")).as(c + "$Inner").isTrue();
         }
         assertThat(DormantModules.isDormant("com.elepay.rails.GhipssInstantPayRail")).isFalse();
-        assertThat(DormantModules.isDormant("com.elepay.lending.LoanContractService")).isTrue();
+        // Licensed modules load inert and are gated by main-admin console switches; netting and enterprise never load.
+        assertThat(DormantModules.isDormant("com.elepay.lending.LoanContractService")).isFalse();
+        assertThat(DormantModules.isDormant("com.elepay.settlement.RollingReserveScheduleService")).isFalse();
+        assertThat(DormantModules.isDormant("com.elepay.settlement.SettlementNettingService")).isTrue();
+        assertThat(DormantModules.isDormant("com.elepay.settlement.DisputeChargebackSettlementService")).isTrue();
+        assertThat(DormantModules.isDormant("com.elepay.lending.LoanOriginationEngine")).isTrue();
+        assertThat(DormantModules.isDormant("com.elepay.enterprise.payout.ExternalWalletWithdrawalEngine")).isTrue();
     }
 
     /** A dormant class is absent in production, so live code must not depend on it. */

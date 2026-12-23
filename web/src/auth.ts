@@ -1,5 +1,6 @@
 import type { UserManager } from "oidc-client-ts";
 import { config, resolveApiUrl } from "./config";
+import { isSafeRelativePath } from "./shellNav";
 
 /**
  * Supports three authentication modes:
@@ -27,9 +28,9 @@ function oidc(): Promise<UserManager> | null {
   return managerPromise;
 }
 
-const DEV_KEY = "elepay.devToken";
-const NATIVE_KEY = "elepay.nativeToken";
-const USER_KEY = "elepay.authUser";
+export const DEV_KEY = "elepay.devToken";
+export const NATIVE_KEY = "elepay.nativeToken";
+export const USER_KEY = "elepay.authUser";
 
 export const oidcEnabled = Boolean(issuer && clientId);
 export const devAuthEnabled = config.devAuthEnabled;
@@ -240,10 +241,26 @@ export async function completeSignIn(): Promise<string> {
   const pending = oidc();
   if (!pending) return "/";
   const user = await (await pending).signinRedirectCallback();
-  return typeof user.state === "string" ? user.state : "/";
+  return typeof user.state === "string" && isSafeRelativePath(user.state) ? user.state : "/";
+}
+
+/** Ends this session on the server too, so a copied token stops working. Best effort: signing out never waits on it. */
+async function endServerSession(): Promise<void> {
+  const token = sessionStorage.getItem(NATIVE_KEY) ?? sessionStorage.getItem(DEV_KEY);
+  if (!token) return;
+  try {
+    await fetch(resolveApiUrl("/v1/auth/logout"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: "{}",
+    });
+  } catch {
+    // Offline or the server is down: the token still expires on its own.
+  }
 }
 
 export async function signOut(): Promise<void> {
+  await endServerSession();
   sessionStorage.removeItem(NATIVE_KEY);
   sessionStorage.removeItem(USER_KEY);
   sessionStorage.removeItem(KEY_SETUP_KEY);

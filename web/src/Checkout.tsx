@@ -1,3 +1,4 @@
+import { AccountNamePreview } from "./AccountNamePreview";
 import { useCallback, useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { api, ApiError, newKey } from "./api";
@@ -61,7 +62,13 @@ export function storeOrderReturnUrl(value: string | null | undefined): string | 
 }
 
 export function checkoutTotalLabel(status: string | undefined): string {
-  return status === "paid" ? "Total paid" : "Total due";
+  switch (status) {
+    case "paid": return "Total paid";
+    case "processing": return "Amount awaiting confirmation";
+    case "expired":
+    case "cancelled": return "Original order amount";
+    default: return "Total due";
+  }
 }
 
 export function checkoutMethodLabel(method: string): string {
@@ -148,6 +155,7 @@ export function Checkout({ reference, tapped = false }: { reference: string; tap
   const [method, setMethod] = useState("");
   // Only a tap at a till uses the number kept on this phone; payment links opened elsewhere never show it.
   const [payer] = useState(() => (tapped ? readPayer() : null));
+  const [canPreviewWallet, setCanPreviewWallet] = useState(false);
   const [phone, setPhone] = useState(payer?.phone ?? "");
   const [cardPhone, setCardPhone] = useState("");
   const [network, setNetwork] = useState(payer?.network ?? "");
@@ -173,10 +181,11 @@ export function Checkout({ reference, tapped = false }: { reference: string; tap
       const [c, s, signedIn] = await Promise.all([
         api<PublicCheckout>(`/v1/public/checkouts/${reference}`, { anonymous: true }),
         api<PaymentStatus>(`/v1/public/checkouts/${reference}/status`, { anonymous: true }),
-        tapped ? getToken().then((t) => t !== null && t !== undefined && t !== "").catch(() => false) : false,
+        getToken().then(Boolean).catch(() => false),
       ]);
       if (generation !== refreshGeneration.current) return;
       setCheckout(c);
+      setCanPreviewWallet(signedIn);
       const networks = c.momoNetworks ?? [];
       setNetwork(prev => networks.includes(prev) ? prev : "");
       setMethod((prev) => resolveInitialMethod(c.methods, prev || (tapped ? tapMethod(c.methods, signedIn) : undefined)));
@@ -252,8 +261,10 @@ export function Checkout({ reference, tapped = false }: { reference: string; tap
   const selected = checkout?.methods.find((m) => m.method === method);
   const isSettledOrProcessing = status?.status === "paid" || status?.status === "processing";
   const displayMethod = isSettledOrProcessing && status?.method ? status.method : method;
-  const displayFee = isSettledOrProcessing ? status.fee : (selected?.fee ?? 0);
-  const displayTotal = isSettledOrProcessing ? status.total : (selected?.total ?? checkout?.subtotal ?? 0);
+  const closedUnpaid = status?.status === "expired" || status?.status === "cancelled";
+  const displayFee = isSettledOrProcessing ? status.fee : (closedUnpaid ? 0 : (selected?.fee ?? 0));
+  const displayTotal = isSettledOrProcessing
+    ? status.total : (closedUnpaid ? (checkout?.subtotal ?? 0) : (selected?.total ?? checkout?.subtotal ?? 0));
 
   const storeReturn = storeOrderReturnUrl(checkout?.storeReturnUrl);
   const paid = status?.status === "paid";
@@ -266,7 +277,7 @@ export function Checkout({ reference, tapped = false }: { reference: string; tap
       if (canReturn()) {
         timer = setTimeout(() => {
           if (canReturn()) window.location.replace(storeReturn);
-        }, 6000);
+        }, config.checkoutCallbackWaitMs);
       }
     };
     scheduleReturn();
@@ -436,12 +447,14 @@ export function Checkout({ reference, tapped = false }: { reference: string; tap
                       <td className="num mono">{formatMoney(l.amount, checkout.currency)}</td>
                     </tr>
                   ))}
-                  <tr>
-                    <td className="small muted">Processing fee ({checkoutMethodLabel(displayMethod)})</td>
-                    <td className="num small mono muted">{formatMoney(displayFee, checkout.currency)}</td>
-                  </tr>
+                  {!closedUnpaid && (
+                    <tr>
+                      <td className="small muted">Processing fee ({checkoutMethodLabel(displayMethod)})</td>
+                      <td className="num small mono muted">{formatMoney(displayFee, checkout.currency)}</td>
+                    </tr>
+                  )}
                   <tr className="total">
-                    <td>Total</td>
+                    <td>{checkoutTotalLabel(status?.status)}</td>
                     <td className="num mono">{formatMoney(displayTotal, checkout.currency)}</td>
                   </tr>
                 </tbody>
@@ -522,11 +535,16 @@ export function Checkout({ reference, tapped = false }: { reference: string; tap
                   You can close this page and reopen the same link. Reference <span className="mono">{checkout.reference}</span>.
                 </p>
               </div>
-            ) : checkout.status !== "open" ? (
+            ) : status?.status !== "open" ? (
               <div className="notice warn">
                 <div className="flex-row" style={{ gap: "0.5rem" }}>
                   <IconAlertTriangle size={17} />
-                  <strong>This checkout is {checkout.status}.</strong>
+                  <strong>{status?.status === "expired" ? "This payment link has expired."
+                    : status?.status === "cancelled" ? "This payment link was cancelled."
+                    : "This checkout is no longer accepting payment."}</strong>
+                </div>
+                <div className="small">
+                  If you already sent money, contact the merchant before paying again. Otherwise, ask for a new payment link.
                 </div>
               </div>
             ) : (
@@ -617,6 +635,9 @@ export function Checkout({ reference, tapped = false }: { reference: string; tap
                             required
                           />
                         </label>
+                        {canPreviewWallet && !busy && <AccountNamePreview
+                          endpoint={`/v1/checkouts/${encodeURIComponent(reference)}/momo-name-preview`}
+                          network={network} number={normalizeGhanaPhone(phone)} field="phone" />}
                         {tapped && (
                           <label className="flex-row" style={{ gap: "0.5rem", marginTop: "0.6rem" }}>
                             <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} style={{ width: "auto" }} />
@@ -671,19 +692,36 @@ export function Checkout({ reference, tapped = false }: { reference: string; tap
   );
 }
 
+export function paymentLinkReadError(err: unknown): { text: string; retryable: boolean } {
+  if (err instanceof ApiError && err.status === 404) {
+    return { text: "This payment link is unavailable. Ask the merchant for a new link.", retryable: false };
+  }
+  const retryable = !(err instanceof ApiError) || err.status === 408 || err.status === 429 || err.status >= 500
+    || err.code === "invalid_response";
+  return { text: "Couldn’t load this payment link.", retryable };
+}
+
 export function StartFromLink({ slug, code }: { slug?: string; code?: string }) {
   const [info, setInfo] = useState<{ title?: string; merchant: string; amount?: number | string } | null>(null);
   const [amount, setAmount] = useState("");
+  const [loadError, setLoadError] = useState<ReturnType<typeof paymentLinkReadError> | null>(null);
+  const [loadVersion, setLoadVersion] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const attempt = useRef<{ signature: string; key: string } | null>(null);
   const starting = useRef(false);
 
   useEffect(() => {
-    if (slug) api<{ title: string; merchant: string; amount: number | string }>(`/v1/public/links/${slug}`, { anonymous: true })
-      .then(setInfo).catch((e) => setError(e.message));
-    else setInfo({ merchant: `Merchant code ${code}` });
-  }, [slug, code]);
+    if (!slug) {
+      setInfo({ merchant: `Merchant code ${code}` });
+      return;
+    }
+    let current = true;
+    api<{ title: string; merchant: string; amount: number | string }>(`/v1/public/links/${slug}`, { anonymous: true })
+      .then((next) => { if (current) setInfo(next); })
+      .catch((e: unknown) => { if (current) setLoadError(paymentLinkReadError(e)); });
+    return () => { current = false; };
+  }, [slug, code, loadVersion]);
 
   async function start() {
     if (starting.current) return;
@@ -714,7 +752,13 @@ export function StartFromLink({ slug, code }: { slug?: string; code?: string }) 
         <div className="checkout-container">
           <div className="checkout-card">
             <div className="checkout-body" style={{ textAlign: "center" }}>
-              <p className={error ? "error" : "muted"}>{error ?? "Loading payment link…"}</p>
+              {loadError ? <>
+                <p className="notice error" role="alert">{loadError.text}</p>
+                {loadError.retryable && <button type="button" className="secondary" onClick={() => {
+                  setLoadError(null);
+                  setLoadVersion((version) => version + 1);
+                }}>Retry payment link</button>}
+              </> : <p className="muted" role="status">Loading payment link…</p>}
             </div>
           </div>
         </div>

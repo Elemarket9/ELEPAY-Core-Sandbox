@@ -44,16 +44,30 @@ public class MakerCheckerController {
     public MakerCheckerService.Proposal propose(@Valid @RequestBody ProposeRequest request) {
         Actor actor = Actor.current();
         requireMakerRole(actor, request.actionType());
+        // The main-administrator marker is set only here, after checking; anything a client sends is dropped.
+        Map<String, Object> payload = request.payload() == null ? null : new java.util.LinkedHashMap<>(request.payload());
+        if (payload != null) payload.remove(MakerCheckerService.MAIN_ADMIN_MARKER);
+        String action = request.actionType() == null ? null : request.actionType().toUpperCase(java.util.Locale.ROOT);
+        String licensed = MakerCheckerService.licensedModuleEnabled(action, payload);
+        if (licensed != null) {
+            actor.requireMainAdmin();
+            if (freshAuth != null) freshAuth.require("turn on licensed module " + licensed);
+            payload.put(MakerCheckerService.MAIN_ADMIN_MARKER, true);
+        }
         return service.propose(
                 request.actionType(),
                 request.resourceType(),
                 request.resourceId(),
                 request.merchantId(),
-                request.payload(),
+                payload,
                 request.reason(),
                 actor.subject()
         );
     }
+
+    static final java.util.Set<String> OWN_ENDPOINT_ACTIONS = java.util.Set.of(
+            "LARGE_PAYOUT", "DESTINATION_OPS_VERIFY", "FEE_SCHEDULE_CHANGE", "KYC_TIER_CHANGE",
+            "REVENUE_SWEEP_RECONCILE", "CUSTOMER_UNFREEZE");
 
     private static void requireMakerRole(Actor actor, String rawActionType) {
         String actionType = rawActionType == null ? "" : rawActionType.trim().toUpperCase(java.util.Locale.ROOT);
@@ -61,6 +75,13 @@ public class MakerCheckerController {
             // Asked for only through the account endpoints, which check the role rules and build the payload.
             throw com.elepay.common.ApiException.badRequest("invalid_action_type",
                     actionType + " is requested from the staff account screens, not here");
+        }
+        if (OWN_ENDPOINT_ACTIONS.contains(actionType)) {
+            // These move a merchant's or customer's money, or open the way for it, so only the endpoint that checks the
+            // owner's request (its key, IP allowlist, membership and risk checks) may build them. A hand-written
+            // payload here could pay out a merchant that never asked, or show the approver one merchant and debit another.
+            throw com.elepay.common.ApiException.badRequest("invalid_action_type",
+                    actionType + " is requested from its own screen, not here");
         }
         switch (actionType) {
             case "REVENUE_SWEEP", "LARGE_PAYOUT", "CUSTODIAN_CONFIG", "OPERATING_ACCOUNT_REGISTER",

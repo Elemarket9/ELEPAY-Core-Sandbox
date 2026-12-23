@@ -105,4 +105,28 @@ class VerificationDeliveryTest {
         assertThat(delivery.lastDispatchedForTest("email", "owner@elepay.gh").code()).isEqualTo("654321");
         assertThat(delivery.lastDispatchedForTest("sms", "+233241234567").code()).isEqualTo("123456");
     }
+
+    @Test
+    void blocksDisallowedNotificationEndpointsBeforeSendingHttp() {
+        wireMock.resetAll();
+        var env = new MockEnvironment();
+        env.setActiveProfiles("prod");
+
+        String base = "http://127.0.0.1:" + wireMock.port();
+        var delivery = new VerificationDelivery(
+                RestClient.builder(),
+                env,
+                "webhook", base + "/sms", "sms-key-123", "", "ELEPAY",
+                "webhook", base + "/email", "email-key-456", "no-reply@elepay.gh"
+        );
+        delivery.setOutboundUrlGuard(new OutboundUrlGuard(false, false));
+
+        assertThatThrownBy(() -> delivery.sendEmail("ama@elepay.gh", "Verify", "sign-in", "111222"))
+                .isInstanceOf(ApiException.class);
+        assertThatThrownBy(() -> delivery.sendSms("+233241234567", "sign-in", "333444"))
+                .isInstanceOf(ApiException.class);
+
+        wireMock.verify(0, postRequestedFor(urlEqualTo("/sms")));
+        wireMock.verify(0, postRequestedFor(urlEqualTo("/email")));
+    }
 }
