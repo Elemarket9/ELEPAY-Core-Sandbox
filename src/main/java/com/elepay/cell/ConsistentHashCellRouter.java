@@ -62,7 +62,6 @@ public class ConsistentHashCellRouter implements CellRouter {
         }
 
         if (!properties.isEnabled()) {
-            cachePutIfVersionMatches(merchantId, defaultCell, observedVersion);
             return defaultCell;
         }
 

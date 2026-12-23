@@ -496,6 +496,29 @@ public class Ledger {
                 .query(Long.class).single();
     }
 
+    /** Bucket for what a merchant owes the platform after a chargeback its balance could not cover. */
+    public static final String CHARGEBACK_DEBT = "chargeback_debt";
+
+    /**
+     * Opens (if needed) the merchant's chargeback-debt account and returns its code. It may go negative: a negative
+     * balance is the amount the merchant owes, recovered before the merchant's next payout.
+     */
+    @Transactional
+    public String openChargebackDebt(UUID merchantId) {
+        String code = code("merchant", merchantId, CHARGEBACK_DEBT, GHS);
+        db.sql("""
+                INSERT INTO ledger_account (code, owner_type, owner_id, bucket, currency, allow_negative)
+                VALUES (:code, 'merchant', :owner, :bucket, :currency, true) ON CONFLICT DO NOTHING""")
+                .param("code", code).param("owner", merchantId).param("bucket", CHARGEBACK_DEBT)
+                .param("currency", GHS).update();
+        return code;
+    }
+
+    /** Locks the merchant's chargeback-debt account and returns what the merchant owes (0 when nothing). */
+    public long lockChargebackOwed(UUID merchantId) {
+        return Math.max(0L, -lockBalance(code("merchant", merchantId, CHARGEBACK_DEBT, GHS)));
+    }
+
     /** Creates the account if needed and returns its code. */
     @Transactional
     public String open(String ownerType, UUID ownerId, String bucket, String currency) {
@@ -611,6 +634,19 @@ public class Ledger {
             throw ApiException.badRequest("invalid_amount", "Leg amount must be positive");
         }
         String preferredCode = routingKey != null ? stripedCode(baseCode, routingKey) : null;
+        if (preferredCode != null && rawBalance(preferredCode) >= amount) {
+            Optional<Account> preferred = db.sql("""
+                    SELECT id, code, owner_type, owner_id, bucket, currency, allow_negative, balance
+                    FROM ledger_account
+                    WHERE code = :preferred
+                    FOR UPDATE""")
+                    .param("preferred", preferredCode)
+                    .query(Ledger::account)
+                    .optional();
+            if (preferred.isPresent() && preferred.get().balance() >= amount) {
+                return List.of(Leg.debit(preferred.get().code(), amount));
+            }
+        }
         List<Account> candidates = new ArrayList<>(db.sql("""
                 SELECT id, code, owner_type, owner_id, bucket, currency, allow_negative, balance
                 FROM ledger_account
@@ -682,21 +718,23 @@ public class Ledger {
 
     /** Entries for one account with a running balance, newest last. */
     public List<Entry> statement(String code, Instant from, Instant to) {
+        OffsetDateTime fromTs = OffsetDateTime.ofInstant(from, java.time.ZoneOffset.UTC);
+        OffsetDateTime toTs = OffsetDateTime.ofInstant(to, java.time.ZoneOffset.UTC);
+        long opening = balanceBefore(code, fromTs);
         return db.sql("""
-                SELECT * FROM (
-                    SELECT e.transaction_id, e.line, a.code, e.currency, e.amount, t.kind, t.posted_at,
-                           sum(e.amount) OVER (ORDER BY t.posted_at, e.transaction_id, e.line) AS running,
-                           t.description
-                    FROM journal_entry e
-                    JOIN journal_transaction t ON t.id = e.transaction_id
-                    JOIN ledger_account a ON a.id = e.account_id
-                    WHERE a.code = :code
-                ) s
-                WHERE s.posted_at >= :from AND s.posted_at < :to
-                ORDER BY s.posted_at, s.transaction_id, s.line""")
+                SELECT e.transaction_id, e.line, a.code, e.currency, e.amount, t.kind, t.posted_at,
+                       CAST(:opening AS bigint) + sum(e.amount) OVER (ORDER BY t.posted_at, e.transaction_id, e.line) AS running,
+                       t.description
+                FROM journal_entry e
+                JOIN journal_transaction t ON t.id = e.transaction_id
+                JOIN ledger_account a ON a.id = e.account_id
+                WHERE a.code = :code
+                  AND t.posted_at >= :from AND t.posted_at < :to
+                ORDER BY t.posted_at, e.transaction_id, e.line""")
                 .param("code", code)
-                .param("from", OffsetDateTime.ofInstant(from, java.time.ZoneOffset.UTC))
-                .param("to", OffsetDateTime.ofInstant(to, java.time.ZoneOffset.UTC))
+                .param("opening", opening)
+                .param("from", fromTs)
+                .param("to", toTs)
                 .query((rs, i) -> new Entry(rs.getObject(1, UUID.class), rs.getInt(2), rs.getString(3),
                         rs.getString(4), rs.getLong(5), rs.getString(6), rs.getObject(7, OffsetDateTime.class),
                         rs.getLong(8), rs.getString(9)))
@@ -714,6 +752,20 @@ public class Ledger {
                         rs.getString(4), rs.getLong(5), rs.getString(6), rs.getObject(7, OffsetDateTime.class),
                         rs.getLong(8), rs.getString(9)))
                 .list();
+    }
+
+    /** Read the journal currency for single-currency postings; never guess for incomplete or mixed entries. */
+    public Map<UUID, String> singleCurrencies(Collection<UUID> transactionIds) {
+        if (transactionIds.isEmpty()) return Map.of();
+        Map<UUID, String> currencies = new HashMap<>();
+        db.sql("""
+                SELECT transaction_id, min(currency::text) AS currency FROM journal_entry
+                WHERE transaction_id IN (:transactions)
+                GROUP BY transaction_id HAVING count(DISTINCT currency) = 1""")
+                .param("transactions", transactionIds)
+                .query((rs, i) -> Map.entry(rs.getObject("transaction_id", UUID.class), rs.getString("currency").trim()))
+                .list().forEach(entry -> currencies.put(entry.getKey(), entry.getValue()));
+        return currencies;
     }
 
     /** Integrity summary: projection drift and global balance per currency. */

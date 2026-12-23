@@ -409,6 +409,8 @@ describe("posOfflineEngine (Phase 8 POS Offline Queue + Phases 2 & 5 helpers)", 
     );
 
     expect(sentKeys).toEqual(["idem-1", "idem-2", "idem-3"]);
+    expect(sendFn.mock.calls.map(([payload]) => payload.tillSaleEpochMillis))
+      .toEqual(state.queue.map((entry) => entry.queuedAt));
     expect(firstPass.failed).toBe(1);
     expect(firstPass.synced).toBe(1);
     expect(firstPass.stoppedByError).toBeInstanceOf(ApiError);

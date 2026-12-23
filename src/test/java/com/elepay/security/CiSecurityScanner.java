@@ -59,7 +59,15 @@ public class CiSecurityScanner {
             new PatternRule("SEC-003", "GitHub Personal Access Token detected", FindingSeverity.CRITICAL,
                     Pattern.compile("ghp_[A-Za-z0-9_]{36}")),
             new PatternRule("SEC-004", "Hardcoded API password or token assignment", FindingSeverity.HIGH,
-                    Pattern.compile("(?i)(password|secret|api_key|apikey)\\s*=\\s*[\"'][A-Za-z0-9!@#$%^&*()_+]{8,}[\"']"))
+                    Pattern.compile("(?i)(password|secret|api_key|apikey)\\s*=\\s*[\"'][A-Za-z0-9!@#$%^&*()_+]{8,}[\"']")),
+            new PatternRule("SEC-005", "Typed private key PEM block detected", FindingSeverity.CRITICAL,
+                    Pattern.compile("-----BEGIN (ENCRYPTED PRIVATE|DSA PRIVATE|EC PRIVATE|RSA PRIVATE|OPENSSH PRIVATE) KEY-----")),
+            new PatternRule("PQC-001", "Weak or deprecated cryptographic primitive detected (use SHA-256+/AES-256-GCM/TLSv1.3)",
+                    FindingSeverity.HIGH,
+                    Pattern.compile("MessageDigest\\.getInstance\\(\\s*\"(MD5|SHA-?1)\"|Cipher\\.getInstance\\(\\s*\"(DES|DESede|RC4|AES/ECB)|SSLContext\\.getInstance\\(\\s*\"(SSLv3|TLSv1(\\.1)?)\"")),
+            new PatternRule("PQC-002", "Disabled TLS certificate or hostname verification detected",
+                    FindingSeverity.HIGH,
+                    Pattern.compile("NonValidatingFactory|AllowAllHostnameVerifier|NoopHostnameVerifier"))
     );
 
     private static final Pattern FINANCIAL_FLOAT_PATTERN = Pattern.compile("(?i)(float|double)\\s+(amount|balance|pesewas|cedis|fee|rate)");

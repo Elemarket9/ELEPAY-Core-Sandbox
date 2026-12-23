@@ -1,28 +1,41 @@
 import { defaultCurrencySymbolFor, getMobileConfig } from "./config";
 
-/** Formats integer minor units (pesewas) without floating point arithmetic. */
+/** Formats integer minor units using configured currency decimal precision. */
 export function formatMoney(minor: number, currency?: string): string {
   const cfg = getMobileConfig();
   const code = (currency ?? cfg.currencyCode).trim().toUpperCase();
+  const minorUnits = Math.max(0, Math.min(4, cfg.currencyMinorUnits));
+  const divisor = 10 ** minorUnits;
   const negative = minor < 0;
   const abs = Math.abs(Math.trunc(minor));
-  const whole = Math.floor(abs / 100);
+  const whole = Math.floor(abs / divisor);
   const formattedWhole = String(whole).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-  const cents = String(abs % 100).padStart(2, "0");
   const symbol = code === cfg.currencyCode ? cfg.currencySymbol : defaultCurrencySymbolFor(code);
-  return `${negative ? "-" : ""}${symbol}${formattedWhole}.${cents}`;
+  if (minorUnits === 0) return `${negative ? "-" : ""}${symbol}${formattedWhole}`;
+  const frac = String(abs % divisor).padStart(minorUnits, "0");
+  return `${negative ? "-" : ""}${symbol}${formattedWhole}.${frac}`;
 }
 
-/** Parses a user-entered cedi amount ("12", "12.5", "12.50") into pesewas, or null if invalid. */
+/** Formats integer minor units as a plain decimal string for form inputs (e.g. "12.50"). */
+export function formatMinorToInput(minor: number): string {
+  const minorUnits = Math.max(0, Math.min(4, getMobileConfig().currencyMinorUnits));
+  const divisor = 10 ** minorUnits;
+  return (minor / divisor).toFixed(minorUnits);
+}
+
+/** Parses a user-entered currency amount ("12", "12.5", "12.50") into minor units, or null if invalid. */
 export function parseMoney(input: string): number | null {
+  const minorUnits = Math.max(0, Math.min(4, getMobileConfig().currencyMinorUnits));
+  const divisor = 10 ** minorUnits;
   const raw = input.trim();
+  const fracPattern = minorUnits > 0 ? `(\\.\\d{1,${minorUnits}})?` : "";
   // Only remove commas from unambiguous thousands groups.
-  const trimmed = /^\d{1,3}(,\d{3})+(\.\d{1,2})?$/.test(raw)
+  const trimmed = new RegExp(`^\\d{1,3}(,\\d{3})+${fracPattern}$`).test(raw)
     ? raw.replace(/,/g, "")
     : raw;
-  if (!/^\d{1,9}(\.\d{1,2})?$/.test(trimmed)) return null;
+  if (!new RegExp(`^\\d{1,9}${fracPattern}$`).test(trimmed)) return null;
   const [whole, frac = ""] = trimmed.split(".");
-  return Number(whole) * 100 + Number(frac.padEnd(2, "0"));
+  return Number(whole) * divisor + (minorUnits > 0 ? Number(frac.padEnd(minorUnits, "0")) : 0);
 }
 
 /** Normalizes a phone number to <countryCode><nationalNumber> using configured country prefix rules. */

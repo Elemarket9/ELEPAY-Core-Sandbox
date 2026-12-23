@@ -133,9 +133,9 @@ class MakerCheckerAndApiKeyIT extends PostgresTestBase {
             assertThatThrownBy(() -> makerChecker.propose(
                     "MODULE_ENABLE",
                     "module",
-                    "lending",
+                    "ussd",
                     null,
-                    Map.of("module", "lending"),
+                    Map.of("module", "ussd"),
                     "Attempt to enable unloaded module",
                     "ops-maker-unloaded"))
                     .isInstanceOf(ApiException.class)
@@ -148,8 +148,8 @@ class MakerCheckerAndApiKeyIT extends PostgresTestBase {
                         id, action_type, resource_type, resource_id, merchant_id,
                         payload, reason, status, proposed_by, proposed_at, expires_at
                     ) VALUES (
-                        :id, 'MODULE_ENABLE', 'module', 'lending', NULL,
-                        CAST('{"module":"lending"}' AS jsonb), 'Pre-queued unloaded module', 'PENDING',
+                        :id, 'MODULE_ENABLE', 'module', 'ussd', NULL,
+                        CAST('{"module":"ussd"}' AS jsonb), 'Pre-queued unloaded module', 'PENDING',
                         'ops-maker-prequeued', now(), now() + interval '24 hours'
                     )""")
                     .param("id", preQueuedId)

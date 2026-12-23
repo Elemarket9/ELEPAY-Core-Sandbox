@@ -434,6 +434,20 @@ class RestaurantTablePhase4Test extends PostgresTestBase {
     }
 
     @Test
+    void duplicateNumbersRespectLegacyAndUnassignedBranches() {
+        var unassigned = tableService.createTable(merchantId, floorPlanId, "T-LEGACY", 4);
+        assertThatThrownBy(() -> tableService.createTable(merchantId, floorPlanId, "T-LEGACY", 4))
+                .isInstanceOf(ApiException.class).hasMessageContaining("already exists in this branch");
+        db.sql("UPDATE restaurant_table SET waiter_branch_id = :b WHERE id = :t")
+                .param("b", branchAId).param("t", unassigned.id()).update();
+        assertThatThrownBy(() -> tableService.createTable(merchantId, floorPlanId, "T-LEGACY", 4, branchAId))
+                .isInstanceOf(ApiException.class).hasMessageContaining("already exists in this branch");
+        assertThat(tableService.createTable(merchantId, floorPlanId, "T-LEGACY", 4, branchBId).branchId())
+                .isEqualTo(branchBId);
+        assertThat(tableService.createTable(merchantId, floorPlanId, "T-LEGACY", 4).branchId()).isNull();
+    }
+
+    @Test
     @DisplayName("Branch filtering & adversarial cross-branch / cross-merchant isolation on move, merge, and print-bill")
     void branchFilteringAndAdversarialBranchIsolation() {
         var branchATable1 = tableService.createTable(merchantId, floorPlanId, "BR-A1", 4, branchAId);

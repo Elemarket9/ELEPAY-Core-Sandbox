@@ -38,15 +38,28 @@ public class Webhooks implements OutboxConsumer {
     private final org.apache.hc.client5.http.impl.classic.CloseableHttpClient transport;
     private final boolean enabled;
     private final int maxAttempts;
+    private final int connectTimeoutSeconds;
+    private final int readTimeoutSeconds;
     private final TransactionTemplate tx;
+
+    public record DeliveryAttempt(
+            UUID eventId, UUID endpointId, UUID merchantId, String eventType, String url,
+            String signature, String payload, Integer responseCode, String responseBody,
+            int durationMs, String status, int attemptNumber) {}
 
     private final com.elepay.common.OutboundUrlGuard guard;
     private com.elepay.common.SecretProtector secrets;
+    private org.springframework.context.ApplicationEventPublisher events;
 
     /** Signing secrets are envelope-encrypted at rest when a protector is configured (bug-hunt II, W3). */
     @Autowired(required = false)
     void setSecretProtector(com.elepay.common.SecretProtector secrets) {
         this.secrets = secrets;
+    }
+
+    @Autowired(required = false)
+    void setEvents(org.springframework.context.ApplicationEventPublisher events) {
+        this.events = events;
     }
 
     private String protect(String secret, UUID endpointId) {
@@ -101,6 +114,8 @@ public class Webhooks implements OutboxConsumer {
         this.tx = tm != null ? new TransactionTemplate(tm) : null;
         int connTimeout = Math.max(1, connectTimeoutSeconds);
         int readTimeout = Math.max(1, readTimeoutSeconds);
+        this.connectTimeoutSeconds = connTimeout;
+        this.readTimeoutSeconds = readTimeout;
         var dns = new org.apache.hc.client5.http.DnsResolver() {
             @Override public java.net.InetAddress[] resolve(String host) throws java.net.UnknownHostException {
                 return guard.resolveForConnection(host);
@@ -274,23 +289,29 @@ public class Webhooks implements OutboxConsumer {
         }
     }
 
+    /** Derives claim lease from configured connect/read timeouts so raising timeouts cannot cause mid-batch re-claims. */
+    long claimLeaseSeconds(int limit) {
+        long perDelivery = (long) connectTimeoutSeconds * 2L + (long) readTimeoutSeconds + 1L;
+        return 60L + perDelivery * Math.max(1, limit);
+    }
+
     public int sendBatch(int limit) {
-        record Pending(UUID event, UUID endpoint, String url, String secret, String body, int attempts,
-                       java.time.OffsetDateTime claimedUntil) {}
-        // The claim must outlive the whole batch (each send can take up to 15 s), or another instance re-claims
-        // and re-sends deliveries still in progress here (duplicate webhooks).
-        long leaseSeconds = 60L + 16L * limit;
+        record Pending(UUID event, UUID endpoint, UUID merchantId, String eventType, String url, String secret,
+                       String body, int attempts, java.time.OffsetDateTime claimedUntil) {}
+        long leaseSeconds = claimLeaseSeconds(limit);
         List<Pending> batch = inTx(() -> {
             List<Pending> claimed = db.sql("""
-                    SELECT d.event_id, d.endpoint_id, w.url, w.secret, e.payload::text, d.attempts
+                    SELECT d.event_id, d.endpoint_id, w.merchant_id, e.event_type, w.url, w.secret,
+                           e.payload::text, d.attempts
                     FROM webhook_delivery d JOIN webhook_endpoint w ON w.id = d.endpoint_id
                     JOIN outbox_event e ON e.id = d.event_id
                     WHERE d.status = 'pending' AND w.active AND w.environment = 'live' AND d.next_attempt_at <= now()
                     ORDER BY d.next_attempt_at LIMIT :limit FOR UPDATE OF d SKIP LOCKED""")
                     .param("limit", limit)
                     .query((rs, i) -> new Pending(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class),
-                            rs.getString(3), reveal(rs.getString(4), rs.getObject(2, UUID.class)), rs.getString(5),
-                            rs.getInt(6), null))
+                            rs.getObject(3, UUID.class), rs.getString(4), rs.getString(5),
+                            reveal(rs.getString(6), rs.getObject(2, UUID.class)), rs.getString(7),
+                            rs.getInt(8), null))
                     .list();
             List<Pending> leased = new java.util.ArrayList<>(claimed.size());
             for (Pending p : claimed) {
@@ -301,7 +322,8 @@ public class Webhooks implements OutboxConsumer {
                         RETURNING next_attempt_at""")
                         .param("lease", leaseSeconds).param("e", p.event()).param("w", p.endpoint())
                         .query(java.time.OffsetDateTime.class).single();
-                leased.add(new Pending(p.event(), p.endpoint(), p.url(), p.secret(), p.body(), p.attempts(), until));
+                leased.add(new Pending(p.event(), p.endpoint(), p.merchantId(), p.eventType(), p.url(), p.secret(),
+                        p.body(), p.attempts(), until));
             }
             return leased;
         });
@@ -309,17 +331,20 @@ public class Webhooks implements OutboxConsumer {
 
         int delivered = 0;
         for (Pending p : batch) {
+            long start = System.currentTimeMillis();
             Integer status = null;
             String error = null;
+            String signature = null;
             String unsafe = guard.problem(p.url());
             if (unsafe != null) {
                 error = "Blocked destination: " + unsafe;
             } else try {
                 long t = System.currentTimeMillis() / 1000;
+                signature = "t=" + t + ",v1=" + sign(p.secret(), t + "." + p.body());
                 status = http.post().uri(java.net.URI.create(p.url().trim()))
                         .header("Content-Type", "application/json")
                         .header("Elepay-Event-Id", p.event().toString())
-                        .header("Elepay-Signature", "t=" + t + ",v1=" + sign(p.secret(), t + "." + p.body()))
+                        .header("Elepay-Signature", signature)
                         .body(p.body())
                         .retrieve().toBodilessEntity().getStatusCode().value();
             } catch (org.springframework.web.client.RestClientResponseException e) {
@@ -328,18 +353,34 @@ public class Webhooks implements OutboxConsumer {
             } catch (RuntimeException e) {
                 error = "Webhook transport failed: " + e.getClass().getSimpleName();
             }
+            int durationMs = (int) Math.max(0L, System.currentTimeMillis() - start);
             boolean ok = status != null && status >= 200 && status < 300;
             if (ok) delivered++;
             String next = ok ? "delivered" : (p.attempts() + 1 >= maxAttempts ? "dead" : "pending");
+            String logStatus = ok ? "DELIVERED" : (p.attempts() + 1 >= maxAttempts ? "DEAD" : "RETRYING");
+            String responseBody = ok
+                    ? "Receiver returned HTTP " + status
+                    : (error != null ? error : "Receiver returned HTTP " + status);
             Integer finalStatus = status;
             String finalError = error;
-            inTxVoid(() -> db.sql("""
-                    UPDATE webhook_delivery SET status = :status, attempts = attempts + 1, last_status = :code,
-                           last_error = :err, delivered_at = CASE WHEN :ok THEN now() END,
-                           next_attempt_at = now() + make_interval(secs => least(3600, 5 * power(2, attempts)))
-                    WHERE event_id = :e AND endpoint_id = :w AND status = 'pending' AND next_attempt_at = :claim""")
-                    .param("status", next).param("code", finalStatus).param("err", finalError).param("ok", ok)
-                    .param("e", p.event()).param("w", p.endpoint()).param("claim", p.claimedUntil()).update());
+            String finalSignature = signature;
+            inTxVoid(() -> {
+                int updated = db.sql("""
+                        UPDATE webhook_delivery SET status = :status, attempts = attempts + 1, last_status = :code,
+                               last_error = :err, delivered_at = CASE WHEN :ok THEN now() END,
+                               next_attempt_at = now() + make_interval(secs => least(3600, 5 * power(2, attempts)))
+                        WHERE event_id = :e AND endpoint_id = :w AND status = 'pending' AND next_attempt_at = :claim""")
+                        .param("status", next).param("code", finalStatus).param("err", finalError).param("ok", ok)
+                        .param("e", p.event()).param("w", p.endpoint()).param("claim", p.claimedUntil()).update();
+                if (updated > 0) {
+                    recordDeliveryOutcome(p.endpoint(), ok);
+                    if (events != null) {
+                        events.publishEvent(new DeliveryAttempt(p.event(), p.endpoint(), p.merchantId(),
+                                p.eventType(), p.url(), finalSignature, p.body(), finalStatus, responseBody,
+                                durationMs, logStatus, p.attempts() + 1));
+                    }
+                }
+            });
             if (!ok) log.info("Webhook {} endpoint {} failed: {} {}", p.event(), p.endpoint(), status, error);
         }
         return delivered;

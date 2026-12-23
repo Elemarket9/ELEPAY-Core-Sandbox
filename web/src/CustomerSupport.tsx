@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from "react";
-import { api } from "./api";
+import { useRef, useState, type FormEvent } from "react";
+import { api, newKey } from "./api";
 import { COMPLAINT_TYPES } from "./Complaints";
 import { PaymentStops } from "./PaymentStops";
 
@@ -22,6 +22,7 @@ export function CustomerSupport({ canSupport, canFreeze, describeOutcome }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  const complaintRetry = useRef<{ payload: string; key: string } | null>(null);
 
   async function run(action: () => Promise<string | null>) {
     setBusy(true);
@@ -67,7 +68,11 @@ export function CustomerSupport({ canSupport, canFreeze, describeOutcome }: {
       } else if (task === "pin") {
         done = describeOutcome(await api(`${base}/ussd-pin/reset`, { method: "POST" }), "PIN reset.");
       } else if (task === "complaint") {
-        await api("/v1/complaints", { body: { type, description: reason, customerId: customer.id } });
+        const body = { type, description: reason, customerId: customer.id };
+        const payload = JSON.stringify(body);
+        if (complaintRetry.current?.payload !== payload) complaintRetry.current = { payload, key: newKey() };
+        await api("/v1/complaints", { body, idempotencyKey: complaintRetry.current.key });
+        complaintRetry.current = null;
         done = "Complaint logged.";
       } else {
         const status = customer.status === "active" ? "frozen" : "active";

@@ -33,6 +33,8 @@ const MAKER_CHECKER_ACTION_TYPES = [
   "VELOCITY_CEILING_CHANGE",
   "PHONE_CHANGE",
   "REVENUE_SWEEP",
+  "REVENUE_SWEEP_RECONCILE",
+  "CUSTOMER_UNFREEZE",
   "OPERATING_ACCOUNT_REGISTER",
   "KYC_TIER_CHANGE",
   "PLATFORM_SETTING_CHANGE",
@@ -92,5 +94,19 @@ describe("merchant onboarding description", () => {
       .toBe("Waiting for ops review");
     expect(screeningLabel({ kind: "pep_screening_failed", status: "open", detail: "high", created_at: "" }))
       .toBe("Onboarding screening could not complete");
+  });
+});
+
+describe("filterOnboardingByTrack", () => {
+  it("separates restaurant pilot and standard KYB merchant applications", async () => {
+    const { filterOnboardingByTrack } = await import("./Ops");
+    const rows = [
+      { id: "1", restaurantPilot: true },
+      { id: "2", restaurantPilot: false },
+      { id: "3" },
+    ];
+    expect(filterOnboardingByTrack(rows, "all").map((r) => r.id)).toEqual(["1", "2", "3"]);
+    expect(filterOnboardingByTrack(rows, "pilot").map((r) => r.id)).toEqual(["1"]);
+    expect(filterOnboardingByTrack(rows, "standard").map((r) => r.id)).toEqual(["2", "3"]);
   });
 });

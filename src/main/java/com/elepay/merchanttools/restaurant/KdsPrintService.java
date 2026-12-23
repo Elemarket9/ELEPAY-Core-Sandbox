@@ -95,7 +95,7 @@ public class KdsPrintService {
 
     private record ReceiptOrderHead(String orderNumber, UUID branchId, long subtotalPesewas, long discountPesewas,
                                     long taxPesewas, long tipPesewas, long totalPesewas, long paidPesewas,
-                                    long changePesewas, String orderType, OffsetDateTime createdAt) {}
+                                    long changePesewas, String status, String orderType, OffsetDateTime createdAt) {}
 
     /** Print jobs for a newly created ticket: printing stations always, screen stations whose screen is down. */
     @Transactional
@@ -165,7 +165,7 @@ public class KdsPrintService {
                 .param("s", stationId).param("t", ticketId).param("content", content).update();
     }
 
-    /** Enqueues a customer receipt print job to be claimed by a cashier terminal in the order's branch. */
+    /** Enqueues a paid-order receipt for a cashier terminal in the order's branch. */
     @Transactional
     public PrintJob enqueueReceipt(UUID merchantId, UUID orderId, boolean reprint, Integer paperWidth) {
         int width = paperWidth == null ? 42 : paperWidth;
@@ -174,12 +174,16 @@ public class KdsPrintService {
         }
         ReceiptOrderHead order = db.sql("""
             SELECT order_number, branch_id, subtotal_pesewas, discount_pesewas, tax_pesewas, tip_pesewas,
-                   total_pesewas, paid_pesewas, change_pesewas, order_type, created_at
+                   total_pesewas, paid_pesewas, change_pesewas, status, order_type, created_at
             FROM pos_order
             WHERE id = :orderId AND merchant_id = :merchantId
             """).param("orderId", orderId).param("merchantId", merchantId)
                 .query(ReceiptOrderHead.class).optional()
                 .orElseThrow(() -> ApiException.notFound("Order not found"));
+
+        if (!"PAID".equals(order.status())) {
+            throw ApiException.conflict("order_unpaid", "Payment is not complete; print a table bill instead.");
+        }
 
         List<ReceiptText.Line> lines = db.sql("""
             SELECT quantity, item_name, total_pesewas
@@ -243,10 +247,22 @@ public class KdsPrintService {
 
     @Transactional
     public PrintJob reprint(UUID ticketId, UUID stationId) {
-        String printer = db.sql("SELECT printer_address FROM restaurant_kitchen_station WHERE id = :s AND active")
-                .param("s", stationId).query(String.class).optional().orElse(null);
-        if (printer == null)
-            throw ApiException.unprocessable("station_has_no_printer", "This station has no printer set up");
+        record Target(String printerAddress, boolean active) {}
+        Target target = db.sql("""
+                SELECT s.printer_address, s.active
+                FROM restaurant_kds_ticket t
+                JOIN restaurant_kitchen_station s ON s.merchant_id = t.merchant_id
+                LEFT JOIN pos_order o ON o.id = t.order_id
+                WHERE t.id = :t AND s.id = :s AND (s.branch_id IS NULL OR s.branch_id = o.branch_id)
+                """).param("t", ticketId).param("s", stationId).query(Target.class).optional()
+                .orElseThrow(() -> ApiException.notFound("Station not found for this ticket"));
+        if (!target.active() || target.printerAddress() == null)
+            throw ApiException.unprocessable("station_has_no_printer", "This station has no active printer set up");
+        boolean hasDishes = db.sql("""
+                SELECT EXISTS (SELECT 1 FROM restaurant_kds_item
+                    WHERE ticket_id = :t AND station_id = :s AND item_status <> 'CANCELLED')
+                """).param("t", ticketId).param("s", stationId).query(Boolean.class).single();
+        if (!hasDishes) throw ApiException.conflict("station_has_no_dishes", "No dishes on this ticket belong to the station");
         return get(enqueue(ticketId, stationId, "REPRINT")).orElseThrow();
     }
 
@@ -419,9 +435,20 @@ public class KdsPrintService {
 
     /** Jobs that gave up, shown on kitchen screens so staff can fix the printer and reprint. */
     public List<PrintJob> recentFailures(UUID merchantId) {
-        return db.sql(JOB + """
+        return recentFailures(merchantId, null);
+    }
+
+    public List<PrintJob> recentFailures(UUID merchantId, UUID branchId) {
+        String branchJoin = branchId == null ? "" : """
+            LEFT JOIN restaurant_kds_ticket t ON t.id = j.ticket_id
+            LEFT JOIN pos_order o ON o.id = t.order_id
+            LEFT JOIN pos_order ro ON ro.id = j.order_id
+            """;
+        String filter = branchId == null ? "" : " AND COALESCE(j.branch_id, s.branch_id, o.branch_id, ro.branch_id) = :branch";
+        var query = db.sql(JOB + branchJoin + """
              WHERE j.merchant_id = :m AND j.status = 'FAILED' AND j.created_at > now() - interval '3 hours'
-             ORDER BY j.created_at DESC LIMIT 20
-            """).param("m", merchantId).query(PrintJob.class).list();
+            """ + filter + " ORDER BY j.created_at DESC LIMIT 20").param("m", merchantId);
+        if (branchId != null) query = query.param("branch", branchId);
+        return query.query(PrintJob.class).list();
     }
 }

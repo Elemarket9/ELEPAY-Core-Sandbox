@@ -63,7 +63,8 @@ public class KillSwitchService {
     public static final Set<String> CUSTODIAL_ONLY_SWITCHES = Set.of(
             CARD_PAYMENTS, MOBILE_MONEY_COLLECTIONS, MOBILE_MONEY_PAYOUTS, CHECKOUT,
             "consumer-wallet", "consumer-w2w", "ussd", "mandates", "fx", "fx-trading",
-            "lending", "virtual-cards", "bill-payments", "agent-banking");
+            "lending", "virtual-cards", "bill-payments", "agent-banking",
+            "credit", "stored-value", "rolling-reserves");
 
     /**
      * The switch that governs NEW money movement on a rail, or null when none applies. Refunds are never
@@ -88,6 +89,20 @@ public class KillSwitchService {
         }
         String key = railSwitch(direction, rail);
         return key == null || isModuleEnabled(key);
+    }
+
+    /**
+     * Product modules that need a licence or regulator confirmation before they may run (Bank of Ghana Digital
+     * Credit Services licence, e-money position for stored value, agent and bill-payment approvals). Their code is
+     * installed inert; each switch starts off and only the single main administrator, after a fresh sign-in and
+     * through dual control, may turn one on. Any operations administrator may turn one off.
+     */
+    public static final Set<String> LICENSED_MODULES = Set.of(
+            "lending", "credit", "growth", "bill-payments", "agent-banking", "stored-value",
+            "rolling-reserves");
+
+    public static boolean isLicensedModule(String moduleKey) {
+        return moduleKey != null && LICENSED_MODULES.contains(moduleKey.trim().toLowerCase(Locale.ROOT));
     }
 
     public static final Map<String, String> OPTIONAL_MODULE_CONFIG_BEANS = Map.of(
@@ -138,7 +153,7 @@ public class KillSwitchService {
 
     /** True when this switch moves or holds funds and the deployment is non-custodial, so it cannot be turned on. */
     public boolean isLockedOffByCustody(String moduleKey) {
-        return moduleKey != null && forcedOffByCustody(moduleKey.toLowerCase(Locale.ROOT));
+        return moduleKey != null && forcedOffByCustody(moduleKey.trim().toLowerCase(Locale.ROOT));
     }
 
     @Autowired(required = false)
@@ -159,17 +174,24 @@ public class KillSwitchService {
         return ctx.containsBean(fqnBeanName) || ctx.containsBean(shortBeanName);
     }
 
+    /** Returns true only for known canonical kill-switch module keys (rejects unknown keys and aliases like bills/agents). */
+    public boolean isValidModuleKey(String moduleKey) {
+        return moduleKey != null && configuredDefaults.containsKey(moduleKey.trim().toLowerCase(Locale.ROOT));
+    }
+
     /** Returns true if the kill-switch module key maps to a loaded module (or core module). */
     public boolean isModuleLoadedForKillSwitch(String moduleKey) {
         if (moduleKey == null) return false;
-        String optionalModule = switch (moduleKey.toLowerCase(Locale.ROOT)) {
+        String key = moduleKey.trim().toLowerCase(Locale.ROOT);
+        if (!configuredDefaults.containsKey(key)) return false;
+        String optionalModule = switch (key) {
             case "pos", "restaurant", "merchanttools", POS_ELEPAY_TENDERS, POS_RECORDED_TENDERS -> "merchanttools";
             case "lending" -> "lending";
             case "credit" -> "credit";
             case "ussd" -> "ussd";
             case "growth" -> "growth";
-            case "bill-payments", "bills" -> "bills";
-            case "agent-banking", "agents" -> "agents";
+            case "bill-payments" -> "bills";
+            case "agent-banking" -> "agents";
             default -> null;
         };
         return optionalModule == null || isOptionalModuleLoaded(optionalModule);
@@ -186,7 +208,7 @@ public class KillSwitchService {
             case "lending" -> isModuleEnabled("lending");
             case "credit" -> isModuleEnabled("lending") && isModuleEnabled("credit");
             case "ussd" -> isModuleEnabled("ussd") && isConsumerWalletEnabled();
-            case "growth" -> isConsumerWalletEnabled();
+            case "growth" -> isConsumerWalletEnabled() && isModuleEnabled("growth");
             case "bills" -> isModuleEnabled("bill-payments");
             case "agents" -> isModuleEnabled("agent-banking");
             default -> true;
@@ -251,6 +273,11 @@ public class KillSwitchService {
         Map<String, Boolean> defaults = new LinkedHashMap<>();
         // Default-off non-Stage-1 modules
         defaults.put("lending", !strictStage1);
+        defaults.put("credit", !strictStage1);
+        defaults.put("growth", !strictStage1);
+        defaults.put("rolling-reserves", !strictStage1);
+        // Customer stored value (gift cards, store credit) waits for BoG's e-money confirmation in every deployment.
+        defaults.put("stored-value", false);
         defaults.put("virtual-cards", !strictStage1);
         defaults.put("bill-payments", !strictStage1);
         defaults.put("agent-banking", !strictStage1);
@@ -366,12 +393,12 @@ public class KillSwitchService {
 
     public boolean isModuleEnabled(String moduleKey) {
         if (controlsUnreadable) return false;
-        if (moduleKey == null) return true;
-        String key = moduleKey.toLowerCase(Locale.ROOT);
+        if (moduleKey == null || moduleKey.isBlank()) return false;
+        String key = moduleKey.trim().toLowerCase(Locale.ROOT);
         if (forcedOffByCustody(key)) return false;
         if (redis != null) {
             if (!redisBreaker.allow()) {
-                return moduleStates.getOrDefault(key, true);
+                return moduleFallbackFromDbOrCache(key);
             }
             try {
                 String redisVal = redis.opsForValue().get(REDIS_MODULE_PREFIX + key);
@@ -381,12 +408,46 @@ public class KillSwitchService {
                     moduleStates.put(key, enabled);
                     return enabled;
                 }
+                Boolean recorded = moduleEnabledInDatabase(key);
+                if (recorded != null) {
+                    moduleStates.put(key, recorded);
+                    return recorded;
+                }
             } catch (Exception e) {
                 redisBreaker.failure();
-                return moduleStates.getOrDefault(key, true);
+                return moduleFallbackFromDbOrCache(key);
             }
         }
-        return moduleStates.getOrDefault(key, true);
+        return moduleStates.getOrDefault(key, !isLicensedModule(key));
+    }
+
+    private boolean moduleFallbackFromDbOrCache(String key) {
+        Boolean recorded = moduleEnabledInDatabase(key);
+        if (recorded != null) {
+            moduleStates.put(key, recorded);
+            return recorded;
+        }
+        if (isLicensedModule(key)) {
+            return false;
+        }
+        Boolean cached = moduleStates.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        return !redisObservedHealthy;
+    }
+
+    private Boolean moduleEnabledInDatabase(String key) {
+        if (db == null) return null;
+        try {
+            return db.sql("SELECT enabled FROM module_kill_switch WHERE module_key = :k")
+                    .param("k", key)
+                    .query(Boolean.class)
+                    .optional()
+                    .orElse(null);
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     public boolean isConsumerWalletEnabled() {
@@ -395,7 +456,10 @@ public class KillSwitchService {
 
     @Transactional
     public void setModuleEnabled(String moduleKey, boolean enabled, String reason, String actor) {
-        String key = moduleKey.toLowerCase(Locale.ROOT);
+        if (!isValidModuleKey(moduleKey)) {
+            throw ApiException.badRequest("invalid_module", "Unknown module key: " + moduleKey);
+        }
+        String key = moduleKey.trim().toLowerCase(Locale.ROOT);
         if (enabled && forcedOffByCustody(key)) {
             throw ApiException.conflict(PaymentCustody.ERROR_CODE,
                     "Module '" + key + "' moves or holds customer funds and cannot be enabled while "
@@ -469,7 +533,21 @@ public class KillSwitchService {
 
         // 1. Lending & Credit
         if (path.startsWith("/v1/credit") || path.startsWith("/v1/ops/credit")) {
-            return (isOptionalModuleLoaded("credit") && isModuleEnabled("lending")) ? null : "lending";
+            if (!(isOptionalModuleLoaded("credit") && isModuleEnabled("lending"))) return "lending";
+            return isModuleEnabled("credit") ? null : "credit";
+        }
+        // 1a. Licensed modules switched on only by the main administrator (LICENSED_MODULES).
+        if (path.startsWith("/v1/growth") || path.startsWith("/v1/savings-goals") || path.startsWith("/v1/spending")) {
+            // Savings goals and spending insights sit on the consumer wallet, so they need it switched on too.
+            return (isOptionalModuleLoaded("growth") && isConsumerWalletEnabled() && isModuleEnabled("growth"))
+                    ? null : "growth";
+        }
+        if (path.startsWith("/v1/gift-cards") || path.startsWith("/v1/store-credit")
+                || path.matches("/v1/customers/[^/]+/(gift-cards|store-credit)(/.*)?")) {
+            return isModuleEnabled("stored-value") ? null : "stored-value";
+        }
+        if (path.startsWith("/v1/ops/rolling-reserves") || path.matches("/v1/merchants/[^/]+/rolling-reserves(/.*)?")) {
+            return isModuleEnabled("rolling-reserves") ? null : "rolling-reserves";
         }
         if (path.startsWith("/v1/lending") || path.startsWith("/v1/loans")
                 || path.startsWith("/v1/ops/lending")) {
@@ -543,7 +621,11 @@ public class KillSwitchService {
                 || (path.startsWith("/v1/checkouts/") && path.endsWith("/pay/wallet"))) {
             return isConsumerWalletEnabled() ? null : "consumer-w2w";
         }
-        // 8. Consumer USSD
+        // 8. Merchant USSD is a checkout channel; it does not authenticate an ELEPAY wallet.
+        if ("/v1/ussd/merchant-bills".equals(path)) {
+            return (isOptionalModuleLoaded("ussd") && isModuleEnabled("ussd")) ? null : "ussd";
+        }
+        // Consumer USSD
         if (path.startsWith("/v1/ussd")) {
             return (isOptionalModuleLoaded("ussd") && isModuleEnabled("ussd") && isConsumerWalletEnabled()) ? null : "ussd";
         }
@@ -567,10 +649,20 @@ public class KillSwitchService {
             try {
                 String redisVal = redis.opsForValue().get(REDIS_GLOBAL_KEY);
                 redisObservedHealthy = true;
+                if ("true".equalsIgnoreCase(redisVal)) {
+                    globalFrozen.set(true);
+                    return true;
+                }
+                // Redis only speeds the switch up. A "false" or a missing key can come from a write that was skipped
+                // or lost, so the database, the record of truth, decides before a freeze is let go (audit 2026-12-20, R2).
+                Boolean recorded = globalFrozenInDatabase();
+                if (recorded != null) {
+                    globalFrozen.set(recorded);
+                    return recorded;
+                }
                 if (redisVal != null) {
-                    boolean frozen = "true".equalsIgnoreCase(redisVal);
-                    globalFrozen.set(frozen);
-                    return frozen;
+                    globalFrozen.set(false);
+                    return false;
                 }
             } catch (Exception e) {
                 redisBreaker.failure();
@@ -639,10 +731,12 @@ public class KillSwitchService {
                 if (Boolean.TRUE.equals(res)) {
                     frozenMerchants.add(merchantId);
                     return true;
-                } else {
-                    frozenMerchants.remove(merchantId);
-                    return false;
                 }
+                // Not in Redis: a skipped or lost Redis write must not lift a freeze the database still records.
+                Boolean recorded = merchantFrozenInDatabase(merchantId);
+                boolean frozen = recorded != null && recorded;
+                if (frozen) frozenMerchants.add(merchantId); else frozenMerchants.remove(merchantId);
+                return frozen;
             } catch (Exception e) {
                 redisBreaker.failure();
                 if (redisObservedHealthy) {
@@ -651,6 +745,28 @@ public class KillSwitchService {
             }
         }
         return frozenMerchants.contains(merchantId);
+    }
+
+    /** The recorded global freeze, or null when there is no database. Unreadable counts as frozen. */
+    private Boolean globalFrozenInDatabase() {
+        if (db == null) return null;
+        try {
+            return db.sql("SELECT emergency_frozen FROM payout_safety_control WHERE id = 1")
+                    .query(Boolean.class).optional().orElse(false);
+        } catch (RuntimeException e) {
+            return true;
+        }
+    }
+
+    /** The recorded merchant freeze, or null when there is no database. Unreadable counts as frozen. */
+    private Boolean merchantFrozenInDatabase(UUID merchantId) {
+        if (db == null) return null;
+        try {
+            return db.sql("SELECT payouts_frozen FROM merchant_kill_switch WHERE merchant_id = :m")
+                    .param("m", merchantId).query(Boolean.class).optional().orElse(false);
+        } catch (RuntimeException e) {
+            return true;
+        }
     }
 
     @Transactional

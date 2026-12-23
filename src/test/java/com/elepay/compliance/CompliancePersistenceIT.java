@@ -22,32 +22,37 @@ class CompliancePersistenceIT extends PostgresTestBase {
     void sanctionsAndPepScreeningReadFromPostgresAcrossRestarts() {
         UUID sanctionId = UUID.randomUUID();
         String sanctionedName = "Kofi Darko Sanctioned " + sanctionId.toString().substring(0, 6);
-        db.sql("""
-                INSERT INTO sanctions_list (id, list_code, version, entity_name, entity_type, soundex_code, nationality, remarks, active)
-                VALUES (:id, 'FIC_GHANA', '2026.1', :name, 'INDIVIDUAL', :sdx, 'GH', 'Seeded directly in DB', true)""")
-                .param("id", sanctionId)
-                .param("name", sanctionedName)
-                .param("sdx", SanctionsScreeningService.computeSoundex(sanctionedName))
-                .update();
-
-        SanctionsScreeningService freshSanctions = new SanctionsScreeningService(db);
-        var matches = freshSanctions.screenName(sanctionedName);
-        assertThat(matches).anyMatch(m -> m.matchedEntry().id().equals(sanctionId));
-
         UUID pepId = UUID.randomUUID();
         String pepName = "Ama Serwaa Pep " + pepId.toString().substring(0, 6);
-        db.sql("""
-                INSERT INTO pep_directory (id, full_name, position_title, jurisdiction, pep_tier, soundex_code, active)
-                VALUES (:id, :name, 'Minister', 'GH', 'TIER_1', :sdx, true)""")
-                .param("id", pepId)
-                .param("name", pepName)
-                .param("sdx", SanctionsScreeningService.computeSoundex(pepName))
-                .update();
+        try {
+            db.sql("""
+                    INSERT INTO sanctions_list (id, list_code, version, entity_name, entity_type, soundex_code, nationality, remarks, active)
+                    VALUES (:id, 'FIC_GHANA', '2026.1', :name, 'INDIVIDUAL', :sdx, 'GH', 'Seeded directly in DB', true)""")
+                    .param("id", sanctionId)
+                    .param("name", sanctionedName)
+                    .param("sdx", SanctionsScreeningService.computeSoundex(sanctionedName))
+                    .update();
 
-        PepScreeningService freshPep = new PepScreeningService(db);
-        var pepCase = freshPep.screenCustomer(UUID.randomUUID(), pepName);
-        assertThat(pepCase).isNotNull();
-        assertThat(pepCase.matchedPepId()).isEqualTo(pepId);
+            SanctionsScreeningService freshSanctions = new SanctionsScreeningService(db);
+            var matches = freshSanctions.screenName(sanctionedName);
+            assertThat(matches).anyMatch(m -> m.matchedEntry().id().equals(sanctionId));
+
+            db.sql("""
+                    INSERT INTO pep_directory (id, full_name, position_title, jurisdiction, pep_tier, soundex_code, active)
+                    VALUES (:id, :name, 'Minister', 'GH', 'TIER_1', :sdx, true)""")
+                    .param("id", pepId)
+                    .param("name", pepName)
+                    .param("sdx", SanctionsScreeningService.computeSoundex(pepName))
+                    .update();
+
+            PepScreeningService freshPep = new PepScreeningService(db);
+            var pepCase = freshPep.screenCustomer(UUID.randomUUID(), pepName);
+            assertThat(pepCase).isNotNull();
+            assertThat(pepCase.matchedPepId()).isEqualTo(pepId);
+        } finally {
+            db.sql("UPDATE sanctions_list SET active = false WHERE id = :id").param("id", sanctionId).update();
+            db.sql("UPDATE pep_directory SET active = false WHERE id = :id").param("id", pepId).update();
+        }
     }
 
     @Test

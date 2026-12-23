@@ -34,10 +34,24 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 class PublicCheckouts {
     private Set<String> momoNetworks = MomoNetworks.DEFAULTS;
+    private String trustedProxies = "";
 
     @org.springframework.beans.factory.annotation.Value(MomoNetworks.COLLECTION)
     void setMomoNetworks(String csv) {
         momoNetworks = MomoNetworks.parse(csv);
+    }
+
+    @org.springframework.beans.factory.annotation.Value("${elepay.security.trusted-proxies:}")
+    void setTrustedProxies(String trustedProxies) {
+        this.trustedProxies = trustedProxies == null ? "" : trustedProxies;
+    }
+
+    static final long PUBLIC_CHECKOUT_MAX_AMOUNT = 5_000_000_00L; // 5,000,000.00 GHS in pesewas
+    private long publicCheckoutMaxAmount = PUBLIC_CHECKOUT_MAX_AMOUNT;
+
+    @org.springframework.beans.factory.annotation.Value("${elepay.checkout.public-max-amount-pesewas:500000000}")
+    void setPublicCheckoutMaxAmount(long maxAmount) {
+        this.publicCheckoutMaxAmount = maxAmount > 0 ? maxAmount : PUBLIC_CHECKOUT_MAX_AMOUNT;
     }
 
     private static final int MAX_PAY_ATTEMPT_ENTRIES = 10_000;
@@ -63,6 +77,8 @@ class PublicCheckouts {
     private final MerchantAccess merchants;
     private final RailTransactions rails;
     private final CustomerDirectory customers;
+    private final List<com.elepay.common.VerifiedPhone> verifiedPhones;
+    private final com.elepay.rails.NameVerifications nameVerifications;
     private final Idempotency idempotency;
     private final JdbcClient db;
     private final TransactionTemplate tx;
@@ -83,7 +99,8 @@ class PublicCheckouts {
     @org.springframework.beans.factory.annotation.Autowired
     PublicCheckouts(CheckoutService checkouts, MerchantAccess merchants, RailTransactions rails,
                     CustomerDirectory customers, Idempotency idempotency, JdbcClient db, PlatformTransactionManager tm,
-                    StoreCheckoutReturns returns,
+                    StoreCheckoutReturns returns, List<com.elepay.common.VerifiedPhone> verifiedPhones,
+                    com.elepay.rails.NameVerifications nameVerifications,
                     @Value("${elepay.public-base-url}") String publicBaseUrl,
                     @org.springframework.beans.factory.annotation.Autowired(required = false) com.elepay.identity.KillSwitchService killSwitchService,
                     @Value("${elepay.checkout.pay-attempt-window-ms:60000}") long payAttemptWindowMs,
@@ -92,6 +109,8 @@ class PublicCheckouts {
         this.merchants = merchants;
         this.rails = rails;
         this.customers = customers;
+        this.verifiedPhones = verifiedPhones;
+        this.nameVerifications = nameVerifications;
         this.idempotency = idempotency;
         this.db = db;
         this.tx = new TransactionTemplate(tm);
@@ -140,7 +159,9 @@ class PublicCheckouts {
             long fee = checkouts.customerFee(m, c.subtotal());
             return new MethodTotal(m, fee, c.subtotal() + fee);
         }).toList();
-        return new PublicCheckout(c.reference(), c.collectorName(), c.description(), c.status(), com.elepay.ledger.Ledger.GHS,
+        String effectiveStatus = ("open".equals(c.status()) && c.expiresAt() != null
+                && !c.expiresAt().isAfter(OffsetDateTime.now())) ? "expired" : c.status();
+        return new PublicCheckout(c.reference(), c.collectorName(), c.description(), effectiveStatus, com.elepay.ledger.Ledger.GHS,
                 c.allocations().stream().map(a -> new PublicLine(a.merchantName(), a.kind(), a.description(), a.amount())).toList(),
                 c.subtotal(), methods, availableNetworks, c.expiresAt(), c.paidAt(), c.reference(), cardPhoneRequired, returns.url(c.id()));
     }
@@ -161,6 +182,35 @@ class PublicCheckouts {
         } catch (ArithmeticException overflow) {
             throw ApiException.badRequest("amount_too_large", "Amount exceeds maximum supported fee calculation");
         }
+    }
+
+    record WalletNameRequest(@NotBlank @Size(max = 40) String phone, @NotBlank @Size(max = 20) String network) {}
+
+    @PostMapping("/v1/checkouts/{reference}/momo-name-preview")
+    public com.elepay.rails.AccountNamePreview momoNamePreview(
+            @PathVariable String reference, @Valid @RequestBody WalletNameRequest request,
+            jakarta.servlet.http.HttpServletResponse response) {
+        response.setHeader("Cache-Control", "no-store");
+        var actor = com.elepay.identity.Actor.current();
+        actor.requireUser();
+        // Configured mobile money network codes are lower-case; "Net-A" and "net-a" are the same network.
+        String network = request.network().strip().toLowerCase(java.util.Locale.ROOT);
+        if (!nameVerifications.configured("momo", network)) return com.elepay.rails.AccountNamePreview.disabled();
+        String phone = References.msisdn(request.phone());
+        boolean alreadyVerified = verifiedPhones.stream()
+                .map(phones -> phones.verifiedPhone(actor.subject(), false))
+                .flatMap(java.util.Optional::stream)
+                .anyMatch(verified -> verified.equals(phone) || verified.equals("+" + phone));
+        if (!alreadyVerified) return com.elepay.rails.AccountNamePreview.unconfirmed();
+        var checkout = checkouts.load(reference, false);
+        if (!"open".equals(checkout.status()) || !checkout.expiresAt().isAfter(OffsetDateTime.now())
+                || !momoNetworks.contains(network) || !rails.available("charge", "momo", network)) {
+            return com.elepay.rails.AccountNamePreview.unavailable();
+        }
+        var result = nameVerifications.verifyPreview(actor.subject(), "momo", network, phone);
+        String name = com.elepay.rails.AccountNamePreview.registeredName(result);
+        return name == null ? com.elepay.rails.AccountNamePreview.unavailable()
+                : com.elepay.rails.AccountNamePreview.masked(name);
     }
 
     @PostMapping("/v1/public/checkouts/{reference}/pay")
@@ -185,7 +235,8 @@ class PublicCheckouts {
             msisdn = References.msisdn(request.phone());
         }
         String phone = msisdn;
-        String caller = httpRequest.getRemoteAddr() == null ? "unknown" : httpRequest.getRemoteAddr();
+        String resolvedIp = com.elepay.identity.ClientIpResolver.resolve(httpRequest, trustedProxies);
+        String caller = resolvedIp == null || resolvedIp.isBlank() ? "unknown" : resolvedIp;
         String payChannel = payChannel(channel);
         String rateLimitKey = reference + ":" + caller;
         var started = txRetry.execute(() -> idempotency.execute("checkout-pay:" + reference, key, request,
@@ -250,6 +301,7 @@ class PublicCheckouts {
                         rs.getObject(3, UUID.class), (Long) rs.getObject(4), rs.getString(5)))
                 .optional().orElseThrow(() -> ApiException.notFound("Payment link not found"));
         long amount = link.amount() != null ? link.amount() : require(request.amount());
+        requirePublicAmountInRange(amount);
         var result = createPublicCheckout("checkout-public-link:" + link.id(), key, request, () ->
                 new PublicCheckoutStart(checkouts.create(link.merchant(), link.branch(), link.id(),
                         List.of(new CheckoutService.AllocationRequest(link.merchant(), "sale", amount, link.title())),
@@ -264,6 +316,7 @@ class PublicCheckouts {
         var merchant = merchants.findByCode(code).filter(m -> m.status().equals("active"))
                 .orElseThrow(() -> ApiException.notFound("No active merchant uses this code"));
         long amount = require(request.amount());
+        requirePublicAmountInRange(amount);
         var result = createPublicCheckout("checkout-public-code:" + merchant.id(), key, request, () ->
                 new PublicCheckoutStart(checkouts.create(merchant.id(), null, null,
                         List.of(new CheckoutService.AllocationRequest(merchant.id(), "sale", amount, request.description())),
@@ -297,6 +350,16 @@ class PublicCheckouts {
             throw ApiException.badRequest("missing_payload", "QR payload string is required");
         }
         return EmvcoQr.decode(raw);
+    }
+
+    private void requirePublicAmountInRange(long amount) {
+        if (amount <= 0) {
+            throw ApiException.badRequest("invalid_amount", "Amount must be positive");
+        }
+        if (amount > publicCheckoutMaxAmount) {
+            throw ApiException.badRequest("amount_too_large",
+                    "Amount exceeds the public checkout maximum");
+        }
     }
 
     private static long require(Long amount) {

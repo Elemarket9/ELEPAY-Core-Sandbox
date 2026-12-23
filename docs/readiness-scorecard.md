@@ -2,6 +2,33 @@
 
 > Cleanup verification notice (2026-11-23): The algorithm register is **implemented in code, not yet proven in production**. Historical "Built" or "Verified" rows are development evidence only. Neither 100/100 coverage nor live bank, MoMo, card network or GRA integration is production-proven. CI was failing on main before this cleanup; do not claim a green release without a new passing workflow.
 
+## Launch readiness audit (2026-12-21)
+
+Tested the way a payments company's launch review would test it, with automated evidence that stays in CI.
+"Pass" means a test proves it on every build; "Open" means it must be done before taking real money.
+
+| Area | Result | Evidence |
+|---|---|---|
+| **Access control: anonymous** | Pass. None of the 526 operations in the API contract succeeds without signing in, except the public ones listed in the test. | `AuthorizationSweepIT` |
+| **Access control: cross-merchant** | Pass. A signed-in stranger aimed at 164 operations with another merchant's **real** ids (branches, menu items, tables, suppliers, loan products, checkouts…) can't use any of them. 10 self-service or catalogue reads are allowed, each with a reason. | `AuthorizationSweepIT` |
+| **Access control: staff escalation** | Pass. A support agent can't make any finance, risk, settings or access change. Every staff write either returns 403 or is a support duty by design (reviewed one by one). | `AuthorizationSweepIT` |
+| **Ledger integrity** | Pass. The database itself rejects unbalanced postings and any edit or delete of journal entries and the audit log. Balances rebuild from the journal. | migration triggers, `LedgerIT` |
+| **Double spending under concurrency** | Pass. 10 simultaneous spends against one gift card, store-credit balance, single-use coupon and savings goal never exceed the balance or limit. Core wallet, payout and ledger paths were already covered by the adversarial suites. | `RecentlyWiredRaceIT`, `PaymentIntegrityAttackIT`, `ConcurrencyDeadlockAdversarialIT` |
+| **Sandbox code in production** | Pass. Production refuses to start with the sandbox rail, any rail in test mode, a development secret, or sandbox ledger accounts in the database. The sandbox rail exists only in test code. | `ProductionSafetyCheck`, `RealMoneyCheck`, `Stage1ProdLockdownIT` |
+| **Settings ownership** | Pass. Fees, limits and payment windows are Ops-console settings; env holds only infrastructure and security tuning. | `PlatformSettings` |
+| **Outbound calls** | Pass. All 7 outbound HTTP clients set connect and read timeouts. | code review |
+| **Scheduled jobs on several servers** | Pass. 15 of 16 money-relevant jobs hold a PostgreSQL advisory lock. The 16th records each server's own network health. | `ScheduledJobLock` |
+| **Backups and restore** | **Fixed in this audit** (was the largest launch risk: one copy of the ledger on one disk). Continuous encrypted off-site WAL archiving with pgBackRest, weekly full and daily differential backups, point-in-time restore. A monthly restore drill proves the ledger after restoring, and alerts fire if archiving stops. Proven end to end on real ELEPAY data: restoring to a chosen second gave exactly that second's 5 transactions (of 11); a one-pesewa corruption was caught. | `deploy/postgres/`, `docs/runbooks/backup-and-restore.md`, `ElepayBackup*` alerts |
+
+**Open before taking real money** (not code; each needs a decision, a contract or a person):
+
+1. **Backup storage:** create the off-site bucket (versioning plus object lock), set the `ELEPAY_BACKUP_*` variables, run the first backup and the first restore drill, and record the result.
+2. **Partner integrations:** live rail, bank and mobile money credentials and their certification runs. Every rail is untested against a live partner.
+3. **Licence-gated modules** (lending, credit, stored value, agents, bill payment) stay off until Bank of Ghana permission. Lending also needs counsel's review of the disclosures under the Borrowers and Lenders Act, 2020.
+4. **External penetration test** by an independent firm before go-live; the sweeps above are not a substitute.
+5. **On-call:** wire `deploy/monitoring` alerts to a phone, name the people who answer them, and rehearse `rail-recovery.md` and `backup-and-restore.md` once.
+6. **Integrator note:** an exhausted or invalid coupon answers HTTP 200 with `isValid: false`. Document it in the merchant API guide so integrations don't treat 200 as "applied".
+
 This is an evidence-first baseline created from the supplied master specification and repository README. **Partial does not mean verified**: the 18 claimed pre-existing algorithms require code, tests and runtime evidence before being promoted to Built. No claim of 85% readiness is made.
 
 ## Algorithms

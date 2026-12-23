@@ -63,6 +63,10 @@ class Stage1ProdLockdownIT extends PostgresTestBase {
         assertThat(prodBoot.isModuleEnabled("bill-payments")).isFalse();
         assertThat(prodBoot.isModuleEnabled("agent-banking")).isFalse();
         assertThat(prodBoot.isModuleEnabled("fx-trading")).isFalse();
+        // Every licensed module starts off; only the main administrator can turn one on.
+        for (String licensed : KillSwitchService.LICENSED_MODULES) {
+            assertThat(prodBoot.isModuleEnabled(licensed)).as(licensed).isFalse();
+        }
 
         assertThat(prodBoot.isModuleEnabled(KillSwitchService.CARD_PAYMENTS)).isTrue();
         assertThat(prodBoot.isModuleEnabled(KillSwitchService.MOBILE_MONEY_COLLECTIONS)).isTrue();

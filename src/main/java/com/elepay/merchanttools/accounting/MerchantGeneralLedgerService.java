@@ -16,9 +16,17 @@ import org.springframework.transaction.annotation.Transactional;
 public class MerchantGeneralLedgerService {
 
     private final JdbcClient db;
+    private volatile String defaultCurrency = "GHS";
 
     public MerchantGeneralLedgerService(JdbcClient db) {
         this.db = db;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setDefaultCurrency(@org.springframework.beans.factory.annotation.Value("${elepay.currency.default:GHS}") String currency) {
+        if (currency != null && !currency.isBlank()) {
+            this.defaultCurrency = currency.strip().toUpperCase(Locale.ROOT);
+        }
     }
 
     public record GlAccount(
@@ -135,11 +143,11 @@ public class MerchantGeneralLedgerService {
         db.sql("""
             INSERT INTO merchant_gl_account
             (id, merchant_id, account_code, account_name, account_category, subcategory, normal_balance, balance_pesewas, currency, is_active)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'GHS', true)
-        """).params(id, merchantId, code, name, category.name(), subcategory, normalBalance.name())
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, true)
+        """).params(id, merchantId, code, name, category.name(), subcategory, normalBalance.name(), defaultCurrency)
         .update();
 
-        return new GlAccount(id, merchantId, code, name, category, subcategory, normalBalance, 0L, "GHS", true);
+        return new GlAccount(id, merchantId, code, name, category, subcategory, normalBalance, 0L, defaultCurrency, true);
     }
 
     public Optional<GlAccount> getAccountByCode(UUID merchantId, String accountCode) {
@@ -196,7 +204,7 @@ public class MerchantGeneralLedgerService {
             throw new IllegalArgumentException("Journal entry must contain at least 2 lines for double-entry");
         }
 
-        String entryCurrency = command.currency() != null ? command.currency().trim().toUpperCase() : "GHS";
+        String entryCurrency = command.currency() != null ? command.currency().trim().toUpperCase(Locale.ROOT) : defaultCurrency;
         long totalDebit = 0L;
         long totalCredit = 0L;
         for (JournalLineCommand line : command.lines()) {

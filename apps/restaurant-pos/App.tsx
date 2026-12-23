@@ -3,7 +3,7 @@ import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import * as SecureStore from "expo-secure-store";
 import { StatusBar } from "expo-status-bar";
-import { colors, defaultServerUrl, ElepayClient, MerchantView, radius, spacing } from "@elepay/mobile-core";
+import { colors, defaultServerUrl, ElepayClient, MerchantView, radius, serverUrlProblem, spacing } from "@elepay/mobile-core";
 import { SignInScreen } from "./src/screens/SignInScreen";
 import { PosRegisterScreen } from "./src/screens/PosRegisterScreen";
 import { FloorPlanScreen } from "./src/screens/FloorPlanScreen";
@@ -18,7 +18,9 @@ export default function App() {
   const [baseUrl, setBaseUrl] = useState(DEFAULT_URL);
   const [token, setToken] = useState<string | null>(null);
   const [merchants, setMerchants] = useState<MerchantView[]>([]);
+  const [loadingMerchants, setLoadingMerchants] = useState(false);
   const [merchantId, setMerchantId] = useState<string | null>(null);
+  const [merchantRetry, setMerchantRetry] = useState(0);
   const [tab, setTab] = useState<"register" | "floor" | "orders">("register");
   const [preselectedTableId, setPreselectedTableId] = useState<string | null>(null);
   const [preselectedOrderId, setPreselectedOrderId] = useState<string | null>(null);
@@ -27,6 +29,11 @@ export default function App() {
   useEffect(() => {
     Promise.all([SecureStore.getItemAsync(KEY_URL), SecureStore.getItemAsync(KEY_TOKEN)])
       .then(([savedUrl, savedToken]) => {
+        if (savedUrl && serverUrlProblem(savedUrl, __DEV__) !== null) {
+          void SecureStore.deleteItemAsync(KEY_URL).catch(() => {});
+          void SecureStore.deleteItemAsync(KEY_TOKEN).catch(() => {});
+          return;
+        }
         if (savedUrl) setBaseUrl(savedUrl);
         if (savedToken) setToken(savedToken);
       })
@@ -40,27 +47,45 @@ export default function App() {
     if (!token) {
       setMerchants([]);
       setMerchantId(null);
+      setLoadingMerchants(false);
       return;
     }
+    let cancelled = false;
+    setLoadingMerchants(true);
     client
       .call<MerchantView[]>("/v1/merchants")
       .then((list) => {
+        if (cancelled) return;
         setMerchants(list);
         setMerchantId((prev) => (prev && list.some((m) => m.id === prev) ? prev : (list[0]?.id ?? null)));
         setError(null);
       })
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
-  }, [client, token]);
+      .catch((e) => {
+        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingMerchants(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, token, merchantRetry]);
 
   async function handleSignedIn(url: string, newToken: string) {
     setBaseUrl(url);
     setToken(newToken);
+    setError(null);
     await SecureStore.setItemAsync(KEY_URL, url).catch(() => {});
     await SecureStore.setItemAsync(KEY_TOKEN, newToken).catch(() => {});
   }
 
   async function handleSignOut() {
+    await client.call("/v1/auth/logout", { method: "POST" }).catch(() => {});
     setToken(null);
+    setError(null);
+    setTab("register");
+    setPreselectedTableId(null);
+    setPreselectedOrderId(null);
     await SecureStore.deleteItemAsync(KEY_TOKEN).catch(() => {});
   }
 
@@ -85,9 +110,14 @@ export default function App() {
         <StatusBar style="light" />
         <View style={styles.header}>
           <View style={{ flex: 1 }}>
-            <Text style={styles.headerBrand}>ELEPAY RESTAURANT POS</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Text style={styles.headerBrand}>ELEPAY RESTAURANT POS</Text>
+              <View style={styles.roleBadge}>
+                <Text style={styles.roleBadgeText}>TILL</Text>
+              </View>
+            </View>
             <Text style={styles.headerName} numberOfLines={1}>
-              {merchant ? merchant.tradingName : "Loading restaurant…"}
+              {merchant ? merchant.tradingName : loadingMerchants ? "Loading restaurant…" : "No restaurant assigned"}
             </Text>
           </View>
           {merchants.length > 1 && merchant && (
@@ -112,7 +142,18 @@ export default function App() {
           </View>
         )}
 
-        <View style={{ flex: 1 }}>
+        <View style={{ flex: 1, backgroundColor: colors.bg }}>
+          {!loadingMerchants && !merchant && !error && (
+            <View style={styles.emptyState}>
+              <Text style={styles.emptyTitle}>No Restaurant Assigned</Text>
+              <Text style={styles.emptySub}>
+                Apply for a Restaurant Pilot or Store / Merchant account on the ELEPAY web portal, or ask your manager to add this account to your team.
+              </Text>
+              <Pressable style={styles.retryBtn} onPress={() => setMerchantRetry((n) => n + 1)}>
+                <Text style={styles.retryBtnText}>Check again</Text>
+              </Pressable>
+            </View>
+          )}
           {merchant && (
             <View style={{ flex: 1, display: tab === "register" ? "flex" : "none" }}>
               <PosRegisterScreen
@@ -177,6 +218,13 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   headerBrand: { color: colors.gold, fontSize: 10, fontWeight: "800", letterSpacing: 1 },
+  roleBadge: {
+    backgroundColor: "rgba(255,255,255,0.16)",
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: radius.pill,
+  },
+  roleBadgeText: { color: "#fff", fontSize: 9, fontWeight: "800", letterSpacing: 0.6 },
   headerName: { color: "#fff", fontSize: 17, fontWeight: "800", marginTop: 1 },
   switchBtn: {
     paddingHorizontal: 10,
@@ -195,6 +243,26 @@ const styles = StyleSheet.create({
   signOutText: { color: "rgba(255,255,255,0.85)", fontSize: 12, fontWeight: "600" },
   errorBanner: { backgroundColor: colors.dangerBg, padding: 10 },
   errorText: { color: colors.danger, fontSize: 13, fontWeight: "600" },
+  emptyState: {
+    margin: spacing.lg,
+    padding: spacing.lg,
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.line,
+    alignItems: "center",
+    gap: 8,
+  },
+  emptyTitle: { fontSize: 16, fontWeight: "800", color: colors.ink },
+  emptySub: { fontSize: 13, color: colors.muted, textAlign: "center", lineHeight: 19 },
+  retryBtn: {
+    marginTop: 6,
+    backgroundColor: colors.green,
+    paddingHorizontal: 18,
+    paddingVertical: 9,
+    borderRadius: radius.sm,
+  },
+  retryBtnText: { color: "#fff", fontSize: 13, fontWeight: "700" },
   tabBar: {
     flexDirection: "row",
     backgroundColor: colors.surface,

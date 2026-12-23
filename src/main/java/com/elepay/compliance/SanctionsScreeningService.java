@@ -220,8 +220,6 @@ public class SanctionsScreeningService implements com.elepay.common.SanctionsScr
                 null
         );
 
-        alertRegistry.put(alertId, alert);
-
         if (db != null) {
             db.sql("""
                 INSERT INTO sanctions_screening_alert
@@ -230,6 +228,8 @@ public class SanctionsScreeningService implements com.elepay.common.SanctionsScr
                 """)
                 .params(alert.alertId(), alert.customerId(), alert.queryName(), alert.matchedListId(), alert.matchType().name(), alert.similarityScore(), alert.disposition().name(), java.sql.Timestamp.from(alert.createdAt()))
                 .update();
+        } else {
+            alertRegistry.put(alertId, alert);
         }
 
         return alert;

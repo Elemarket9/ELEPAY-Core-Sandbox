@@ -92,6 +92,27 @@ class EscrowReleaseDualControlIT extends PostgresTestBase {
     }
 
     @Test
+    void aRetriedReleaseWithTheSameKeyReleasesTheReserveOnceEvenWhenBothRequestsAreApproved() {
+        String ref = createPaidReserveCheckout(10_000L, 2000); // 2,000 reserved
+        String key = UUID.randomUUID().toString();
+        String path = "/v1/merchants/" + marketplace + "/checkouts/" + ref + "/allocations/0/release-reserve";
+        for (int i = 0; i < 2; i++) {
+            var held = api.call("POST", path, opsMaker, key, Map.of("amount", 1_000L, "reason", "Release half"));
+            assertThat(held.status()).as(String.valueOf(held.body())).isEqualTo(202);
+        }
+        List<UUID> proposals = db.sql("""
+                SELECT id FROM maker_checker_proposal WHERE action_type = 'ESCROW_RELEASE' AND resource_id = :rid
+                  AND status = 'PENDING' ORDER BY proposed_at""").param("rid", ref + ":0").query(UUID.class).list();
+        assertThat(proposals).hasSize(2);
+        for (UUID id : proposals) {
+            var approved = api.call("POST", "/v1/ops/maker-checker/proposals/" + id + "/approve", opsChecker, null, Map.of());
+            assertThat(approved.status()).as(String.valueOf(approved.body())).isEqualTo(200);
+        }
+        assertThat(ledger.balance(Ledger.code("merchant", seller, "reserved", Ledger.GHS)))
+                .as("the same request approved twice releases only once").isEqualTo(1_000L);
+    }
+
+    @Test
     void escrowReleaseRequiresDualControlApprovalEndToEnd() {
         String ref = createPaidReserveCheckout(5_000L, 2000); // 4,000 pending, 1,000 reserved
         assertThat(ledger.balance(Ledger.code("merchant", seller, "reserved", Ledger.GHS))).isEqualTo(1_000L);

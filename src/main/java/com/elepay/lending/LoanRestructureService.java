@@ -40,6 +40,12 @@ public class LoanRestructureService {
 
     @Transactional
     public RestructureResult restructure(UUID contractId, int additionalDays, String justification) {
+        if (additionalDays <= 0) {
+            throw new IllegalArgumentException("additionalDays must be positive");
+        }
+        db.sql("SELECT id FROM loan_contract WHERE id = ? FOR UPDATE")
+                .param(contractId).query(UUID.class).optional()
+                .orElseThrow(() -> new IllegalArgumentException("Contract not found: " + contractId));
         var contract = contractService.getContract(contractId)
                 .orElseThrow(() -> new IllegalArgumentException("Contract not found: " + contractId));
 
@@ -48,7 +54,7 @@ public class LoanRestructureService {
         }
 
         LocalDate newMaturityDate = contract.maturityDate().plusDays(additionalDays);
-        int newTenor = contract.tenorDays() + additionalDays;
+        int newTenor = Math.addExact(contract.tenorDays(), additionalDays);
 
         db.sql("""
             UPDATE loan_contract
@@ -79,26 +85,30 @@ public class LoanRestructureService {
                 "Restructure approved. Tenor extended by " + additionalDays + " days. Justification: " + justification)
         .update();
 
-        long remainingDebt = contract.outstandingPrincipalPesewas() + contract.outstandingInterestPesewas()
-                + contract.outstandingFeesPesewas() + contract.outstandingPenaltiesPesewas();
+        long remainingDebt = Math.addExact(
+                Math.addExact(contract.outstandingPrincipalPesewas(), contract.outstandingInterestPesewas()),
+                Math.addExact(contract.outstandingFeesPesewas(), contract.outstandingPenaltiesPesewas()));
 
         return new RestructureResult(contractId, contract.status(), "RESTRUCTURED", additionalDays, remainingDebt, newMaturityDate, justification);
     }
 
     @Transactional
     public WriteOffResult writeOff(UUID contractId, String approvalReason) {
+        db.sql("SELECT id FROM loan_contract WHERE id = ? FOR UPDATE")
+                .param(contractId).query(UUID.class).optional()
+                .orElseThrow(() -> new IllegalArgumentException("Contract not found: " + contractId));
         var contract = contractService.getContract(contractId)
                 .orElseThrow(() -> new IllegalArgumentException("Contract not found: " + contractId));
 
-        if ("WRITTEN_OFF".equals(contract.status())) {
-            throw new IllegalStateException("Contract already written off");
+        if ("WRITTEN_OFF".equals(contract.status()) || "CLOSED".equals(contract.status())) {
+            throw new IllegalStateException("Contract cannot be written off in status: " + contract.status());
         }
 
         long p = contract.outstandingPrincipalPesewas();
         long i = contract.outstandingInterestPesewas();
         long f = contract.outstandingFeesPesewas();
         long pen = contract.outstandingPenaltiesPesewas();
-        long total = p + i + f + pen;
+        long total = Math.addExact(Math.addExact(p, i), Math.addExact(f, pen));
 
         db.sql("""
             UPDATE loan_contract

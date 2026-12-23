@@ -84,4 +84,38 @@ class RestaurantAccessControlTest {
         assertThat(endpoints).isGreaterThanOrEqualTo(29);
         assertThat(unguarded).as("Endpoints whose first statement is not an access check").isEmpty();
     }
+
+    @Test
+    void listStationsChecksRequireBranchWhenBranchIdSupplied() {
+        UUID merchantId = UUID.randomUUID();
+        UUID branchA = UUID.randomUUID();
+        UUID branchB = UUID.randomUUID();
+        var branchScopedCaller = new MerchantAccess.Access(
+                merchantId, "cashier", branchA,
+                new com.elepay.identity.Actor("cashier-1", java.util.Set.of(), null, java.util.Set.of()));
+        when(merchants.require(merchantId, MerchantAccess.Permission.VIEW)).thenReturn(branchScopedCaller);
+        when(merchants.branchBelongs(merchantId, branchB)).thenReturn(true);
+
+        assertThatThrownBy(() -> controller.listStations(merchantId, branchB))
+                .isInstanceOf(ApiException.class)
+                .satisfies(ex -> assertThat(((ApiException) ex).code()).isEqualTo("not_found"));
+    }
+
+    @Test
+    void listModifierOptionsChecksAccessAndDelegates() {
+        UUID merchantId = UUID.randomUUID();
+        UUID groupId = UUID.randomUUID();
+        var modifiers = mock(ModifierService.class);
+        var ctrl = new RestaurantController(
+                tables, modifiers, kds, mock(KitchenCancellation.class), mock(RecipeCostingService.class),
+                mock(RestaurantSplitBillService.class), mock(KitchenStationService.class),
+                mock(KdsPrintService.class), mock(KitchenDeviceService.class), access);
+        var option = new ModifierService.ModifierOption(UUID.randomUUID(), groupId, "Extra Spicy", 500L);
+        owns("SELECT merchant_id FROM restaurant_modifier_group WHERE id = :id", groupId, merchantId);
+        when(modifiers.listOptions(groupId)).thenReturn(List.of(option));
+
+        assertThat(ctrl.listModifierOptions(groupId)).containsExactly(option);
+        verify(merchants).require(merchantId, MerchantAccess.Permission.VIEW);
+        verify(modifiers).listOptions(groupId);
+    }
 }

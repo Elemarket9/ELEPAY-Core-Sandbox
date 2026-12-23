@@ -48,6 +48,8 @@ public class MakerCheckerService {
             "MODULE_ENABLE",
             "MERCHANT_UNFREEZE",
             "REVENUE_SWEEP",
+            "REVENUE_SWEEP_RECONCILE",
+            "CUSTOMER_UNFREEZE",
             "KYC_TIER_CHANGE",
             "PLATFORM_SETTING_CHANGE",
             "PAYMENT_ROUTE_CHANGE",
@@ -289,6 +291,12 @@ public class MakerCheckerService {
             }
         }
         if (conflict.isEmpty()) conflict = staffGrants.approvalConflict(makerAccounts, checkerAccounts);
+        if (conflict.isEmpty()) conflict = staffGrants.makerNoLongerAuthorised(makerAccounts);
+        if (conflict.isEmpty() && licensedModuleEnabled(existing.actionType(), existing.payload()) != null
+                && !makerAccounts.isEmpty() && !staffGrants.anyHoldsRole(makerAccounts, com.elepay.identity.Actor.MAIN_ADMIN)) {
+            conflict = Optional.of(new com.elepay.identity.StaffRoleGrants.Conflict("maker_not_main_admin",
+                    "Only a request made by the current main administrator can turn on a licensed module"));
+        }
         if (conflict.isEmpty()) return;
         var c = conflict.get();
         runInNewTransaction(() -> {
@@ -309,7 +317,33 @@ public class MakerCheckerService {
         this.staffGrants = staffGrants;
     }
 
+    /**
+     * Server-set marker that a licensed-module enable was proposed by the main administrator after a fresh strong
+     * sign-in. Clients can never set it: the proposal endpoints strip it and add it only after checking.
+     */
+    public static final String MAIN_ADMIN_MARKER = "licensedModuleProposedByMainAdmin";
+
+    /** The licensed module this proposal would switch on, or null when it switches on none. */
+    public static String licensedModuleEnabled(String actionType, Map<String, Object> payload) {
+        if (payload == null || actionType == null) return null;
+        Object rawModule = payload.get("module");
+        String module = rawModule == null ? "" : String.valueOf(rawModule).trim();
+        boolean enables = "MODULE_ENABLE".equals(actionType)
+                || ("KILL_SWITCH_CHANGE".equals(actionType) && "module".equalsIgnoreCase(String.valueOf(payload.get("target")).trim())
+                    && !(payload.get("frozen") instanceof Boolean b ? b : Boolean.parseBoolean(String.valueOf(payload.get("frozen")).trim())));
+        return enables && com.elepay.identity.KillSwitchService.isLicensedModule(module) ? module.toLowerCase(Locale.ROOT) : null;
+    }
+
+    /** Fails closed: a licensed module goes on only through a proposal the main administrator made. */
+    private static void requireMainAdminMarker(String actionType, Map<String, Object> payload) {
+        String module = licensedModuleEnabled(actionType, payload);
+        if (module != null && !Boolean.TRUE.equals(payload.get(MAIN_ADMIN_MARKER))) {
+            throw ApiException.forbidden("Only the main administrator can propose turning on licensed module " + module);
+        }
+    }
+
     private void validateKillSwitchProposal(String actionType, Map<String, Object> payload) {
+        requireMainAdminMarker(actionType, payload);
         if (killSwitchService == null || payload == null) return;
         if ("MODULE_ENABLE".equals(actionType)) {
             requireModuleCanBeEnabled(String.valueOf(payload.get("module")));
@@ -336,6 +370,7 @@ public class MakerCheckerService {
     }
 
     private void applyKillSwitchMutation(Proposal approved, String approverSubject) {
+        requireMainAdminMarker(approved.actionType(), approved.payload());
         if (killSwitchService == null) return;
         if ("KILL_SWITCH_CHANGE".equals(approved.actionType())) {
             Object target = approved.payload().get("target");
@@ -388,6 +423,32 @@ public class MakerCheckerService {
                 Object mod = payload.get("module");
                 if (mod == null || String.valueOf(mod).isBlank()) {
                     throw ApiException.badRequest("invalid_proposal_payload", "MODULE_ENABLE requires non-blank payload.module");
+                }
+            }
+            case "PHONE_CHANGE" -> {
+                // The approver is shown the customer in resourceId; the handler must change that same customer, and
+                // a PIN reset must be a real boolean so the screen and the handler read it the same way
+                // (audit 2026-12-20, finding C1).
+                Object customer = payload.get("customerId");
+                if (resourceId == null || customer == null || !resourceId.trim().equalsIgnoreCase(String.valueOf(customer).trim())) {
+                    throw ApiException.badRequest("invalid_proposal_payload",
+                            "PHONE_CHANGE payload.customerId must be the customer named in resourceId");
+                }
+                try {
+                    UUID.fromString(resourceId.trim());
+                } catch (IllegalArgumentException e) {
+                    throw ApiException.badRequest("invalid_proposal_payload", "PHONE_CHANGE needs a customer id");
+                }
+                Object reset = payload.get("resetUssdPin");
+                Object phone = payload.get("phone");
+                boolean pinReset = Boolean.TRUE.equals(reset);
+                if (reset != null && !(reset instanceof Boolean)) {
+                    throw ApiException.badRequest("invalid_proposal_payload", "PHONE_CHANGE payload.resetUssdPin must be true or false");
+                }
+                boolean hasPhone = phone != null && !String.valueOf(phone).isBlank();
+                if (pinReset == hasPhone) {
+                    throw ApiException.badRequest("invalid_proposal_payload",
+                            "PHONE_CHANGE is either a new phone number or a USSD PIN reset");
                 }
             }
             case "MERCHANT_UNFREEZE" -> {

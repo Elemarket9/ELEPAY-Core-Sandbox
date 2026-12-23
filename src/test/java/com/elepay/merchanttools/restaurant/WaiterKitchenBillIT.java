@@ -23,6 +23,7 @@ class WaiterKitchenBillIT extends PostgresTestBase {
     @Autowired RestaurantTableService tables;
     @Autowired PosOrderService orders;
     @Autowired JdbcClient db;
+    @Autowired com.elepay.merchanttools.pos.PosCashierService cashiers;
 
     private TestApi api;
     private String owner;
@@ -87,6 +88,43 @@ class WaiterKitchenBillIT extends PostgresTestBase {
     }
 
     @Test
+    void kitchenCancellationWaitsForTheCardReaderBeforeChangingTheTicketAndBill() {
+        UUID order = UUID.fromString(send(jollof).get("orderId").asString());
+        var second = api.call("POST", waiterPath("/orders/" + order + "/items"), ama, "add-" + s,
+                Map.of("items", List.of(Map.of("variantId", drink, "quantity", 1))));
+        assertThat(second.status()).isEqualTo(200);
+        String ticket = second.body().get("ticketId").asString();
+        long total = orders.getOrder(order).orElseThrow().totalPesewas();
+
+        var registered = api.call("POST", "/v1/pos/terminals/register", owner, null, Map.of(
+                "merchantId", merchant, "serialNumber", "KITCHEN-READER-" + s, "model", "Test reader",
+                "city", "Accra", "region", "Greater Accra", "country", "GH", "connectionType", "NETWORK",
+                "manufacturer", "Test fixtures only", "manufactureYear", 2026, "deviceName", "Kitchen test till"));
+        assertThat(registered.status()).isEqualTo(200);
+        UUID terminal = id(registered.body());
+        UUID sale = UUID.randomUUID();
+        db.sql("""
+                INSERT INTO pos_managed_card_sale
+                    (id, order_id, start_key, merchant_id, terminal_id, account_key, amount, currency, state)
+                VALUES (:id, :order, :key, :merchant, :terminal, :account, :amount, 'GHS', 'WAITING')
+                """).param("id", sale).param("order", order).param("key", UUID.randomUUID())
+                .param("merchant", merchant).param("terminal", terminal).param("account", "fixture-" + s)
+                .param("amount", total).update();
+
+        var blocked = api.call("POST", "/v1/restaurant/kds/tickets/" + ticket + "/cancel", owner, null,
+                Map.of("actionId", "c-" + ticket, "reason", "Sobolo finished"));
+        assertThat(blocked.status()).isEqualTo(409);
+        assertThat(blocked.body().toString()).contains("card_reader_waiting");
+        assertThat(orders.getOrder(order).orElseThrow().totalPesewas()).isEqualTo(total);
+        assertThat(db.sql("SELECT status FROM restaurant_kds_ticket WHERE id = :t")
+                .param("t", UUID.fromString(ticket)).query(String.class).single()).isEqualTo("NEW");
+
+        db.sql("UPDATE pos_managed_card_sale SET state = 'DECLINED' WHERE id = :id").param("id", sale).update();
+        assertThat(cancel(ticket, "Sobolo finished").get("applied").asBoolean()).isTrue();
+        assertThat(orders.getOrder(order).orElseThrow().totalPesewas()).isEqualTo(total - 1000);
+    }
+
+    @Test
     void aPaidOrderKeepsItsBillAndAsksForARefundDecision() {
         var sent = send(jollof);
         UUID order = UUID.fromString(sent.get("orderId").asString());
@@ -102,6 +140,50 @@ class WaiterKitchenBillIT extends PostgresTestBase {
                 .query(String.class).single()).isEqualTo("CANCELLED");
         assertThat(db.sql("SELECT count(*) FROM ops_item WHERE kind = 'kitchen_cancelled_paid_order' AND subject = :s")
                 .param("s", "pos_order:" + order + ":" + ticket).query(Long.class).single()).isEqualTo(1);
+    }
+
+    @Test
+    void aCashierCannotTakeFoodOffABillByCancellingItsKitchenTicketWithoutAManager() {
+        // Audit 2026-12-20, M1: a kitchen cancel by a cashier used to void the dishes, or the whole order, with no PIN.
+        String cashierSubject = "till-" + s + "@chop.example";
+        assertThat(api.call("PUT", "/v1/merchants/" + merchant + "/members/" + cashierSubject, owner, null,
+                Map.of("role", "cashier", "branchId", branch.toString())).status()).isEqualTo(200);
+        String cashier = api.token(cashierSubject);
+        cashiers.registerCashier(merchant, "Boss", "4826", "MGR-" + s, "MANAGER", true);
+
+        var sent = send(jollof);
+        UUID order = UUID.fromString(sent.get("orderId").asString());
+        String ticket = sent.get("ticketId").asString();
+        long total = orders.getOrder(order).orElseThrow().totalPesewas();
+
+        var byCashier = api.call("POST", "/v1/restaurant/kds/tickets/" + ticket + "/cancel", cashier, null,
+                Map.of("actionId", "c1-" + ticket, "reason", "Out of rice"));
+        assertThat(byCashier.status()).as(String.valueOf(byCashier.body())).isEqualTo(200);
+        assertThat(byCashier.body().get("applied").asBoolean()).as("the kitchen still stops cooking").isTrue();
+        var after = orders.getOrder(order).orElseThrow();
+        assertThat(after.status()).as("the bill waits for a manager").isEqualTo("PENDING");
+        assertThat(after.totalPesewas()).isEqualTo(total);
+        assertThat(db.sql("SELECT count(*) FROM pos_void_log WHERE order_id = :o").param("o", order)
+                .query(Long.class).single()).isZero();
+
+        var second = api.call("POST", waiterPath("/orders/" + order + "/items"), ama, "add2-" + s,
+                Map.of("items", List.of(Map.of("variantId", drink, "quantity", 1)))).body();
+        String drinkTicket = second.get("ticketId").asString();
+        long withDrink = orders.getOrder(order).orElseThrow().totalPesewas();
+        assertThat(api.call("POST", "/v1/restaurant/kds/tickets/" + drinkTicket + "/cancel", cashier, null,
+                Map.of("actionId", "c2-" + drinkTicket, "reason", "Sobolo finished",
+                        "managerBadgeNumber", "MGR-" + s, "managerPin", "0000")).status())
+                .as("a wrong manager PIN refuses the cancel").isIn(401, 403);
+        assertThat(db.sql("SELECT status FROM restaurant_kds_ticket WHERE id = :t")
+                .param("t", UUID.fromString(drinkTicket)).query(String.class).single()).isNotEqualTo("CANCELLED");
+
+        var approved = api.call("POST", "/v1/restaurant/kds/tickets/" + drinkTicket + "/cancel", cashier, null,
+                Map.of("actionId", "c3-" + drinkTicket, "reason", "Sobolo finished",
+                        "managerBadgeNumber", "MGR-" + s, "managerPin", "4826"));
+        assertThat(approved.status()).as(String.valueOf(approved.body())).isEqualTo(200);
+        assertThat(orders.getOrder(order).orElseThrow().totalPesewas()).isEqualTo(withDrink - 1000);
+        assertThat(db.sql("SELECT approved_by_name FROM pos_void_log WHERE order_id = :o").param("o", order)
+                .query(String.class).single()).isEqualTo("Boss");
     }
 
     @Test

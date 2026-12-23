@@ -132,7 +132,13 @@ jobs:
 
       - name: Verify production artifact contains no test payment implementations
         run: |
-          jar tf target/elepay-core-0.1.0-SNAPSHOT.jar > jar-contents.txt
+          shopt -s nullglob
+          jars=(target/elepay-core-*.jar)
+          if [ "${#jars[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 target/elepay-core-*.jar, found ${#jars[@]}: ${jars[*]}" >&2
+            exit 1
+          fi
+          jar tf "${jars[0]}" > jar-contents.txt
           if grep -E 'BOOT-INF/classes/(application-(dev|sandbox|test)\.properties|com/elepay/.*(Simulated|SandboxLedger|DevTokens|PaymentIntents|ThreeDSecureService|CardIssuingService|CardAuthorizationEngine|CompanyExpenseCardService|AgentCashInService|AgentCashOutService|AgentFloatService|AgentPortalService|AirtimeDataPurchaseEngine|UtilityPaymentService|SchoolFeePaymentService|ScheduledBillPaymentService|FaceMatchingLivenessService))' jar-contents.txt; then
             echo 'Test-only implementations are present in production artifact'; exit 1
           fi
@@ -207,16 +213,19 @@ jobs:
           done
           docker images elepay-core:ci-test
 
-      - name: Pull PostgreSQL for the migration smoke test
+      - name: Build PostgreSQL with backups for the migration smoke test
+        shell: bash
         run: |
-          image=public.ecr.aws/docker/library/postgres:18
-          for delay in 15 30 60 0; do
-            docker pull --quiet "$image" && break
-            [ "$delay" != 0 ] || exit 1
-            sleep "$delay"
+          # deploy/postgres/Dockerfile: PostgreSQL 18 plus pgBackRest, as production runs it.
+          for delay in 30 60 90 0; do
+            if docker build --build-arg BASE_REGISTRY=public.ecr.aws/docker/library \
+              -t elepay-postgres:latest deploy/postgres 2>&1 | tee "$RUNNER_TEMP/pg-build.log"; then break; fi
+            if [ "$delay" = 0 ] || ! grep -Eqi '429 Too Many Requests|toomanyrequests|Quota exceeded' "$RUNNER_TEMP/pg-build.log"; then
+              exit 1
+            fi
+            echo "Registry rate limit; retrying in ${delay}s"; sleep "$delay"
           done
-          # The production compose file names postgres:18; compose uses this local copy.
-          docker tag "$image" postgres:18
+          docker run --rm --entrypoint pgbackrest elepay-postgres:latest version
 
       - name: Validate Container Runs As Non-Root
         run: |
@@ -246,9 +255,12 @@ jobs:
           ELEPAY_SECURITY_KEY_RP_ID: elepay.example.invalid
           ELEPAY_SECURITY_KEY_ORIGINS: https://elepay.example.invalid
           ELEPAY_TRUSTED_PROXIES: 172.30.240.1/32
+          # Backups go to a local, still encrypted repository here; production uses off-site S3 storage.
+          ELEPAY_BACKUP_REPO_TYPE: posix
         run: |
           # Generate credentials for this isolated job. The application service is not started.
           for name in ELEPAY_DB_PASSWORD ELEPAY_DB_SUPERUSER_PASSWORD ELEPAY_FLYWAY_PASSWORD ELEPAY_REDIS_PASSWORD \
+            ELEPAY_BACKUP_CIPHER_PASS \
             ELEPAY_VAULT_MASTER_KEY ELEPAY_INTEGRITY_MAC_KEY ELEPAY_INTEGRITY_ED25519_KEY \
             ELEPAY_INTEGRITY_MLDSA65_KEY ELEPAY_INTEGRITY_TRUSTED_CHECKPOINT_KEYS ELEPAY_AUTH_TOKEN_SIGNING_KEY; do
             export "$name=$(openssl rand -hex 32)"

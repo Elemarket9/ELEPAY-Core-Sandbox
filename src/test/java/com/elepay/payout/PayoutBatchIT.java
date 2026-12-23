@@ -169,6 +169,29 @@ class PayoutBatchIT extends PostgresTestBase {
     }
 
     @Test
+    void submittedPayoutWaitingToBeSentShowsAsQueued() {
+        var created = api.call("POST", "/v1/merchants/" + platform + "/payout-batches", owner, UUID.randomUUID().toString(),
+                Map.of("description", "Queued payout", "items", List.of(item("q-1", 1_000, "momo", "mtn", "0245550005", "bolt"))));
+        assertThat(created.status()).as(created.body().toString()).isEqualTo(200);
+        String batchRef = created.body().get("reference").asString();
+        JsonNode item = find(created.body(), "q-1");
+        assertThat(item.get("status").asString()).isEqualTo("submitted");
+        assertThat(item.path("delivery").isNull() || item.path("delivery").isMissingNode()).isTrue();
+        // A busy or paused bank link puts the rail record back to 'created' (nothing reached the bank).
+        String payoutRef = item.get("reference").asString();
+        db.sql("UPDATE rail_transaction SET status = 'created' WHERE id = (SELECT rail_tx FROM payout WHERE reference = :r)")
+                .param("r", payoutRef).update();
+        var queued = api.call("GET", "/v1/merchants/" + platform + "/payout-batches/" + batchRef, owner, null, null);
+        assertThat(queued.status()).as(queued.body().toString()).isEqualTo(200);
+        assertThat(find(queued.body(), "q-1").get("status").asString()).isEqualTo("submitted");
+        assertThat(find(queued.body(), "q-1").get("delivery").asString()).isEqualTo("queued");
+        db.sql("UPDATE rail_transaction SET status = 'unknown' WHERE id = (SELECT rail_tx FROM payout WHERE reference = :r)")
+                .param("r", payoutRef).update();
+        var sent = api.call("GET", "/v1/merchants/" + platform + "/payout-batches/" + batchRef, owner, null, null);
+        assertThat(find(sent.body(), "q-1").path("delivery").isNull()).isTrue();
+    }
+
+    @Test
     void merchantWithdrawalToSettlementDestinationAndRoleChecks() {
         UUID destination = UUID.fromString(api.call("POST", "/v1/merchants/" + platform + "/settlement-destinations",
                 owner, null, Map.of("type", "momo", "network", "mtn", "accountNumber", "0245550005",

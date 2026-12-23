@@ -160,6 +160,58 @@ class StaffRoleDualControlIT extends PostgresTestBase {
     }
 
     @Test
+    void suspenseClearingAppliesTheSameGrantorAndCoolingChecks() {
+        // Audit 2026-12-20, finding RECON-1: suspense approval compared only a hash of the sign-in subject.
+        var finance = StaffTokens.account(db, "finance_ops", "active");
+        insertGrant(finance.id(), "finance_ops", adminA.id(), adminB.id(), OffsetDateTime.now().minusDays(4));
+        UUID item = UUID.randomUUID();
+        db.sql("""
+                INSERT INTO suspense_item (id, source, amount_pesewas, currency, reason, status, created_at)
+                VALUES (:id, 'reconciliation:test', 1000, 'GHS', 'audit test', 'OPEN', now())""").param("id", item).update();
+        var proposed = api.call("POST", "/v1/ops/suspense/propose", StaffTokens.keySignIn(finance, "finance_ops"), null,
+                Map.of("id", item.toString(), "action", "reclassify", "targetAccount", "system:revenue:GHS"));
+        assertThat(proposed.status()).as(proposed.body().toString()).isEqualTo(200);
+
+        var byGrantor = api.call("POST", "/v1/ops/suspense/" + item + "/approve", key(adminA), null, Map.of());
+        assertThat(byGrantor.status()).as(byGrantor.body().toString()).isEqualTo(403);
+        assertThat(byGrantor.body().get("code").asString()).isEqualTo("maker_checker_grantor_conflict");
+
+        var newAdmin = StaffTokens.account(db, "ops_admin", "active");
+        insertGrant(newAdmin.id(), "ops_admin", adminB.id(), adminC.id(), OffsetDateTime.now().minusHours(3));
+        var cooling = api.call("POST", "/v1/ops/suspense/" + item + "/approve", key(newAdmin), null, Map.of());
+        assertThat(cooling.status()).isEqualTo(403);
+        assertThat(cooling.body().get("code").asString()).isEqualTo("maker_checker_cooling_period");
+
+        var ok = api.call("POST", "/v1/ops/suspense/" + item + "/approve", key(adminC), null, Map.of());
+        assertThat(ok.status()).as(ok.body().toString()).isEqualTo(200);
+        assertThat(ok.body().get("status").asString()).isEqualTo("CLEARED");
+    }
+
+    @Test
+    void aRequestCannotBeApprovedOnceItsMakerLostTheRoleOrWasSuspended() {
+        // Audit 2026-12-20, finding MC-1.
+        var demoted = StaffTokens.account(db, "finance_ops", "active");
+        insertGrant(demoted.id(), "finance_ops", adminA.id(), adminB.id(), OffsetDateTime.now().minusDays(4));
+        var p1 = makerChecker.propose("SETTLEMENT_RULE_CHANGE", "settlement_rule", "zt-" + UUID.randomUUID(),
+                null, Map.of("rule", "test"), "test", demoted.email());
+        db.sql("UPDATE auth_account SET roles = 'user' WHERE id = :id").param("id", demoted.id()).update();
+        var r1 = approve(p1.id(), key(adminC));
+        assertThat(r1.status()).as(r1.body().toString()).isEqualTo(403);
+        assertThat(r1.body().get("code").asString()).isEqualTo("maker_no_longer_authorised");
+
+        var suspended = StaffTokens.account(db, "finance_ops", "active");
+        insertGrant(suspended.id(), "finance_ops", adminA.id(), adminB.id(), OffsetDateTime.now().minusDays(4));
+        var p2 = makerChecker.propose("SETTLEMENT_RULE_CHANGE", "settlement_rule", "zt-" + UUID.randomUUID(),
+                null, Map.of("rule", "test"), "test", suspended.email());
+        db.sql("UPDATE auth_account SET status = 'suspended' WHERE id = :id").param("id", suspended.id()).update();
+        var r2 = approve(p2.id(), key(adminC));
+        assertThat(r2.status()).isEqualTo(403);
+        assertThat(r2.body().get("code").asString()).isEqualTo("maker_no_longer_authorised");
+        makerChecker.reject(p1.id(), "cleanup", "test");
+        makerChecker.reject(p2.id(), "cleanup", "test");
+    }
+
+    @Test
     void whoeverGrantedTheCheckersRoleCannotHaveTheirOwnRequestsCheckedByThem() {
         // adminA set up a second administrator four days ago, and adminB approved it.
         var second = StaffTokens.account(db, "ops_admin", "active");

@@ -25,7 +25,7 @@ public class EnterpriseWithdrawalComplianceService {
     // Bank of Ghana Tier Daily Limits in minor units (Pesewas)
     public static final long BOG_TIER_1_DAILY_LIMIT = 100_000L;   // GH₵ 1,000.00
     public static final long BOG_TIER_2_DAILY_LIMIT = 500_000L;   // GH₵ 5,000.00
-    public static final long BOG_TIER_3_DAILY_LIMIT = 1_000_000L; // GH₵ 10,000.00
+    public static final long BOG_TIER_3_DAILY_LIMIT = 2_000_000L; // GH₵ 20,000.00 (matches TransferLimits.TierLimit.TIER_3)
 
     private final SanctionsScreeningService sanctionsService;
     private final JdbcClient db;

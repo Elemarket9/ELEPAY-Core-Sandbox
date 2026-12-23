@@ -169,4 +169,26 @@ class EdgeProtectionFilterTest {
         f.doFilter(r, res, OK);
         assertThat(res.getStatus()).isEqualTo(200);
     }
+
+    @Test
+    void unknownRailCallback422FloodGetsPenaltyBoxBanned() throws Exception {
+        var f = filter(box(4), 1_024, 10, 10);
+        var r1 = new MockHttpServletRequest("POST", "/v1/rails/nonexistent/callbacks");
+        r1.setRemoteAddr("203.0.113.50");
+        var res1 = new MockHttpServletResponse();
+        f.doFilter(r1, res1, (rq, rs) -> ((HttpServletResponse) rs).setStatus(422));
+        assertThat(res1.getStatus()).isEqualTo(422);
+
+        var r2 = new MockHttpServletRequest("POST", "/v1/rails/nonexistent/callbacks");
+        r2.setRemoteAddr("203.0.113.50");
+        var res2 = new MockHttpServletResponse();
+        f.doFilter(r2, res2, (rq, rs) -> ((HttpServletResponse) rs).setStatus(422));
+        assertThat(res2.getStatus()).isEqualTo(422);
+
+        var r3 = new MockHttpServletRequest("POST", "/v1/rails/nonexistent/callbacks");
+        r3.setRemoteAddr("203.0.113.50");
+        var res3 = new MockHttpServletResponse();
+        f.doFilter(r3, res3, OK);
+        assertThat(res3.getStatus()).isEqualTo(429);
+    }
 }

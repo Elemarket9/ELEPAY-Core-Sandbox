@@ -1,6 +1,7 @@
 package com.elepay.merchanttools.pos;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.elepay.PostgresTestBase;
 import com.elepay.TestApi;
@@ -41,6 +42,12 @@ class ManagedCardTerminalIT extends PostgresTestBase {
         @Override public Evidence lookup(Sale sale) {
             return outcomes.getOrDefault(sale.id(), new Evidence(sale, Outcome.WAITING, null));
         }
+        final java.util.Set<UUID> cancellable = ConcurrentHashMap.newKeySet();
+        @Override public boolean cancel(Sale sale) {
+            if (!cancellable.contains(sale.id())) return false;
+            outcomes.putIfAbsent(sale.id(), new Evidence(sale, Outcome.DECLINED, null));
+            return true;
+        }
         void finish(UUID id, Outcome result) {
             var sale = prompts.get(id);
             assertThat(sale).isNotNull();
@@ -52,6 +59,7 @@ class ManagedCardTerminalIT extends PostgresTestBase {
     @Autowired FixtureReader reader;
     @Autowired KillSwitchService switches;
     @Autowired PosOrderService orders;
+    @Autowired org.springframework.jdbc.core.simple.JdbcClient db;
     TestApi api;
     String owner;
     UUID merchant;
@@ -123,18 +131,84 @@ class ManagedCardTerminalIT extends PostgresTestBase {
                 .isNotEqualTo(first);
     }
 
-    @Test void captureOnABillWithAnotherOpenCheckoutGoesToReviewAndBlocksANewCharge() {
+    @Test void aDigitalCheckoutCannotOpenWhileTheReaderWaits() {
         reader.bind(merchant, terminal);
         var order = newOrder();
         var id = uuid(ok(api.call("POST", route(order), owner, UUID.randomUUID().toString(), Map.of())), "id");
-        orders.startDigital(order, "till");
+        assertThatThrownBy(() -> orders.startDigital(order, "till"))
+                .isInstanceOf(com.elepay.common.ApiException.class)
+                .hasMessageContaining("waiting on the reader");
+        reader.finish(id, ManagedCardTerminal.Outcome.CAPTURED);
+        assertThat(state(order)).isEqualTo("RECORDED");
+    }
+
+    @Test void captureOnABillThatChangedGoesToReviewRaisesAnItemAndBlocksANewCharge() {
+        reader.bind(merchant, terminal);
+        var order = newOrder();
+        var id = uuid(ok(api.call("POST", route(order), owner, UUID.randomUUID().toString(), Map.of())), "id");
+        // The bill changes by a path the reader guard does not cover (for example a kitchen cancellation).
+        db.sql("UPDATE pos_order SET total_pesewas = total_pesewas - 500 WHERE id = :id").param("id", order).update();
         reader.finish(id, ManagedCardTerminal.Outcome.CAPTURED);
 
         var result = ok(api.call("POST", route(order) + "/verify", owner, null, Map.of()));
         assertThat(result.get("state").asString()).isEqualTo("REVIEW");
         assertThat(result.get("reference").asString()).isEqualTo("test-card-" + id);
         assertThat(orders.listTenderPayments(order)).isEmpty();
+        assertThat(db.sql("SELECT count(*) FROM ops_item WHERE kind = 'pos_card_reader_review' AND subject = :s")
+                .param("s", "pos_order:" + order).query(Long.class).single()).isEqualTo(1);
         assertThat(api.call("POST", route(order), owner, UUID.randomUUID().toString(), Map.of()).status()).isEqualTo(409);
+    }
+
+    @Test void aWaitingReaderSaleBlocksEveryOtherWayToPayOrChangeTheBill() {
+        reader.bind(merchant, terminal);
+        var order = newOrder();
+        var id = uuid(ok(api.call("POST", route(order), owner, UUID.randomUUID().toString(), Map.of())), "id");
+        openShift();
+
+        var cash = api.call("POST", "/v1/pos/orders/" + order + "/payments", owner, UUID.randomUUID().toString(),
+                Map.of("tenderType", "CASH", "amountPesewas", 3500));
+        assertThat(cash.status()).isEqualTo(409);
+        assertThat(cash.body().get("code").asString()).isEqualTo("card_reader_waiting");
+        var split = api.call("POST", "/v1/pos/orders/" + order + "/splits/even?count=2", owner, null, Map.of());
+        assertThat(split.status()).as(String.valueOf(split.body())).isEqualTo(409);
+        assertThat(api.call("POST", "/v1/pos/orders/" + order + "/items", owner, UUID.randomUUID().toString(),
+                Map.of("items", List.of(Map.of("itemName", "Egg", "quantity", 1, "unitPricePesewas", 500,
+                        "discountPesewas", 0, "taxPesewas", 0)))).status()).isEqualTo(409);
+        assertThat(orders.listTenderPayments(order)).isEmpty();
+
+        // The card is tapped after all: it is the one payment on the bill.
+        reader.finish(id, ManagedCardTerminal.Outcome.CAPTURED);
+        assertThat(state(order)).isEqualTo("RECORDED");
+        assertThat(orders.listTenderPayments(order)).singleElement()
+                .satisfies(p -> assertThat(p.tenderType()).isEqualTo(TenderType.EXTERNAL_CARD.name()));
+    }
+
+    @Test void aConfirmedCancelFreesTheBillAndAnUnconfirmedOneKeepsItWaiting() {
+        reader.bind(merchant, terminal);
+        var order = newOrder();
+        var id = uuid(ok(api.call("POST", route(order), owner, UUID.randomUUID().toString(), Map.of())), "id");
+        var refused = api.call("POST", route(order) + "/cancel", owner, null, Map.of());
+        assertThat(refused.status()).isEqualTo(409);
+        assertThat(state(order)).isEqualTo("WAITING");
+
+        reader.cancellable.add(id);
+        assertThat(ok(api.call("POST", route(order) + "/cancel", owner, null, Map.of())).get("state").asString())
+                .isIn("CANCELLED", "DECLINED");
+        openShift();
+        var cash = api.call("POST", "/v1/pos/orders/" + order + "/payments", owner, UUID.randomUUID().toString(),
+                Map.of("tenderType", "CASH", "amountPesewas", 3500));
+        assertThat(cash.status()).as(String.valueOf(cash.body())).isEqualTo(200);
+        assertThat(cash.body().get("status").asString()).isEqualTo("PAID");
+    }
+
+    private void openShift() {
+        String badge = "B" + UUID.randomUUID().toString().substring(0, 6);
+        api.call("POST", "/v1/pos/cashiers/register", owner, null,
+                Map.of("merchantId", merchant.toString(), "name", "Kofi", "pin", "4826", "badgeNumber", badge));
+        var cashier = api.call("POST", "/v1/pos/cashiers/auth", owner, null,
+                Map.of("merchantId", merchant.toString(), "badgeNumber", badge, "pin", "4826")).body().get("id").asString();
+        ok(api.call("POST", "/v1/pos/shifts/open", owner, null, Map.of("terminalId", terminal.toString(),
+                "cashierId", cashier, "merchantId", merchant.toString(), "openingBalancePesewas", 0, "cashierPin", "4826")));
     }
 
     private UUID newOrder() {

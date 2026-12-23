@@ -63,8 +63,7 @@ class MerchantStatements {
         long opening;
         long closing;
         if (entries.isEmpty()) {
-            List<Ledger.Entry> before = ledger.statement(account, Instant.EPOCH, start);
-            opening = before.isEmpty() ? 0 : before.get(before.size() - 1).runningBalance();
+            opening = ledger.balanceBefore(account, start.atOffset(ZoneOffset.UTC));
             closing = opening;
         } else {
             Ledger.Entry first = entries.get(0);

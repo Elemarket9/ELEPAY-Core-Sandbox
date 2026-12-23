@@ -53,11 +53,19 @@ public class TransferLimits {
     private final int perMinute;
 
     private com.elepay.common.SettingValues liveSettings;
+    private volatile String businessTimezone = "Africa/Accra";
 
     /** Business values are console settings (maker-checker), not environment variables. */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setPlatformSettings(com.elepay.common.PlatformSettings platformSettings) {
         this.liveSettings = platformSettings;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setBusinessTimezone(@Value("${elepay.business.timezone:Africa/Accra}") String timezone) {
+        if (timezone != null && !timezone.isBlank()) {
+            this.businessTimezone = java.time.ZoneId.of(timezone.strip()).getId();
+        }
     }
 
     private long perTransfer() {
@@ -138,16 +146,16 @@ public class TransferLimits {
 
         Usage usage = db.sql("""
                 SELECT coalesce(sum(o.amount) FILTER (WHERE o.created_at >=
-                           date_trunc('day', statement_timestamp(), 'Africa/Accra')
+                           date_trunc('day', statement_timestamp(), :tz)
                            AND o.status NOT IN ('failed', 'returned')), 0),
                        coalesce(sum(o.amount) FILTER (WHERE o.created_at >=
-                           date_trunc('month', statement_timestamp(), 'Africa/Accra')
+                           date_trunc('month', statement_timestamp(), :tz)
                            AND o.status NOT IN ('failed', 'returned')), 0),
                        count(*) FILTER (WHERE o.created_at >= statement_timestamp() - interval '1 minute')
                 FROM wallet_operation o
                 WHERE o.customer_id = :sender AND o.kind IN ('transfer_out', 'payment', 'withdrawal', 'mandate_charge')
-                  AND o.created_at >= date_trunc('month', statement_timestamp(), 'Africa/Accra')
-                """).param("sender", sender)
+                  AND o.created_at >= date_trunc('month', statement_timestamp(), :tz)
+                """).param("sender", sender).param("tz", businessTimezone)
                 .query((row, index) -> new Usage(row.getBigDecimal(1), row.getBigDecimal(2), row.getLong(3)))
                 .single();
 

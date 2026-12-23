@@ -1,6 +1,8 @@
 package com.elepay.merchanttools.accounting;
 
 import com.elepay.common.ApiException;
+import com.elepay.common.Idempotency;
+import com.elepay.common.IdempotencyKeyPolicy;
 import com.elepay.merchant.MerchantAccess;
 import com.elepay.merchanttools.MerchantToolAccess;
 import java.time.LocalDate;
@@ -8,6 +10,7 @@ import java.util.List;
 import java.util.UUID;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import static com.elepay.merchanttools.MerchantToolAccess.Resource.*;
@@ -20,13 +23,25 @@ public class InvoiceController {
     private final MerchantAccess merchants;
     private final InvoiceAndQuoteService invoices;
     private final MerchantGeneralLedgerService ledger;
+    private final Idempotency idempotency;
+    private final IdempotencyKeyPolicy keyPolicy;
+    private volatile String defaultCurrency = "GHS";
 
     public InvoiceController(MerchantToolAccess access, MerchantAccess merchants, InvoiceAndQuoteService invoices,
-                             MerchantGeneralLedgerService ledger) {
+                             MerchantGeneralLedgerService ledger, Idempotency idempotency, IdempotencyKeyPolicy keyPolicy) {
         this.access = access;
         this.merchants = merchants;
         this.invoices = invoices;
         this.ledger = ledger;
+        this.idempotency = idempotency;
+        this.keyPolicy = keyPolicy;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setDefaultCurrency(@org.springframework.beans.factory.annotation.Value("${elepay.currency.default:GHS}") String currency) {
+        if (currency != null && !currency.isBlank()) {
+            this.defaultCurrency = currency.strip().toUpperCase(java.util.Locale.ROOT);
+        }
     }
 
     public record Line(String description, java.math.BigDecimal quantity, long unitPricePesewas, Integer taxRateBps,
@@ -55,22 +70,40 @@ public class InvoiceController {
     }
 
     @PostMapping("/invoices")
-    public InvoiceAndQuoteService.InvoiceSummary createInvoice(@RequestBody DocumentRequest req) {
+    @Transactional
+    public InvoiceAndQuoteService.InvoiceSummary createInvoice(@RequestBody DocumentRequest req,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key) {
         access.manage(req.merchantId());
         validate(req);
-        ledger.initializeStandardChartOfAccounts(req.merchantId());
+        // Older API clients can omit the key for now (see IdempotencyKeyPolicy). A keyed request commits
+        // with its invoice and journal entry.
+        key = keyPolicy.check(key, "invoice-create", req.merchantId());
+        return key == null ? issueInvoice(req) : idempotency.execute("invoice-create:" + req.merchantId(),
+                key, req, InvoiceAndQuoteService.InvoiceSummary.class, () -> issueInvoice(req));
+    }
+
+    private InvoiceAndQuoteService.InvoiceSummary issueInvoice(DocumentRequest req) {
         LocalDate issue = req.issueDate() == null ? LocalDate.now() : req.issueDate();
         LocalDate due = req.dueDate() == null ? issue.plusDays(14) : req.dueDate();
         if (due.isBefore(issue)) throw ApiException.badRequest("due_date_invalid", "Due date cannot be before the issue date");
+        ledger.initializeStandardChartOfAccounts(req.merchantId());
         return invoices.createInvoice(new InvoiceAndQuoteService.CreateInvoiceCommand(req.merchantId(),
                 null, null, null, req.customerName().strip(), blank(req.customerEmail()),
-                blank(req.customerPhone()), blank(req.customerTin()), issue, due, "GHS", lines(req), blank(req.notes())));
+                blank(req.customerPhone()), blank(req.customerTin()), issue, due, defaultCurrency, lines(req), blank(req.notes())));
     }
 
     @PostMapping("/quotes")
-    public InvoiceAndQuoteService.QuoteSummary createQuote(@RequestBody DocumentRequest req) {
+    @Transactional
+    public InvoiceAndQuoteService.QuoteSummary createQuote(@RequestBody DocumentRequest req,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key) {
         access.manage(req.merchantId());
         validate(req);
+        key = keyPolicy.check(key, "quote-create", req.merchantId());
+        return key == null ? issueQuote(req) : idempotency.execute("quote-create:" + req.merchantId(),
+                key, req, InvoiceAndQuoteService.QuoteSummary.class, () -> issueQuote(req));
+    }
+
+    private InvoiceAndQuoteService.QuoteSummary issueQuote(DocumentRequest req) {
         LocalDate issue = req.issueDate() == null ? LocalDate.now() : req.issueDate();
         LocalDate expiry = req.dueDate() == null ? issue.plusDays(30) : req.dueDate();
         if (expiry.isBefore(issue)) {
@@ -97,13 +130,21 @@ public class InvoiceController {
 
     /** Records money the merchant already received outside ELEPAY (cash, bank transfer, mobile money to their own number). */
     @PostMapping("/invoices/{invoiceId}/payments")
-    public InvoiceAndQuoteService.InvoiceSummary recordPayment(@PathVariable UUID invoiceId, @RequestBody PaymentRequest req) {
+    @Transactional
+    public InvoiceAndQuoteService.InvoiceSummary recordPayment(
+            @PathVariable UUID invoiceId, @RequestHeader("Idempotency-Key") String key, @RequestBody PaymentRequest req) {
         UUID merchantId = access.manage(INVOICE, invoiceId);
         if (req.amountPesewas() <= 0) throw ApiException.badRequest("amount_invalid", "Payment amount must be positive");
         if (req.method() == null) throw ApiException.badRequest("method_required", "Say how the payment was received");
-        ledger.initializeStandardChartOfAccounts(merchantId);
-        String account = switch (req.method()) { case CASH -> "1010"; case BANK -> "1020"; case MOMO -> "1030"; };
-        return invoices.recordPayment(merchantId, invoiceId, req.amountPesewas(), account);
+        // Store the retry result in the same transaction as the invoice balance and journal entry.
+        // Replay even after the remaining balance has changed, without booking the receipt again.
+        return idempotency.executeDomain(Idempotency.FinancialDomain.INVOICE_PAYMENT,
+                merchantId, invoiceId.toString(), key, "invoice:" + invoiceId, req,
+                InvoiceAndQuoteService.InvoiceSummary.class, () -> {
+                    ledger.initializeStandardChartOfAccounts(merchantId);
+                    String account = switch (req.method()) { case CASH -> "1010"; case BANK -> "1020"; case MOMO -> "1030"; };
+                    return invoices.recordPayment(merchantId, invoiceId, req.amountPesewas(), account);
+                });
     }
 
     private static void validate(DocumentRequest req) {

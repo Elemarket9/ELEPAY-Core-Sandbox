@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api } from "./api";
+import { config } from "./config";
 import { formatMoney } from "./money";
 
 export interface Results {
@@ -118,7 +119,7 @@ export function Fraud({ canJudge }: { canJudge: boolean }) {
             {!ready && " It cannot learn until both are reached."}
           </p>
         )}
-        {canJudge && ready && <button type="button" disabled={busy} onClick={() => void run(async () => (await api<ModelView>("/v1/ops/fraud/models", { method: "POST", timeoutMs: 180_000 })).results.verdict)}>{busy ? "Working…" : "Train a new model"}</button>}
+        {canJudge && ready && <button type="button" disabled={busy} onClick={() => void run(async () => (await api<ModelView>("/v1/ops/fraud/models", { method: "POST", timeoutMs: config.fraudTrainTimeoutMs })).results.verdict)}>{busy ? "Working…" : "Train a new model"}</button>}
         {overview?.models.map((m) => {
           const [label, tone] = STATUS[m.status] ?? [m.status, "pending"];
           return (

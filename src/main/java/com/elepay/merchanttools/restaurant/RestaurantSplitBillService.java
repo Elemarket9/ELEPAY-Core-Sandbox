@@ -61,6 +61,7 @@ public class RestaurantSplitBillService {
     public record SeatBill(
             int seatNumber,
             long itemsTotalPesewas,
+            long allocatedDiscountPesewas,
             long allocatedTaxPesewas,
             long allocatedTipPesewas,
             long totalDuePesewas,
@@ -110,7 +111,7 @@ public class RestaurantSplitBillService {
             long seatTax = allocatedTaxes[i];
             long seatTip = allocatedTips[i];
             long seatTotal = Math.addExact(Math.addExact(Math.subtractExact(seatItemTotal, seatDiscount), seatTax), seatTip);
-            bills.add(new SeatBill(seat, seatItemTotal, seatTax, seatTip, seatTotal, seatMap.get(seat)));
+            bills.add(new SeatBill(seat, seatItemTotal, seatDiscount, seatTax, seatTip, seatTotal, seatMap.get(seat)));
         }
 
         return new RestaurantSplitResult(orderId, order.totalPesewas(), bills);

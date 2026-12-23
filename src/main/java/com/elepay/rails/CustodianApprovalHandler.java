@@ -31,7 +31,7 @@ class CustodianApprovalHandler implements ApprovedActionHandler {
         }
         custodian.updateConfig(num(payload.get("dailyOutflowCapPesewas")), num(payload.get("perPayoutCapPesewas")),
                 num(payload.get("minReserveFloorPesewas")), num(payload.get("lastReconciledBankBalancePesewas")),
-                bool(payload.get("outflowFrozen")), proposal.reviewedBy());
+                bool(payload.get("outflowFrozen")), proposal.reviewedBy(), proposal.proposedAt());
     }
 
     private static Long num(Object value) {

@@ -21,6 +21,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class TenWayClearingReconciliationBenchmarkTest extends PostgresTestBase {
 
+    private static final int FIXTURE_CHUNK_SIZE = 5_000;
+
     private static final Logger log = LoggerFactory.getLogger(TenWayClearingReconciliationBenchmarkTest.class);
 
     @Autowired
@@ -75,16 +77,49 @@ class TenWayClearingReconciliationBenchmarkTest extends PostgresTestBase {
             amounts.add(1000L + (i % 500));
         }
 
-        // Bulk seed journal_transaction, journal_entry (2 legs each), direct_carrier_session, recon_statement_line
+        // Keep the same two test accounts, 50,000 balanced transactions and statement lines.
+        // Commit complete batches so the setup doesn't update the same two rows 100,000
+        // times in one statement. The full fixture is still present before timing begins.
+        long setupStarted = System.nanoTime();
+        for (int from = 0; from < count; from += FIXTURE_CHUNK_SIZE) {
+            seedChunk(batchId, statementDate, postedAt, debitAccId, creditAccId,
+                    txIds, sessionIds, lineIds, refs, amounts, from, Math.min(count, from + FIXTURE_CHUNK_SIZE));
+        }
+        jdbcTemplate.execute("ANALYZE journal_transaction, journal_entry, direct_carrier_session, recon_statement_line");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM journal_entry WHERE account_id IN (?, ?)", Long.class, debitAccId, creditAccId))
+                .isEqualTo(2L * count);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM recon_statement_line WHERE batch_id = ?", Long.class, batchId))
+                .isEqualTo((long) count);
+        log.info("10-Way 50k fixture setup completed in {} ms", (System.nanoTime() - setupStarted) / 1_000_000);
+
+        long t0 = System.nanoTime();
+        var report = reconEngine.reconcileBatch(batchId);
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000;
+
+        log.info("10-Way 50k reconciliation completed in {} ms (exact={}, mismatches={}, missingInLedger={})",
+                elapsedMs, report.exactMatches(), report.amountMismatches(), report.missingInLedger());
+
+        assertThat(report.totalProcessedLines()).isEqualTo(count);
+        assertThat(report.exactMatches()).isEqualTo(count);
+        assertThat(report.amountMismatches()).isZero();
+        assertThat(report.missingInLedger()).isZero();
+        assertThat(elapsedMs).isLessThan(15_000L);
+    }
+
+    private void seedChunk(UUID batchId, LocalDate statementDate, java.time.OffsetDateTime postedAt,
+                           long debitAccId, long creditAccId, List<UUID> txIds, List<UUID> sessionIds,
+                           List<UUID> lineIds, List<String> refs, List<Long> amounts, int from, int to) {
         jdbcTemplate.execute((java.sql.Connection conn) -> {
             boolean prevAutoCommit = conn.getAutoCommit();
             conn.setAutoCommit(false);
             try {
-                UUID[] txArr = txIds.toArray(UUID[]::new);
-                UUID[] sessArr = sessionIds.toArray(UUID[]::new);
-                UUID[] lineArr = lineIds.toArray(UUID[]::new);
-                String[] refArr = refs.toArray(String[]::new);
-                Long[] amtArr = amounts.toArray(Long[]::new);
+                UUID[] txArr = txIds.subList(from, to).toArray(UUID[]::new);
+                UUID[] sessArr = sessionIds.subList(from, to).toArray(UUID[]::new);
+                UUID[] lineArr = lineIds.subList(from, to).toArray(UUID[]::new);
+                String[] refArr = refs.subList(from, to).toArray(String[]::new);
+                Long[] amtArr = amounts.subList(from, to).toArray(Long[]::new);
 
                 try (var ps = conn.prepareStatement("""
                         INSERT INTO journal_transaction (id, idempotency_scope, idempotency_key, request_hash, kind, description, posted_at)
@@ -123,8 +158,8 @@ class TenWayClearingReconciliationBenchmarkTest extends PostgresTestBase {
                     ps.executeUpdate();
                 }
 
-                Integer[] lineNums = new Integer[count];
-                for (int i = 0; i < count; i++) lineNums[i] = i + 1;
+                Integer[] lineNums = new Integer[to - from];
+                for (int i = 0; i < lineNums.length; i++) lineNums[i] = from + i + 1;
                 try (var ps = conn.prepareStatement("""
                         INSERT INTO recon_statement_line (id, batch_id, line_number, value_date, entry_date, debit_credit_mark, amount_pesewas, transaction_type_code, bank_reference, customer_reference)
                         SELECT u.id, ?, u.ln, ?, ?, 'C', u.amt, 'NTRF', u.ref, u.ref
@@ -139,11 +174,6 @@ class TenWayClearingReconciliationBenchmarkTest extends PostgresTestBase {
                     ps.setArray(7, conn.createArrayOf("text", refArr));
                     ps.executeUpdate();
                 }
-                // 50,000 rows just arrived in one transaction. Without fresh statistics PostgreSQL may still plan for an
-                // almost empty table, which made this test take minutes on some runs.
-                try (var st = conn.createStatement()) {
-                    st.execute("ANALYZE journal_transaction, journal_entry, direct_carrier_session, recon_statement_line");
-                }
                 conn.commit();
             } catch (Exception e) {
                 conn.rollback();
@@ -153,18 +183,5 @@ class TenWayClearingReconciliationBenchmarkTest extends PostgresTestBase {
             }
             return null;
         });
-
-        long t0 = System.nanoTime();
-        var report = reconEngine.reconcileBatch(batchId);
-        long elapsedMs = (System.nanoTime() - t0) / 1_000_000;
-
-        log.info("10-Way 50k reconciliation completed in {} ms (exact={}, mismatches={}, missingInLedger={})",
-                elapsedMs, report.exactMatches(), report.amountMismatches(), report.missingInLedger());
-
-        assertThat(report.totalProcessedLines()).isEqualTo(count);
-        assertThat(report.exactMatches()).isEqualTo(count);
-        assertThat(report.amountMismatches()).isZero();
-        assertThat(report.missingInLedger()).isZero();
-        assertThat(elapsedMs).isLessThan(15_000L);
     }
 }

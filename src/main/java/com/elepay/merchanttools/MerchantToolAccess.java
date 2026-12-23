@@ -44,7 +44,10 @@ public class MerchantToolAccess {
         QUOTE("SELECT merchant_id FROM merchant_quote WHERE id = :id"),
         CUSTOMER("SELECT merchant_id FROM crm_customer WHERE id = :id"),
         EMPLOYEE("SELECT merchant_id FROM payroll_employee WHERE id = :id"),
-        PAYROLL_RUN("SELECT merchant_id FROM payroll_run WHERE id = :id");
+        PAYROLL_RUN("SELECT merchant_id FROM payroll_run WHERE id = :id"),
+        SUPPLIER_ACCOUNT("SELECT merchant_id FROM supplier_master WHERE id = :id"),
+        SUPPLIER_BILL("SELECT merchant_id FROM supplier_bill WHERE id = :id"),
+        COUPON("SELECT merchant_id FROM crm_coupon WHERE id = :id");
 
         private final String sql;
         Resource(String sql) { this.sql = sql; }
@@ -110,9 +113,31 @@ public class MerchantToolAccess {
     }
 
     private MerchantAccess.Access bindTerminal(MerchantAccess.Access access) {
+        if (access != null && access.actor() != null && "kitchen".equalsIgnoreCase(access.actor().keyType())) {
+            return bindKitchenDevice(access);
+        }
         Optional<TerminalBinding> bound = boundTerminal(access);
         if (bound.isEmpty()) return access;
         return new MerchantAccess.Access(access.merchantId(), access.role(), bound.get().branchId(), access.actor());
+    }
+
+    /**
+     * A kitchen tablet works only for the branch of the station it was paired to (restaurant audit 2026-12-20).
+     * A tablet paired to a station without a branch, or without a station, stays merchant-wide.
+     */
+    private MerchantAccess.Access bindKitchenDevice(MerchantAccess.Access access) {
+        UUID credId = access.actor().apiKeyCredentialId();
+        if (credId == null) return access;
+        UUID branchId = db.sql("""
+                SELECT s.branch_id FROM restaurant_kitchen_pairing p
+                JOIN restaurant_kitchen_station s ON s.id = p.station_id
+                WHERE p.merchant_id = :m AND p.credential_id = :cred
+                LIMIT 1
+                """)
+                .param("m", access.merchantId()).param("cred", credId)
+                .query(UUID.class).optional().orElse(null);
+        if (branchId == null) return access;
+        return new MerchantAccess.Access(access.merchantId(), access.role(), branchId, access.actor());
     }
 
     public void requireTerminal(MerchantAccess.Access access, UUID terminalId) {

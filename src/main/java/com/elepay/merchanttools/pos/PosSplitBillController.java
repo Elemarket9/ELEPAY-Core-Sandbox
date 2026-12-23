@@ -93,6 +93,7 @@ public class PosSplitBillController {
                 && cashierService.getActiveShift(order.terminalId()).isEmpty()) {
             throw ApiException.conflict("shift_required", "Open a cashier shift on this terminal before taking cash");
         }
+        PosController.requireTillForTableCash(order, req.tenderType());
         String actor = Actor.current().subject();
         return idempotency.execute(
                 "pos-split-pay:" + order.merchantId() + ":" + orderId + ":" + splitKey,

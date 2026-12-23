@@ -34,4 +34,23 @@ public class AgentCommissionEngineTest {
         // Sum invariant
         assertThat(comm.agentSharePesewas() + comm.platformSharePesewas()).isEqualTo(comm.grossCommissionPesewas());
     }
+
+    @Test
+    @DisplayName("HALF_UP bps rounding and configurable defaults")
+    void testHalfUpRoundingAndConfigurableDefaults() {
+        // 101 * 50 / 10000 = 0.505 -> rounds HALF_UP to 1 (truncation would give 0)
+        assertThat(AgentCommissionEngine.multiplyBpsHalfUp(101L, 50)).isEqualTo(1L);
+        // 99 * 50 / 10000 = 0.495 -> rounds HALF_UP to 0
+        assertThat(AgentCommissionEngine.multiplyBpsHalfUp(99L, 50)).isEqualTo(0L);
+
+        AgentCommissionEngine configured = new AgentCommissionEngine(null, null);
+        configured.setDefaults(100, 200L, 2500);
+        var comm = configured.calculateCommission("TIER_UNKNOWN", "CASH_IN", 10_000L);
+        // 100 bps of 10_000 = 100, clamped up to min 200; 25% platform = 50, agent = 150
+        assertThat(comm.grossCommissionPesewas()).isEqualTo(200L);
+        assertThat(comm.platformSharePesewas()).isEqualTo(50L);
+        assertThat(comm.agentSharePesewas()).isEqualTo(150L);
+        assertThat(comm.commissionRateBps()).isEqualTo(100);
+        assertThat(comm.platformShareBps()).isEqualTo(2500);
+    }
 }

@@ -101,6 +101,14 @@ class CustomerAdmin {
         if (!Set.of("active", "frozen", "closed").contains(request.status())) {
             throw ApiException.badRequest("invalid_status", "Use active, frozen or closed");
         }
+        String current = db.sql("SELECT status FROM customer WHERE id = :id FOR UPDATE").param("id", id)
+                .query(String.class).optional().orElseThrow(() -> ApiException.notFound("Unknown customer"));
+        if ("active".equals(request.status()) && !"active".equals(current)) {
+            // Freezing stays one person's call; lifting a freeze or reopening needs a second (audit 2026-12-20, C2).
+            dualControl.hold("CUSTOMER_UNFREEZE", "customer", id.toString(), null,
+                    Map.of("customerId", id.toString(), "from", current, "reason", request.reason()),
+                    request.reason(), actor);
+        }
         int updated = db.sql("UPDATE customer SET status = :s WHERE id = :id").param("s", request.status())
                 .param("id", id).update();
         if (updated == 0) throw ApiException.notFound("Unknown customer");

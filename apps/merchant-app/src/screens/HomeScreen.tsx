@@ -3,11 +3,17 @@ import { RefreshControl, ScrollView, StyleSheet, Text, Pressable, View } from "r
 import {
   ApiError,
   Balances,
+  canManageFinance,
+  canViewMerchantKyb,
   colors,
   ElepayClient,
   formatMoney,
+  hasVerifiedDestination,
+  isMerchantActive,
   MerchantView,
+  merchantStatusNotice,
   radius,
+  SettlementDestination,
   spacing,
   TransactionLine,
 } from "@elepay/mobile-core";
@@ -21,16 +27,30 @@ interface Props {
 export function HomeScreen({ client, merchant, onNavigate }: Props) {
   const [balances, setBalances] = useState<Balances | null>(null);
   const [recent, setRecent] = useState<TransactionLine[]>([]);
+  const [destinations, setDestinations] = useState<SettlementDestination[] | null>(null);
+  const [kybStatus, setKybStatus] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const canManagePayouts = canManageFinance(merchant.role);
+
+  const seqRef = React.useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++seqRef.current;
     setRefreshing(true);
     try {
-      const [balRes, txRes] = await Promise.allSettled([
+      const fetchKyb = !isMerchantActive(merchant.status) && canViewMerchantKyb(merchant.role);
+      const [balRes, txRes, destRes, kybRes] = await Promise.allSettled([
         client.call<Balances>(`/v1/merchants/${merchant.id}/balances`),
         client.call<TransactionLine[]>(`/v1/merchants/${merchant.id}/transactions`),
+        canManagePayouts
+          ? client.call<SettlementDestination[]>(`/v1/merchants/${merchant.id}/settlement-destinations`)
+          : Promise.resolve(null),
+        fetchKyb
+          ? client.call<{ status?: string }>(`/v1/merchants/${merchant.id}/kyb`)
+          : Promise.resolve(null),
       ]);
+      if (seq !== seqRef.current) return;
       const errors: string[] = [];
       if (balRes.status === "fulfilled") {
         setBalances(balRes.value);
@@ -45,15 +65,34 @@ export function HomeScreen({ client, merchant, onNavigate }: Props) {
       } else {
         errors.push(txRes.reason instanceof Error ? txRes.reason.message : String(txRes.reason));
       }
+      if (destRes.status === "fulfilled" && destRes.value !== null) {
+        setDestinations(destRes.value);
+      } else {
+        setDestinations(null);
+      }
+      if (kybRes.status === "fulfilled" && kybRes.value?.status) {
+        setKybStatus(kybRes.value.status);
+      } else {
+        setKybStatus(null);
+      }
       setError(errors.length > 0 ? errors.join(" · ") : null);
     } finally {
-      setRefreshing(false);
+      if (seq === seqRef.current) {
+        setRefreshing(false);
+      }
     }
-  }, [client, merchant.id]);
+  }, [canManagePayouts, client, merchant.id, merchant.role, merchant.status]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  const statusNotice = merchantStatusNotice(merchant.status, "store", kybStatus);
+  const needsDestination =
+    canManagePayouts &&
+    isMerchantActive(merchant.status) &&
+    destinations !== null &&
+    !hasVerifiedDestination(destinations);
 
   return (
     <ScrollView
@@ -65,6 +104,29 @@ export function HomeScreen({ client, merchant, onNavigate }: Props) {
         <View style={styles.errorBox}>
           <Text style={styles.errorText}>{error}</Text>
         </View>
+      )}
+
+      {statusNotice && (
+        <View style={[styles.onboardingCard, statusNotice.tone === "danger" && styles.onboardingCardDanger]}>
+          <Text style={[styles.onboardingTitle, statusNotice.tone === "danger" && styles.onboardingTitleDanger]}>
+            {statusNotice.title}
+          </Text>
+          <Text style={styles.onboardingBody}>{statusNotice.body}</Text>
+        </View>
+      )}
+
+      {needsDestination && (
+        <Pressable style={styles.onboardingCard} onPress={() => onNavigate("withdraw")}>
+          <Text style={styles.onboardingTitle}>
+            {destinations.length === 0 ? "Link a payout destination" : "Finish payout verification"}
+          </Text>
+          <Text style={styles.onboardingBody}>
+            {destinations.length === 0
+              ? "Add a mobile money or bank account in the Merchant Portal on the web to withdraw your sales."
+              : "You have a payout account waiting to be confirmed or in cooling-off. Tap to check status."}
+          </Text>
+          <Text style={styles.onboardingLink}>Open Withdraw →</Text>
+        </Pressable>
       )}
 
       {/* Hero Available Balance */}
@@ -148,6 +210,23 @@ const styles = StyleSheet.create({
     marginBottom: spacing.md,
   },
   errorText: { color: colors.danger, fontSize: 13, fontWeight: "600" },
+  onboardingCard: {
+    backgroundColor: colors.warnBg,
+    borderWidth: 1,
+    borderColor: colors.warnBorder,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginBottom: spacing.md,
+    gap: 4,
+  },
+  onboardingCardDanger: {
+    backgroundColor: colors.dangerBg,
+    borderColor: colors.dangerBorder,
+  },
+  onboardingTitle: { fontSize: 14, fontWeight: "800", color: colors.warn },
+  onboardingTitleDanger: { color: colors.danger },
+  onboardingBody: { fontSize: 13, color: colors.inkSecondary, lineHeight: 19 },
+  onboardingLink: { fontSize: 13, fontWeight: "800", color: colors.greenDeep, marginTop: 4 },
   heroCard: {
     backgroundColor: colors.greenDeep,
     borderRadius: radius.lg,

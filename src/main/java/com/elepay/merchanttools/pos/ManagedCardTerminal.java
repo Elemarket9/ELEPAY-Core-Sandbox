@@ -27,4 +27,12 @@ public interface ManagedCardTerminal {
      * Report CAPTURED only for a final, successful card-present payment, never for authorization alone.
      */
     Evidence lookup(Sale sale);
+
+    /**
+     * Cancel the prompt for this sale at the provider. Return true only when the provider confirms that no payment
+     * can follow for it. Adapters that cannot cancel keep the default, and the till keeps waiting for an outcome.
+     */
+    default boolean cancel(Sale sale) {
+        return false;
+    }
 }

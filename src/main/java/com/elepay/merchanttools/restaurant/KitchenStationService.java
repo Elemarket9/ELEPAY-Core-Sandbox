@@ -172,6 +172,18 @@ public class KitchenStationService {
         return new ResolvedRoute(defaultStation, false);
     }
 
+    /** A shared station is merchant-wide; a branch station may only operate tickets from that branch. */
+    void requireTicketStation(UUID ticketId, UUID stationId) {
+        boolean matches = db.sql("""
+                SELECT EXISTS (
+                    SELECT 1 FROM restaurant_kds_ticket t
+                    JOIN restaurant_kitchen_station s ON s.merchant_id = t.merchant_id
+                    LEFT JOIN pos_order o ON o.id = t.order_id
+                    WHERE t.id = :t AND s.id = :s AND (s.branch_id IS NULL OR s.branch_id = o.branch_id))
+                """).param("t", ticketId).param("s", stationId).query(Boolean.class).single();
+        if (!matches) throw ApiException.notFound("Station not found for this ticket");
+    }
+
     /** Called whenever a station's screen syncs, so the system knows the screen is alive. */
     public void heartbeat(UUID stationId) {
         db.sql("UPDATE restaurant_kitchen_station SET last_seen_at = now() WHERE id = :id")

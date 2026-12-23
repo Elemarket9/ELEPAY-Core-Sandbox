@@ -20,6 +20,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 class PosTenderSwitchesIT extends PostgresTestBase {
     @LocalServerPort int port;
     @Autowired KillSwitchService killSwitch;
+    @Autowired PosTerminalService terminalService;
+    @Autowired PosCashierService cashierService;
 
     TestApi api;
     String owner, admin, secondAdmin;
@@ -109,7 +111,25 @@ class PosTenderSwitchesIT extends PostgresTestBase {
             assertThat(r.body().get("code").asString()).isEqualTo("tender_disabled");
         }
 
-        var cash = api.call("POST", "/v1/pos/orders/" + o + "/payments", owner, UUID.randomUUID().toString(),
+        var terminal = terminalService.registerTerminal(merchant, null, "SN-CASH-" + UUID.randomUUID().toString().substring(0, 8), "PAX A920");
+        var cashier = cashierService.registerCashier(merchant, "Cashier", "1234", "CS-" + UUID.randomUUID().toString().substring(0, 6), "CASHIER", false);
+        cashierService.openShift(terminal.id(), cashier.id(), merchant, 0L, "cash-only launch test");
+
+        Map<String, Object> cashOrderBody = new HashMap<>();
+        cashOrderBody.put("merchantId", merchant.toString());
+        cashOrderBody.put("terminalId", terminal.id().toString());
+        cashOrderBody.put("cashierId", cashier.id().toString());
+        cashOrderBody.put("orderType", "TAKEAWAY");
+        cashOrderBody.put("items", List.of(Map.of("itemName", "Waakye", "quantity", 1, "unitPricePesewas", 3000,
+                "discountPesewas", 0, "taxPesewas", 0)));
+        cashOrderBody.put("discountPesewas", 0);
+        cashOrderBody.put("taxPesewas", 0);
+        cashOrderBody.put("tipPesewas", 0);
+        var cashOrderResp = api.call("POST", "/v1/pos/orders", owner, UUID.randomUUID().toString(), cashOrderBody);
+        assertThat(cashOrderResp.status()).as(String.valueOf(cashOrderResp.body())).isEqualTo(200);
+        UUID cashOrderId = UUID.fromString(cashOrderResp.body().get("id").asString());
+
+        var cash = api.call("POST", "/v1/pos/orders/" + cashOrderId + "/payments", owner, UUID.randomUUID().toString(),
                 Map.of("tenderType", "CASH", "amountPesewas", 5000));
         assertThat(cash.status()).as(String.valueOf(cash.body())).isEqualTo(200);
         assertThat(cash.body().get("status").asString()).isEqualTo("PAID");

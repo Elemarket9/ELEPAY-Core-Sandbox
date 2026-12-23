@@ -171,12 +171,14 @@ class AdversarialFxReconRegressionTest extends PostgresTestBase {
                 .param("id", txId).query(String.class).single();
         long recordedFee = db.sql("SELECT rail_fee FROM rail_transaction WHERE id = :id")
                 .param("id", txId).query(Long.class).single();
-        boolean allowNegative = db.sql("SELECT allow_negative FROM ledger_account WHERE code = 'system:rail_fees:USD'")
-                .query(Boolean.class).single();
+        List<Boolean> allowNegatives = db.sql("""
+                SELECT allow_negative FROM ledger_account
+                WHERE code = 'system:rail_fees:USD' OR starts_with(code, 'system:rail_fees:USD:s')""")
+                .query(Boolean.class).list();
 
         assertThat(status).isEqualTo("succeeded");
         assertThat(recordedFee).isEqualTo(250L);
-        assertThat(allowNegative).isTrue();
+        assertThat(allowNegatives).isNotEmpty().allMatch(Boolean::booleanValue);
         assertThat(ledger.balance("system:rail_fees:USD")).isEqualTo(feeBefore - 250L);
     }
 

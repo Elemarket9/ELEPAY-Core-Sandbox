@@ -18,10 +18,18 @@ public class InvoiceAndQuoteService {
 
     private final JdbcClient db;
     private final MerchantGeneralLedgerService glService;
+    private volatile String defaultCurrency = "GHS";
 
     public InvoiceAndQuoteService(JdbcClient db, MerchantGeneralLedgerService glService) {
         this.db = db;
         this.glService = glService;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setDefaultCurrency(@org.springframework.beans.factory.annotation.Value("${elepay.currency.default:GHS}") String currency) {
+        if (currency != null && !currency.isBlank()) {
+            this.defaultCurrency = currency.strip().toUpperCase(Locale.ROOT);
+        }
     }
 
     public record InvoiceItemCommand(
@@ -282,7 +290,7 @@ public class InvoiceAndQuoteService {
 
         UUID invoiceId = UUID.randomUUID();
         String paymentLinkToken = UUID.randomUUID().toString().replace("-", "");
-        String currency = cmd.currency() != null ? cmd.currency() : "GHS";
+        String currency = cmd.currency() != null ? cmd.currency() : defaultCurrency;
 
         long subtotal = 0;
         long totalTax = 0;
@@ -357,7 +365,7 @@ public class InvoiceAndQuoteService {
                 if (netRevenue > 0) {
                     glLines.add(new MerchantGeneralLedgerService.JournalLineCommand(revAcc.get().id(), 0L, netRevenue, "Sales Revenue: " + resolvedNumber));
                 }
-                glLines.add(new MerchantGeneralLedgerService.JournalLineCommand(vatAcc.get().id(), 0L, totalTax, "GRA e-VAT: " + resolvedNumber));
+                glLines.add(new MerchantGeneralLedgerService.JournalLineCommand(vatAcc.get().id(), 0L, totalTax, "Tax/VAT payable (manual GRA filing): " + resolvedNumber));
             } else {
                 glLines.add(new MerchantGeneralLedgerService.JournalLineCommand(revAcc.get().id(), 0L, grandTotal, "Sales Revenue: " + resolvedNumber));
             }
@@ -585,7 +593,7 @@ public class InvoiceAndQuoteService {
                     "Credit Note: " + reason,
                     "CREDIT_NOTE",
                     creditNoteId,
-                    "GHS",
+                    defaultCurrency,
                     List.of(
                             new MerchantGeneralLedgerService.JournalLineCommand(revAcc.get().id(), creditAmountPesewas, 0L, "Sales Credit Note: " + creditNoteNumber),
                             new MerchantGeneralLedgerService.JournalLineCommand(arAcc.get().id(), 0L, creditAmountPesewas, "Reduce AR: " + creditNoteNumber)
@@ -622,22 +630,41 @@ public class InvoiceAndQuoteService {
         return new InvoiceDocument(merchantName, head, lines);
     }
 
+    /** Finished documents shown in lists; anything still actionable is always shown. */
+    static final int RECENT_LIMIT = 500;
+
     public List<InvoiceSummary> listInvoices(UUID merchantId) {
         return db.sql("""
             SELECT id, merchant_id, invoice_number, customer_name, issue_date, due_date, currency, subtotal_pesewas,
                    tax_pesewas, discount_pesewas, total_pesewas, paid_amount_pesewas, status,
                    NULL AS payment_link_url, gra_sdc_receipt_number
-            FROM merchant_invoice WHERE merchant_id = ? ORDER BY issue_date DESC, invoice_number DESC
-            """).param(merchantId).query(InvoiceSummary.class).list();
+            FROM merchant_invoice i WHERE merchant_id = :m
+              -- Every invoice still owed, plus the 500 most recent: the list stays fast as years of invoices pile up.
+              AND (UPPER(status) NOT IN ('PAID', 'VOID') OR id IN (
+                  SELECT id FROM merchant_invoice WHERE merchant_id = :m
+                  ORDER BY issue_date DESC, invoice_number DESC LIMIT %d))
+            ORDER BY issue_date DESC, invoice_number DESC
+            """.formatted(RECENT_LIMIT)).param("m", merchantId).query(InvoiceSummary.class).list();
     }
 
     public List<QuoteSummary> listQuotes(UUID merchantId) {
+        // Use the same business date as conversion. Expiry is inclusive and does not rewrite stored history.
         return db.sql("""
             SELECT id, merchant_id, quote_number, customer_name, issue_date, expiry_date,
-                   subtotal_pesewas, tax_pesewas, discount_pesewas, total_pesewas, status,
+                   subtotal_pesewas, tax_pesewas, discount_pesewas, total_pesewas,
+                   CASE WHEN converted_invoice_id IS NULL
+                         AND UPPER(status) NOT IN ('CONVERTED', 'DECLINED', 'EXPIRED')
+                         AND expiry_date < :today
+                        THEN 'EXPIRED' ELSE status END AS status,
                    converted_invoice_id
-            FROM merchant_quote WHERE merchant_id = ? ORDER BY issue_date DESC, quote_number DESC
-            """).param(merchantId).query(QuoteSummary.class).list();
+            FROM merchant_quote WHERE merchant_id = :merchant
+              -- Every quote the customer can still accept, plus the 500 most recent.
+              AND ((converted_invoice_id IS NULL AND UPPER(status) NOT IN ('CONVERTED', 'DECLINED', 'EXPIRED')
+                    AND expiry_date >= :today)
+                   OR id IN (SELECT id FROM merchant_quote WHERE merchant_id = :merchant
+                             ORDER BY issue_date DESC, quote_number DESC LIMIT %d))
+            ORDER BY issue_date DESC, quote_number DESC
+            """.formatted(RECENT_LIMIT)).param("today", LocalDate.now()).param("merchant", merchantId).query(QuoteSummary.class).list();
     }
 
     /** Next document number per merchant and type, e.g. INV-0001 or QTE-0001. */

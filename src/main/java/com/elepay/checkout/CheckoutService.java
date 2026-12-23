@@ -105,7 +105,7 @@ class CheckoutService {
     record Checkout(UUID id, String reference, UUID collectorId, String collectorName, UUID branchId, String status,
                     long subtotal, String description, String paymentMethod, long customerFee, Long totalPaid,
                     UUID customerId, UUID journalTx, OffsetDateTime expiresAt, OffsetDateTime paidAt,
-                    OffsetDateTime createdAt, OffsetDateTime deliveryDeadline, List<Allocation> allocations) {}
+                    OffsetDateTime createdAt, OffsetDateTime deliveryDeadline, List<Allocation> allocations, String currency) {}
 
     /** One row of a marketplace's commission grid. */
     record FeeRule(String category, int commissionBps, long commissionMin, long processingFee, int reserveBps) {
@@ -147,11 +147,13 @@ class CheckoutService {
     record Refund(UUID id, String reference, String checkout, int line, long amount, long feeReturned,
                   long platformFeeReturned, String destination, String status, UUID journalTx) {}
 
+    /** {@code uncoveredAmount}: the part the merchant's balance could not cover when the chargeback came in;
+     *  it is owed by the merchant and recovered before the merchant's next payout. */
     record Dispute(UUID id, String checkout, int line, long amount, String reason, String status, UUID holdTx,
-                   UUID resolutionTx, String refund) {}
+                   UUID resolutionTx, String refund, long uncoveredAmount) {}
 
     record SettlementBatch(UUID id, String reference, UUID merchantId, long amount, int lines, UUID journalTx,
-                           OffsetDateTime createdAt) {}
+                           OffsetDateTime createdAt, String currency) {}
 
     record FeeSchedule(UUID marketplaceId, int deliveryConfirmDays, int reserveBps, int version, List<FeeRule> rules) {
         FeeSchedule(UUID marketplaceId, int deliveryConfirmDays, List<FeeRule> rules) {
@@ -246,6 +248,10 @@ class CheckoutService {
         return completion.startRailPayment(reference, method, msisdn, network, email, returnUrl);
     }
 
+    PaymentResult startQuotedMomoPayment(String reference, String msisdn, String network, String returnUrl, long approvedTotal) {
+        return completion.startRailPayment(reference, "momo", msisdn, network, null, returnUrl, approvedTotal);
+    }
+
     void resetProcessing(UUID merchantId, String reference) {
         completion.resetProcessing(merchantId, reference);
     }
@@ -294,8 +300,8 @@ class CheckoutService {
         return reserves.settleDue(force, onlyMerchant, onlyCheckout);
     }
 
-    SettlementBatch settlementBatch(UUID id) {
-        return reserves.settlementBatch(id);
+    List<SettlementBatch> merchantSettlements(UUID merchantId) {
+        return reserves.merchantSettlements(merchantId);
     }
 
     ReserveRelease releaseReserve(UUID merchantId, String reference, int line, long amount, String reason, String actor) {

@@ -4,7 +4,7 @@ import { config } from "../config";
 import { useApiQuery } from "../useApiQuery";
 import { formatMoney, parseMoney } from "../money";
 import { IconAlertTriangle, IconCheckCircle, IconDownload, IconRefresh, IconShieldCheck } from "../ui/Icons";
-import { formatPesewasDecimal, formatTenderLabel, todayInAccra, type BranchView, type DailyReport } from "./reportingHelpers";
+import { formatPesewasDecimal, formatTenderLabel, todayInAccra, type BranchView } from "./reportingHelpers";
 
 // -------------------------------------------------------------------------------------------------
 // Custody mode: whether ELEPAY may collect and hold this merchant's funds (licensed) or only records
@@ -76,6 +76,8 @@ interface ReconciliationLine {
   referencedCount: number;
   declaredPesewas: number;
   variancePesewas: number;
+  /** What the till records show for this payment type now. */
+  recordedNowPesewas: number;
 }
 
 export interface Reconciliation {
@@ -93,6 +95,9 @@ export interface Reconciliation {
   submittedBy: string;
   submittedAt: string;
   lines: ReconciliationLine[];
+  recordedNowTotalPesewas: number;
+  /** A sale, void, refund or synced offline sale for this day landed after it was signed off. */
+  changedSinceSignOff: boolean;
 }
 
 function varianceClass(v: number): string {
@@ -105,11 +110,39 @@ function signedMoney(v: number): string {
   return (v > 0 ? "+" : "−") + formatMoney(Math.abs(v));
 }
 
-function StatusTag({ status }: { status: "MATCHED" | "VARIANCE" }) {
+function StatusTag({ status, changed = false }: { status: "MATCHED" | "VARIANCE"; changed?: boolean }) {
+  if (changed) return <span className="tag pending"><IconAlertTriangle size={12} /> Changed since sign-off</span>;
   return status === "MATCHED"
     ? <span className="tag active"><IconCheckCircle size={12} /> Matched</span>
     : <span className="tag pending"><IconAlertTriangle size={12} /> Variance</span>;
 }
+
+export type UnconfirmedDeclaration = {
+  revisionBefore: number;
+  declared: Readonly<Record<string, number>>;
+  tolerancePesewas: number;
+  notes: string | null;
+};
+
+export function matchesRefreshedDeclaration(saved: Reconciliation | undefined, attempt: UnconfirmedDeclaration): boolean {
+  if (!saved || saved.revision <= attempt.revisionBefore || saved.tolerancePesewas !== attempt.tolerancePesewas
+    || (saved.notes ?? null) !== attempt.notes) return false;
+  const actual = new Map(saved.lines.map((line) => [line.tenderType, line.declaredPesewas]));
+  return [...new Set([...Object.keys(attempt.declared), ...actual.keys()])]
+    .every((tender) => (attempt.declared[tender] ?? 0) === (actual.get(tender) ?? 0));
+}
+
+export function unconfirmedDeclarationError(err: unknown): boolean {
+  return !(err instanceof ApiError) || err.status === 408 || err.status >= 500 || err.code === "invalid_response";
+}
+
+export type ReconciliationPreview = {
+  merchantId: string;
+  branchId: string | null;
+  businessDate: string;
+  tenders: { tenderType: string; settlementChannel: string; recordedPesewas: number; recordedCount: number; referencedCount: number }[];
+  recordedTotalPesewas: number;
+};
 
 export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
   const [branchId, setBranchId] = useState("");
@@ -121,7 +154,7 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
     reportParams.set("branchId", branchId);
     historyParams.set("branchId", branchId);
   }
-  const reportQuery = useApiQuery<DailyReport>(date ? `/v1/pos/reports/daily?${reportParams.toString()}` : null);
+  const reportQuery = useApiQuery<ReconciliationPreview>(date ? `/v1/pos/reconciliations/preview?${reportParams.toString()}` : null);
   const historyQuery = useApiQuery<Reconciliation[]>(`/v1/pos/reconciliations?${historyParams.toString()}`);
   const selectedParams = new URLSearchParams(historyParams);
   selectedParams.set("from", date);
@@ -130,14 +163,15 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
   const branches = (branchesQuery.data ?? []).filter((br) => br.active);
   const history = historyQuery.data ?? [];
   const recorded: Record<string, { amount: number; count: number }> = {};
-  for (const t of reportQuery.data?.tenderMix ?? []) recorded[t.tenderType] = { amount: t.amountPesewas, count: t.count };
+  for (const t of reportQuery.data?.tenders ?? []) recorded[t.tenderType] = { amount: t.recordedPesewas, count: t.recordedCount };
 
   type DeclarationDraft = { declared: Record<DeclarableTender, string>; tolerance: string; notes: string };
   const [draft, setDraft] = useState<DeclarationDraft | null>(null);
   const [submitted, setSubmitted] = useState<Reconciliation | null>(null);
+  const [unconfirmed, setUnconfirmed] = useState<UnconfirmedDeclaration | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // The daily report carries the server-resolved branch, including for branch-scoped staff.
+  // The preview carries the server-resolved branch, including for branch-scoped staff.
   const effectiveBranchId = reportQuery.data ? reportQuery.data.branchId ?? "" : branchId;
   const matchesScope = (h: Reconciliation) =>
     h.merchantId === merchantId && h.businessDate === date && (h.branchId ?? "") === effectiveBranchId;
@@ -145,11 +179,13 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
   const currentSubmission = submitted && matchesScope(submitted) ? submitted : null;
   const result = currentSubmission && (!saved || currentSubmission.revision > saved.revision) ? currentSubmission : saved ?? null;
 
+  const recovered = unconfirmed !== null && matchesRefreshedDeclaration(saved, unconfirmed);
+  const awaitingReview = unconfirmed !== null;
   const initialDeclared = Object.fromEntries(DECLARABLE_TENDERS.map((t) => {
     const line = result?.lines.find((l) => l.tenderType === t);
     return [t, line ? formatPesewasDecimal(line.declaredPesewas) : ""];
   })) as Record<DeclarableTender, string>;
-  const form = draft ?? { declared: initialDeclared, tolerance: result ? formatPesewasDecimal(result.tolerancePesewas) : "", notes: result?.notes ?? "" };
+  const form = (recovered ? null : draft) ?? { declared: initialDeclared, tolerance: result ? formatPesewasDecimal(result.tolerancePesewas) : "", notes: result?.notes ?? "" };
   const { declared, tolerance, notes } = form;
   const setDeclared = (next: Record<DeclarableTender, string>) => setDraft({ ...form, declared: next });
   const setTolerance = (next: string) => setDraft({ ...form, tolerance: next });
@@ -161,6 +197,7 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
     setDate(nextDate);
     setDraft(null);
     setSubmitted(null);
+    setUnconfirmed(null);
     setError(null);
   }
 
@@ -172,12 +209,12 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
   }
 
   const visibleTenders = DECLARABLE_TENDERS.filter(
-    (t) => t === "CASH" || t === "EXTERNAL_MOMO" || (recorded[t]?.amount ?? 0) > 0 || declared[t] !== "",
+    (t) => t === "CASH" || t === "EXTERNAL_MOMO" || (recorded[t]?.amount ?? 0) !== 0 || (recorded[t]?.count ?? 0) > 0 || declared[t] !== "",
   );
   const hiddenTenders = DECLARABLE_TENDERS.filter((t) => !visibleTenders.includes(t));
 
   async function submit() {
-    if (busy || !canSave) return;
+    if (busy || !canSave || awaitingReview) return;
     setError(null);
     const body: Record<string, number> = {};
     for (const t of DECLARABLE_TENDERS) {
@@ -205,6 +242,8 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
       setError("Tolerance must be an amount such as 1.00");
       return;
     }
+    const notesToSave = notes.trim() || null;
+    const attempt = { revisionBefore: result?.revision ?? 0, declared: body, tolerancePesewas, notes: notesToSave };
     setBusy(true);
     try {
       const saved = await api<Reconciliation>("/v1/pos/reconciliations", {
@@ -215,15 +254,22 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
           businessDate: date,
           declared: body,
           tolerancePesewas,
-          notes: notes.trim() || null,
+          notes: notesToSave,
         },
       });
+      if (!matchesScope(saved)) throw new ApiError(200, "invalid_response", "The saved check doesn’t match your selection.");
       setSubmitted(saved);
       setDraft(null);
       selectedQuery.reload();
       historyQuery.reload();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (unconfirmedDeclarationError(e)) {
+        setUnconfirmed(attempt);
+        selectedQuery.reload();
+        historyQuery.reload();
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
       setBusy(false);
     }
@@ -256,6 +302,17 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
       </div>
 
       {error && <p className="notice error" role="alert">{error}</p>}
+      {unconfirmed && (
+        <div className={recovered ? "notice ok" : "notice warn"} role={recovered ? "status" : "alert"}>
+          <p>{recovered ? "The saved check matches your totals. No need to submit them again."
+            : selectedQuery.loading ? "Couldn’t confirm the save. Checking the saved totals…"
+            : "Couldn’t confirm the save. Review the saved result before making another submission."}</p>
+          {selectedQuery.data && <button type="button" className="small secondary" onClick={() => {
+            if (recovered) setDraft(null);
+            setUnconfirmed(null);
+          }}>{recovered ? "Done" : "Keep editing my draft"}</button>}
+        </div>
+      )}
       {branchesQuery.error && <p className="notice error" role="alert">Branches unavailable. {branchesQuery.error}</p>}
       {reportQuery.loading && <p className="muted" role="status">Loading recorded takings…</p>}
       {reportQuery.error && <p className="notice error" role="alert">Recorded takings unavailable. {reportQuery.error}</p>}
@@ -276,7 +333,7 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
               <input
                 inputMode="decimal"
                 placeholder={DECLARE_HINT[t]}
-                value={declared[t]} disabled={busy || !canSave}
+                value={declared[t]} disabled={busy || !canSave || awaitingReview}
                 onChange={(e) => setDeclared({ ...declared, [t]: e.target.value })}
               />
             </label>
@@ -284,7 +341,7 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
           {hiddenTenders.length > 0 && (
             <div className="flex-row" style={{ flexWrap: "wrap", gap: "0.4rem", marginBottom: "0.6rem" }}>
               {hiddenTenders.map((t) => (
-                <button key={t} type="button" className="small secondary" disabled={busy || !canSave} onClick={() => setDeclared({ ...declared, [t]: "0" })}>
+                <button key={t} type="button" className="small secondary" disabled={busy || !canSave || awaitingReview} onClick={() => setDeclared({ ...declared, [t]: "0" })}>
                   + {formatTenderLabel(t)}
                 </button>
               ))}
@@ -292,13 +349,13 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
           )}
           <label>
             Allowed difference ({config.defaultCurrencySymbol}, optional)
-            <input inputMode="decimal" placeholder="0.00" value={tolerance} disabled={busy || !canSave} onChange={(e) => setTolerance(e.target.value)} />
+            <input inputMode="decimal" placeholder="0.00" value={tolerance} disabled={busy || !canSave || awaitingReview} onChange={(e) => setTolerance(e.target.value)} />
           </label>
           <label>
             Notes (optional)
-            <input maxLength={1000} placeholder={`e.g. ${config.defaultCurrencySymbol}2 short, given as change`} value={notes} disabled={busy || !canSave} onChange={(e) => setNotes(e.target.value)} />
+            <input maxLength={1000} placeholder={`e.g. ${config.defaultCurrencySymbol}2 short, given as change`} value={notes} disabled={busy || !canSave || awaitingReview} onChange={(e) => setNotes(e.target.value)} />
           </label>
-          <button type="button" disabled={busy || !canSave} onClick={() => void submit()}>
+          <button type="button" disabled={busy || !canSave || awaitingReview} onClick={() => void submit()}>
             {busy ? "Saving…" : result && result.businessDate === date ? "Update end of day" : "Save end of day"}
           </button>
         </div>
@@ -306,9 +363,16 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
         <div className="panel" style={{ margin: 0 }}>
           <div className="flex-between">
             <h3 style={{ marginTop: 0 }}>Result</h3>
-            {result && <StatusTag status={result.status} />}
+            {result && <StatusTag status={result.status} changed={result.changedSinceSignOff} />}
           </div>
           {!result && <p className="muted small">Save your totals to see any difference.</p>}
+          {result?.changedSinceSignOff && (
+            <p className="notice error" role="alert">
+              Money for this day moved after it was signed off. The tills now record{" "}
+              {formatMoney(result.recordedNowTotalPesewas)}, not {formatMoney(result.recordedTotalPesewas)}.
+              Count again and update the end of day.
+            </p>
+          )}
           {result && (
             <>
               <div className="table-wrap" style={{ margin: 0 }}>
@@ -360,7 +424,7 @@ export function EndOfDayReconciliation({ merchantId }: { merchantId: string }) {
                 <tr key={h.id} style={{ cursor: "pointer" }} onClick={() => { if (!busy) selectScope(h.branchId ?? "", h.businessDate); }}>
                   <td className="mono">{h.businessDate}</td>
                   <td>{h.branchId ? (branches.find((b) => b.id === h.branchId)?.name ?? "Branch") : "Whole business"}</td>
-                  <td><StatusTag status={h.status} /></td>
+                  <td><StatusTag status={h.status} changed={h.changedSinceSignOff} /></td>
                   <td className="num mono">{formatMoney(h.recordedTotalPesewas)}</td>
                   <td className={`num mono ${varianceClass(h.varianceTotalPesewas)}`}>{signedMoney(h.varianceTotalPesewas)}</td>
                 </tr>

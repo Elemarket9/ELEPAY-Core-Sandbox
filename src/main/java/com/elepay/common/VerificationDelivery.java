@@ -58,6 +58,12 @@ public class VerificationDelivery {
     private final String emailApiUrl;
     private final String emailApiKey;
     private final String emailFrom;
+    private OutboundUrlGuard outboundUrlGuard;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setOutboundUrlGuard(OutboundUrlGuard outboundUrlGuard) {
+        this.outboundUrlGuard = outboundUrlGuard;
+    }
 
     // Non-production capture store so automated tests can assert exact dispatched codes without logging them.
     private final Map<String, DispatchedMessage> lastDispatchedByKey = new ConcurrentHashMap<>();
@@ -185,6 +191,9 @@ public class VerificationDelivery {
             case "webhook" -> {
                 requireConfigured("elepay.notifications.email.api-url", emailApiUrl);
                 requireConfigured("elepay.notifications.email.from", emailFrom);
+                if (outboundUrlGuard != null) {
+                    outboundUrlGuard.validatePartnerEgress(emailApiUrl);
+                }
                 var req = http.post().uri(emailApiUrl).contentType(MediaType.APPLICATION_JSON);
                 if (!emailApiKey.isBlank()) {
                     req = req.header("Authorization", "Bearer " + emailApiKey);
@@ -217,6 +226,9 @@ public class VerificationDelivery {
         switch (smsProvider) {
             case "webhook" -> {
                 requireConfigured("elepay.notifications.sms.api-url", smsApiUrl);
+                if (outboundUrlGuard != null) {
+                    outboundUrlGuard.validatePartnerEgress(smsApiUrl);
+                }
                 var req = http.post().uri(smsApiUrl).contentType(MediaType.APPLICATION_JSON);
                 if (!smsApiKey.isBlank()) {
                     req = req.header("Authorization", "Bearer " + smsApiKey);
@@ -243,6 +255,9 @@ public class VerificationDelivery {
 
     public void sendPaymentReceiptSms(String phone, String body, String idempotencyKey) {
         requireReceiptSmsGateway();
+        if (outboundUrlGuard != null) {
+            outboundUrlGuard.validatePartnerEgress(smsApiUrl);
+        }
         var response = http.post().uri(smsApiUrl).contentType(MediaType.APPLICATION_JSON)
                 .header("Authorization", "Bearer " + smsApiKey)
                 .header("Idempotency-Key", idempotencyKey)

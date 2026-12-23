@@ -27,6 +27,12 @@ class OnboardingPepScreener {
     private final OpsQueue ops;
     private final TransactionTemplate tx;
     private org.springframework.context.ApplicationEventPublisher events;
+    private SanctionsScreeningService sanctions;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setSanctions(SanctionsScreeningService sanctions) {
+        this.sanctions = sanctions;
+    }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setEvents(org.springframework.context.ApplicationEventPublisher events) {
@@ -52,6 +58,18 @@ class OnboardingPepScreener {
                         "confidence", String.format("%.2f", hit.matchConfidence()),
                         "subjectType", event.subjectType()));
                 flag(event, "pep_match");
+            }
+            // A merchant applicant is also checked against the sanctions lists; a match holds approval until
+            // compliance disposes of the alert (restaurant audit 2026-12-20).
+            if ("merchant".equals(event.subjectType()) && sanctions != null) {
+                var alert = tx.execute(s -> sanctions.screenAndAlert(event.subjectId(), event.name()));
+                if (alert != null) {
+                    ops.raise("sanctions_match", "high", subject, Map.of(
+                            "alertId", alert.alertId().toString(),
+                            "score", String.format("%.2f", alert.similarityScore()),
+                            "subjectType", event.subjectType()));
+                    flag(event, "sanctions_match");
+                }
             }
         } catch (RuntimeException e) {
             log.error("PEP screening failed for {}: {}", subject, e.getMessage(), e);

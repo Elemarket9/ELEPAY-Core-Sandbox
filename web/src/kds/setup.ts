@@ -18,3 +18,12 @@ export function kitchenSetupKey(paired: boolean, staffScope: string | null): str
   if (paired) return "elepay.kds.setup";
   return staffScope ? `elepay.kds.staff.${staffScope}.setup` : null;
 }
+
+export function kitchenLaunchPath(merchantId: string): string {
+  return `/kitchen?shop=${encodeURIComponent(merchantId)}`;
+}
+
+/** A targeted link never falls back to another restaurant. Pairing remains authoritative. */
+export function kitchenLaunchMerchant<T extends { id: string }>(merchants: T[], requested: string | null): T | null {
+  return requested === null ? merchants[0] ?? null : merchants.find((m) => m.id === requested) ?? null;
+}

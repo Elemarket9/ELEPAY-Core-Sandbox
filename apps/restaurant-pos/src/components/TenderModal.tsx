@@ -16,11 +16,14 @@ import {
   allowsElepayTenders,
   ApiError,
   AvailableTenders,
+  canClearPendingTenderAfterCancel,
   CASH_ONLY,
   colors,
   ElepayClient,
+  formatMinorToInput,
   formatMoney,
   getMobileConfig,
+  isCurrentTenderModalRequest,
   isTerminalStatusFailed,
   isTerminalStatusPaid,
   MomoNetwork,
@@ -44,18 +47,20 @@ const TENDER_BUTTONS = [
   ["EXTERNAL_CARD", "Ext Card"],
   ["BANK_TRANSFER", "Bank"],
   ["TAP", "Tap phone"],
+  ["USSD", "Dial to pay"],
   ["MOMO", "ELEPAY mobile money"],
   ["GHQR", "ELEPAY GhQR"],
   ["CARD", "ELEPAY Card"],
 ] as const;
 
 type ExternalTenderMode = "BANK_TRANSFER" | "EXTERNAL_MOMO" | "EXTERNAL_POS" | "EXTERNAL_CARD";
-type ModalTenderMode = TenderMode | ExternalTenderMode;
+type ModalTenderMode = TenderMode | ExternalTenderMode | "USSD";
+type UssdDial = { billCode: string; merchantExtension: string; dialCode: string; directDial?: string; payableUntil?: string };
 
 const EXTERNAL_META: Record<ExternalTenderMode, { label: string; placeholder: string; hint: string }> = {
   BANK_TRANSFER: {
     label: "Bank transfer",
-    placeholder: "e.g. GIP-20261127-99412",
+    placeholder: "e.g. BANK-REF-99412",
     hint: "Record a verified bank transfer (outside the cash drawer; not settled by ELEPAY).",
   },
   EXTERNAL_MOMO: {
@@ -169,6 +174,7 @@ export function TenderModal({
   const [pollStatus, setPollStatus] = useState<string | null>(null);
   const [qrPayload, setQrPayload] = useState<string | null>(null);
   const [cardPayUrl, setCardPayUrl] = useState<string | null>(null);
+  const [ussdDial, setUssdDial] = useState<UssdDial | null>(null);
   const [tapArmed, setTapArmed] = useState(false);
   const [tapStatus, setTapStatus] = useState({ waiting: false, tapped: false });
   const [busy, setBusy] = useState(false);
@@ -187,6 +193,8 @@ export function TenderModal({
 
   const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollGenRef = useRef(0);
+  const modalSeqRef = useRef(0);
+  const visibleRef = useRef(visible);
   const completingRef = useRef(false);
   const usedFallbackRef = useRef(false);
   // Stable idempotency key per logical attempt: a retry after a timeout must reuse the
@@ -228,7 +236,7 @@ export function TenderModal({
   }, [client, merchantId, visible]);
 
   useEffect(() => {
-    if (!elepayTendersAllowed && (mode === "TAP" || mode === "MOMO" || mode === "GHQR" || mode === "CARD")) {
+    if (!elepayTendersAllowed && (mode === "TAP" || mode === "USSD" || mode === "MOMO" || mode === "GHQR" || mode === "CARD")) {
       setMode("CASH");
     }
   }, [elepayTendersAllowed, mode]);
@@ -255,10 +263,12 @@ export function TenderModal({
   }, [availableTenders, mode]);
 
   useEffect(() => {
+    visibleRef.current = visible;
     if (visible) {
       if (initialOrder) setActiveOrder(initialOrder);
       if (propSplitKey !== null) setSelectedSplitKey(propSplitKey);
     } else {
+      modalSeqRef.current += 1;
       stopPolling();
       usedFallbackRef.current = false;
       attemptKeyRef.current = null;
@@ -267,6 +277,9 @@ export function TenderModal({
       setPollStatus(null);
       setQrPayload(null);
       setCardPayUrl(null);
+      setUssdDial(null);
+      setTapArmed(false);
+      setTapStatus({ waiting: false, tapped: false });
       setCashInput("");
       setBankAmountInput("");
       setBankReference("");
@@ -700,7 +713,8 @@ export function TenderModal({
         }));
         if (!checkout.checkoutRef || !checkout.payUrl) throw new Error("No checkout link was returned.");
         const url = new URL(checkout.payUrl);
-        if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) {
+        const allowedProtocols = __DEV__ ? ["https:", "http:"] : ["https:"];
+        if (!allowedProtocols.includes(url.protocol) || url.username || url.password) {
           throw new Error("The checkout link is invalid.");
         }
         setTapArmed(false);
@@ -809,6 +823,34 @@ export function TenderModal({
     }
   }
 
+  async function startUssd() {
+    const seq = ++modalSeqRef.current;
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const ord = await ensureOrder();
+      if (!isCurrentTenderModalRequest(modalSeqRef.current, seq, visibleRef.current)) return;
+      setActiveOrder(ord);
+      const path = effectiveSplitKey
+        ? `/v1/pos/orders/${ord.id}/digital-checkout/ussd?splitKey=${encodeURIComponent(effectiveSplitKey)}`
+        : `/v1/pos/orders/${ord.id}/digital-checkout/ussd`;
+      const dc = await client.call<{ reference: string; ussd?: UssdDial }>(path, { method: "POST" });
+      if (!isCurrentTenderModalRequest(modalSeqRef.current, seq, visibleRef.current)) return;
+      if (!dc.ussd || !dc.reference) throw new Error("Dial to pay is not available for this bill.");
+      setUssdDial(dc.ussd);
+      setPendingRef(dc.reference);
+      startPolling(ord, dc.reference, true);
+    } catch (e) {
+      if (!isCurrentTenderModalRequest(modalSeqRef.current, seq, visibleRef.current)) return;
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (isCurrentTenderModalRequest(modalSeqRef.current, seq, visibleRef.current)) {
+        setBusy(false);
+      }
+    }
+  }
+
   async function startGhQr() {
     setError(null);
     setNotice(null);
@@ -900,14 +942,33 @@ export function TenderModal({
     }
   }
 
-  async function cancelPending() {
+  async function cancelPending(): Promise<boolean> {
+    const isUssd = Boolean(ussdDial);
+    const cancelPath = activeOrder
+      ? effectiveSplitKey
+        ? `/v1/pos/orders/${activeOrder.id}/digital-checkout/cancel?splitKey=${encodeURIComponent(effectiveSplitKey)}`
+        : `/v1/pos/orders/${activeOrder.id}/digital-checkout/cancel`
+      : null;
+
+    if (isUssd && cancelPath) {
+      try {
+        await client.call(cancelPath, { method: "POST" });
+      } catch (e) {
+        setError(
+          e instanceof Error && e.message
+            ? `Cancellation not confirmed (${e.message}). Keep checking this bill before taking another payment.`
+            : "Cancellation not confirmed. Keep checking this bill before taking another payment.",
+        );
+        if (!canClearPendingTenderAfterCancel(true, false)) {
+          return false;
+        }
+      }
+    }
+
     stopPolling();
     attemptKeyRef.current = null;
     usedFallbackRef.current = false;
-    if (activeOrder) {
-      const cancelPath = effectiveSplitKey
-        ? `/v1/pos/orders/${activeOrder.id}/digital-checkout/cancel?splitKey=${encodeURIComponent(effectiveSplitKey)}`
-        : `/v1/pos/orders/${activeOrder.id}/digital-checkout/cancel`;
+    if (!isUssd && cancelPath) {
       await client.call(cancelPath, { method: "POST" }).catch((e) => {
         setError(e instanceof Error ? e.message : String(e));
       });
@@ -916,12 +977,15 @@ export function TenderModal({
     setPollStatus(null);
     setQrPayload(null);
     setCardPayUrl(null);
+    setUssdDial(null);
     setNotice(null);
+    return true;
   }
 
   async function handleClose() {
     if (pendingRef) {
-      await cancelPending();
+      const cleared = await cancelPending();
+      if (!cleared) return;
     }
     onClose();
   }
@@ -1084,21 +1148,21 @@ export function TenderModal({
               </View>
             )}
 
-            <View style={styles.modeRow}>
+            <View style={styles.tenderGrid}>
               {TENDER_BUTTONS.filter(([k]) =>
-                (elepayTendersAllowed || (k !== "TAP" && k !== "MOMO" && k !== "GHQR" && k !== "CARD")) &&
+                (elepayTendersAllowed || (k !== "TAP" && k !== "USSD" && k !== "MOMO" && k !== "GHQR" && k !== "CARD")) &&
                 allowedTenderModes([k], availableTenders).includes(k),
               ).map(([k, label]) => (
                 <Pressable
                   key={k}
-                  style={[styles.modeBtn, mode === k && styles.modeBtnActive]}
+                  style={[styles.tenderBtn, mode === k && styles.modeBtnActive]}
                   onPress={() => {
                     setMode(k);
                     setError(null);
                     setNotice(null);
                   }}
                 >
-                  <Text style={[styles.modeBtnText, mode === k && styles.modeBtnTextActive]}>{label}</Text>
+                  <Text style={[styles.modeBtnText, mode === k && styles.modeBtnTextActive]} numberOfLines={1}>{label}</Text>
                 </Pressable>
               ))}
             </View>
@@ -1135,6 +1199,16 @@ export function TenderModal({
                 <Text style={styles.pendingMeta}>
                   Ref: {pendingRef} · Status: {pollStatus ?? "PENDING"}
                 </Text>
+                {mode === "USSD" && ussdDial && (
+                  <View style={styles.ussdBox} accessibilityLabel="Pay with any phone">
+                    <Text style={styles.ussdTitle}>Pay with any phone</Text>
+                    <Text style={styles.ussdLine}>1. Dial <Text style={styles.ussdCode}>{ussdDial.dialCode}</Text></Text>
+                    <Text style={styles.ussdLine}>2. Merchant number <Text style={styles.ussdCode}>{ussdDial.merchantExtension}</Text></Text>
+                    <Text style={styles.ussdLine}>3. Bill code <Text style={styles.ussdCode}>{ussdDial.billCode.replace(/(\d{4})(?=\d)/g, "$1 ")}</Text></Text>
+                    <Text style={styles.ussdLine}>4. Approve the mobile money prompt</Text>
+                    {ussdDial.directDial ? <Text style={styles.pendingMeta}>Or dial {ussdDial.directDial} where the network supports it.</Text> : null}
+                  </View>
+                )}
                 {mode === "MOMO" && (
                   <Text style={[styles.pendingMeta, { textAlign: "center", fontWeight: "700", color: colors.warn }]}>
                     Ask the customer to approve with their mobile money PIN. No prompt? They can look for pending approvals in their mobile money menu or app.
@@ -1179,18 +1253,18 @@ export function TenderModal({
                   keyboardType="decimal-pad"
                   value={cashInput}
                   onChangeText={setCashInput}
-                  placeholder={(remainingDue / 100).toFixed(2)}
+                  placeholder={formatMinorToInput(remainingDue)}
                   placeholderTextColor={colors.subtle}
                 />
                 <View style={styles.denomRow}>
-                  <Pressable style={styles.denomChip} onPress={() => setCashInput((remainingDue / 100).toFixed(2))}>
+                  <Pressable style={styles.denomChip} onPress={() => setCashInput(formatMinorToInput(remainingDue))}>
                     <Text style={styles.denomText}>Exact</Text>
                   </Pressable>
-                  {[1000, 2000, 5000, 10000].map((add) => (
+                  {getMobileConfig().cashQuickAddMinorUnits.map((add) => (
                     <Pressable
                       key={add}
                       style={styles.denomChip}
-                      onPress={() => setCashInput(((remainingDue + add) / 100).toFixed(2))}
+                      onPress={() => setCashInput(formatMinorToInput(remainingDue + add))}
                     >
                       <Text style={styles.denomText}>+{formatMoney(add)}</Text>
                     </Pressable>
@@ -1217,11 +1291,11 @@ export function TenderModal({
                   keyboardType="decimal-pad"
                   value={bankAmountInput}
                   onChangeText={setBankAmountInput}
-                  placeholder={(remainingDue / 100).toFixed(2)}
+                  placeholder={formatMinorToInput(remainingDue)}
                   placeholderTextColor={colors.subtle}
                 />
                 <View style={styles.denomRow}>
-                  <Pressable style={styles.denomChip} onPress={() => setBankAmountInput((remainingDue / 100).toFixed(2))}>
+                  <Pressable style={styles.denomChip} onPress={() => setBankAmountInput(formatMinorToInput(remainingDue))}>
                     <Text style={styles.denomText}>Exact ({formatMoney(remainingDue)})</Text>
                   </Pressable>
                 </View>
@@ -1239,7 +1313,7 @@ export function TenderModal({
                     <ActivityIndicator color="#fff" />
                   ) : (
                     <Text style={styles.primaryBtnText}>
-                      Record Bank Transfer ({formatMoney(bankAmountInput.trim() ? (parseMoney(bankAmountInput) ?? remainingDue) : remainingDue)})
+                      Record {EXTERNAL_META[mode].label} ({formatMoney(bankAmountInput.trim() ? (parseMoney(bankAmountInput) ?? remainingDue) : remainingDue)})
                     </Text>
                   )}
                 </Pressable>
@@ -1261,14 +1335,18 @@ export function TenderModal({
             ) : mode === "MOMO" ? (
               <View>
                 <Text style={styles.label}>Mobile Money Network</Text>
-                <View style={styles.modeRow}>
-                  {(availableTenders.momoNetworks ?? []).map(code => (
-                    <Pressable key={code} onPress={() => setMomoNetwork(code)}
-                      style={[styles.modeBtn, momoNetwork === code && styles.modeBtnActive]}>
-                      <Text style={[styles.modeBtnText, momoNetwork === code && styles.modeBtnTextActive]}>{code.toUpperCase()}</Text>
-                    </Pressable>
-                  ))}
-                </View>
+                {(availableTenders.momoNetworks ?? []).length === 0 ? (
+                  <Text style={styles.mutedText}>No mobile money networks are currently available.</Text>
+                ) : (
+                  <View style={styles.modeRow}>
+                    {(availableTenders.momoNetworks ?? []).map(code => (
+                      <Pressable key={code} onPress={() => setMomoNetwork(code)}
+                        style={[styles.modeBtn, momoNetwork === code && styles.modeBtnActive]}>
+                        <Text style={[styles.modeBtnText, momoNetwork === code && styles.modeBtnTextActive]}>{code.toUpperCase()}</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                )}
                 <Text style={styles.label}>Customer mobile money number</Text>
                 <TextInput
                   style={styles.input}
@@ -1282,10 +1360,19 @@ export function TenderModal({
                   {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>Send payment prompt ({formatMoney(remainingDue)})</Text>}
                 </Pressable>
               </View>
+            ) : mode === "USSD" ? (
+              <View>
+                <Text style={styles.mutedText}>
+                  The customer dials ELEPAY on any phone, enters the merchant and bill codes, and approves mobile money on their own phone. No ELEPAY account or smartphone needed.
+                </Text>
+                <Pressable style={styles.primaryBtn} disabled={busy} onPress={() => void startUssd()}>
+                  {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>Show dial code ({formatMoney(remainingDue)})</Text>}
+                </Pressable>
+              </View>
             ) : mode === "GHQR" ? (
               <View>
                 <Text style={styles.mutedText}>
-                  Generate a dynamic EMVCo GhQR code for the customer to scan with any Ghana bank or mobile money app.
+                  Generate a dynamic EMVCo GhQR code for the customer to scan with a supported bank or mobile money app.
                 </Text>
                 <Pressable style={styles.primaryBtn} disabled={busy} onPress={() => void startGhQr()}>
                   {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>Display GhQR ({formatMoney(remainingDue)})</Text>}
@@ -1309,6 +1396,10 @@ export function TenderModal({
 }
 
 const styles = StyleSheet.create({
+  ussdBox: { alignSelf: "stretch", borderWidth: 1, borderColor: colors.lineStrong, borderRadius: 12, padding: spacing.md, marginVertical: spacing.sm, gap: 4 },
+  ussdTitle: { fontWeight: "700", fontSize: 16, color: colors.ink },
+  ussdLine: { fontSize: 15, color: colors.ink },
+  ussdCode: { fontWeight: "700", fontFamily: "monospace", fontSize: 16 },
   backdrop: { flex: 1, backgroundColor: "rgba(15,23,20,0.55)", justifyContent: "flex-end" },
   sheet: {
     backgroundColor: colors.surface,
@@ -1324,6 +1415,18 @@ const styles = StyleSheet.create({
   modeRow: { flexDirection: "row", gap: 6, marginBottom: spacing.md },
   modeBtn: {
     flex: 1,
+    paddingVertical: 10,
+    borderRadius: radius.sm,
+    borderWidth: 1.5,
+    borderColor: colors.line,
+    backgroundColor: colors.surfaceAlt,
+    alignItems: "center",
+  },
+  tenderGrid: { flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: spacing.md },
+  tenderBtn: {
+    flexGrow: 1,
+    minWidth: "30%",
+    paddingHorizontal: 10,
     paddingVertical: 10,
     borderRadius: radius.sm,
     borderWidth: 1.5,

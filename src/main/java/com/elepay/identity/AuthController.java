@@ -71,6 +71,24 @@ public class AuthController {
         return Map.of("reset", true);
     }
 
+    public record LogoutRequest(Boolean everywhere) {}
+
+    /**
+     * Ends the caller's session on the server, so the token stops working at once instead of at its expiry.
+     * With {@code everywhere}, every session of this account ends, for a lost device or a shared till.
+     */
+    @PostMapping("/logout")
+    public Map<String, Object> logout(@RequestBody(required = false) LogoutRequest req) {
+        var authentication = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        if (!(authentication instanceof org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken jwtAuth)) {
+            throw com.elepay.common.ApiException.badRequest("not_a_session", "Only a signed-in session can be signed out");
+        }
+        var jwt = jwtAuth.getToken();
+        boolean everywhere = req != null && Boolean.TRUE.equals(req.everywhere());
+        auth.signOut(jwt.getId(), jwt.getClaimAsString("uid"), jwt.getSubject(), everywhere);
+        return Map.of("signedOut", true, "everywhere", everywhere);
+    }
+
     @GetMapping("/me")
     public NativeAuthService.CallerProfile me() {
         return auth.currentProfile(Actor.current());

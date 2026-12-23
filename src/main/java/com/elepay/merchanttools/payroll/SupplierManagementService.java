@@ -17,10 +17,18 @@ public class SupplierManagementService {
 
     private final JdbcClient db;
     private final MerchantGeneralLedgerService glService;
+    private volatile String defaultCurrency = "GHS";
 
     public SupplierManagementService(JdbcClient db, MerchantGeneralLedgerService glService) {
         this.db = db;
         this.glService = glService;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setDefaultCurrency(@org.springframework.beans.factory.annotation.Value("${elepay.currency.default:GHS}") String currency) {
+        if (currency != null && !currency.isBlank()) {
+            this.defaultCurrency = currency.strip().toUpperCase(Locale.ROOT);
+        }
     }
 
     public record SupplierRecord(
@@ -108,6 +116,40 @@ public class SupplierManagementService {
      * Registers a new supplier in the merchant's supplier directory.
      */
     @Transactional
+    /** The merchant's suppliers, by name. */
+    public List<Map<String, Object>> listSuppliers(UUID merchantId) {
+        return db.sql("""
+            SELECT id, supplier_code, name, contact_person, email, phone, tin, payment_terms_days, default_payment_method
+            FROM supplier_master WHERE merchant_id = ? ORDER BY name LIMIT 1000
+        """).param(merchantId).query((rs, n) -> {
+            Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("id", rs.getObject("id", UUID.class)); m.put("supplierCode", rs.getString("supplier_code"));
+            m.put("name", rs.getString("name")); m.put("contactPerson", rs.getString("contact_person"));
+            m.put("email", rs.getString("email")); m.put("phone", rs.getString("phone")); m.put("tin", rs.getString("tin"));
+            m.put("paymentTermsDays", rs.getInt("payment_terms_days"));
+            m.put("defaultPaymentMethod", rs.getString("default_payment_method"));
+            return m;
+        }).list();
+    }
+
+    /** The merchant's supplier bills, most recent due date first. */
+    public List<Map<String, Object>> listBills(UUID merchantId) {
+        return db.sql("""
+            SELECT b.id, b.bill_number, s.name AS supplier_name, b.bill_date, b.due_date, b.currency,
+                   b.total_amount_pesewas, b.paid_amount_pesewas, b.status
+            FROM supplier_bill b JOIN supplier_master s ON s.id = b.supplier_id
+            WHERE b.merchant_id = ? ORDER BY b.due_date DESC, b.bill_number LIMIT 1000
+        """).param(merchantId).query((rs, n) -> {
+            Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("id", rs.getObject("id", UUID.class)); m.put("billNumber", rs.getString("bill_number"));
+            m.put("supplierName", rs.getString("supplier_name")); m.put("billDate", rs.getDate("bill_date").toLocalDate());
+            m.put("dueDate", rs.getDate("due_date").toLocalDate()); m.put("currency", rs.getString("currency"));
+            m.put("totalPesewas", rs.getLong("total_amount_pesewas")); m.put("paidPesewas", rs.getLong("paid_amount_pesewas"));
+            m.put("status", rs.getString("status"));
+            return m;
+        }).list();
+    }
+
     public SupplierRecord registerSupplier(CreateSupplierCommand cmd) {
         UUID id = UUID.randomUUID();
         db.sql("""
@@ -143,10 +185,12 @@ public class SupplierManagementService {
             total = Math.addExact(total, lineTotal);
         }
 
-        var supplier = db.sql("SELECT name FROM supplier_master WHERE id = ?").param(cmd.supplierId())
-                .query(String.class).single();
+        // The supplier must belong to the merchant filing the bill (debug 2026-12-21).
+        var supplier = db.sql("SELECT name FROM supplier_master WHERE id = ? AND merchant_id = ?")
+                .params(cmd.supplierId(), cmd.merchantId()).query(String.class).optional()
+                .orElseThrow(() -> com.elepay.common.ApiException.notFound("Supplier not found"));
 
-        String currency = cmd.currency() != null ? cmd.currency() : "GHS";
+        String currency = cmd.currency() != null ? cmd.currency() : defaultCurrency;
 
         db.sql("""
             INSERT INTO supplier_bill

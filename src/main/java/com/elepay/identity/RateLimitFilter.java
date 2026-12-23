@@ -39,7 +39,12 @@ import org.springframework.web.filter.OncePerRequestFilter;
 class RateLimitFilter extends OncePerRequestFilter {
     record Rule(String method, String prefix, String name, TokenBucketRateLimiter limiter) {
         boolean matches(HttpServletRequest r, String path) {
-            return path != null && (method == null || method.equals(r.getMethod())) && path.startsWith(prefix);
+            if (path == null || (method != null && !method.equals(r.getMethod()))) return false;
+            if (path.startsWith(prefix)) return true;
+            // All wallet-name reads share the existing recipient-lookup budget.
+            return name.equals("recipient-lookup") && "POST".equals(r.getMethod())
+                    && (path.endsWith("/momo-name-preview") || path.endsWith("/account-name-preview"))
+                    && (path.startsWith("/v1/checkouts/") || path.startsWith("/v1/merchants/"));
         }
     }
 
@@ -48,12 +53,19 @@ class RateLimitFilter extends OncePerRequestFilter {
     private final boolean sharedRequired;
     private final String trustedProxies;
     private final long maxBodyBytes;
+    private long kybMaxBodyBytes = 8L * 1024L * 1024L;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setKybMaxBodyBytes(@Value("${elepay.edge.kyb-max-body-bytes:8388608}") long kybMaxBodyBytes) {
+        this.kybMaxBodyBytes = Math.max(0L, kybMaxBodyBytes);
+    }
 
     // Coarse flood breakers, layered on top of the targeted rules above.
     private final TokenBucketRateLimiter unauthPerIp;
     private final TokenBucketRateLimiter authPerIp;
     private final TokenBucketRateLimiter perCredential;
-    private final TokenBucketRateLimiter global;
+    private final TokenBucketRateLimiter globalUnauth;
+    private final TokenBucketRateLimiter globalAuth;
 
     @org.springframework.beans.factory.annotation.Autowired
     RateLimitFilter(@Value("${elepay.rate-limits.enabled:true}") boolean enabled,
@@ -66,27 +78,39 @@ class RateLimitFilter extends OncePerRequestFilter {
                     @Value("${elepay.rate-limits.auth-per-ip-per-min:1200}") int authPerIpPerMin,
                     @Value("${elepay.rate-limits.per-credential-per-min:3000}") int perCredentialPerMin,
                     @Value("${elepay.rate-limits.global-per-min:60000}") int globalPerMin,
-                    @Value("${elepay.rate-limits.burst-multiplier:1}") int burstMultiplier) {
+                    @Value("${elepay.rate-limits.burst-multiplier:1}") int burstMultiplier,
+                    @Value("${elepay.rate-limits.ussd-per-ip-per-min:1800}") int ussdPerIpPerMin) {
         this.enabled = enabled;
         this.sharedRequired = sharedRequired;
         this.trustedProxies = trustedProxies == null ? "" : trustedProxies;
         this.maxBodyBytes = maxBodyBytes;
         double m = Math.max(1, multiplier);
         double burst = Math.max(1, burstMultiplier);
+        double ussdLimit = Math.max(60, ussdPerIpPerMin) * m;
         this.rules = List.of(
                 new Rule("POST", "/v1/auth/", "auth", TokenBucketRateLimiter.perMinute(20.0 * m, 20.0 * m, redis)),
                 new Rule("POST", "/v1/rails/card/tokens", "card-tokenize", TokenBucketRateLimiter.perMinute(10.0 * m, 10.0 * m, redis)),
                 new Rule(null, "/v1/wallet/recipients/lookup", "recipient-lookup", TokenBucketRateLimiter.perMinute(20.0 * m, 20.0 * m, redis)),
                 new Rule("PUT", "/v1/wallet/ussd-pin", "ussd-pin", TokenBucketRateLimiter.perMinute(5.0 * m, 5.0 * m, redis)),
                 new Rule(null, "/v1/public/", "public", TokenBucketRateLimiter.perMinute(120.0 * m, 120.0 * m, redis)),
-                new Rule("POST", "/v1/ussd/", "ussd", TokenBucketRateLimiter.perMinute(300.0 * m, 300.0 * m, redis)));
+                new Rule("POST", "/v1/ussd/", "ussd", TokenBucketRateLimiter.perMinute(ussdLimit * burst, ussdLimit, redis)));
         // Capacity == per-minute allowance * burstMultiplier, so a client may burst up to its configured
         // window (idempotent retries and high-throughput ingestion spikes are not penalised) and then refills
         // steadily. Double arithmetic avoids 32-bit int overflow at high-throughput multipliers.
         this.unauthPerIp = TokenBucketRateLimiter.perMinute(unauthPerIpPerMin * m * burst, unauthPerIpPerMin * m, redis);
         this.authPerIp = TokenBucketRateLimiter.perMinute(authPerIpPerMin * m * burst, authPerIpPerMin * m, redis);
         this.perCredential = TokenBucketRateLimiter.perMinute(perCredentialPerMin * m * burst, perCredentialPerMin * m, redis);
-        this.global = TokenBucketRateLimiter.perMinute(globalPerMin * m * burst, globalPerMin * m, redis);
+        this.globalUnauth = TokenBucketRateLimiter.perMinute(globalPerMin * m * burst, globalPerMin * m, redis);
+        this.globalAuth = TokenBucketRateLimiter.perMinute(globalPerMin * m * burst, globalPerMin * m, redis);
+    }
+
+    RateLimitFilter(boolean enabled, int multiplier,
+                    org.springframework.data.redis.core.StringRedisTemplate redis,
+                    boolean sharedRequired, String trustedProxies, long maxBodyBytes,
+                    int unauthPerIpPerMin, int authPerIpPerMin, int perCredentialPerMin, int globalPerMin,
+                    int burstMultiplier) {
+        this(enabled, multiplier, redis, sharedRequired, trustedProxies, maxBodyBytes,
+                unauthPerIpPerMin, authPerIpPerMin, perCredentialPerMin, globalPerMin, burstMultiplier, 1800);
     }
 
     RateLimitFilter(boolean enabled, int multiplier,
@@ -94,11 +118,11 @@ class RateLimitFilter extends OncePerRequestFilter {
                     boolean sharedRequired, String trustedProxies, long maxBodyBytes,
                     int unauthPerIpPerMin, int authPerIpPerMin, int perCredentialPerMin, int globalPerMin) {
         this(enabled, multiplier, redis, sharedRequired, trustedProxies, maxBodyBytes,
-                unauthPerIpPerMin, authPerIpPerMin, perCredentialPerMin, globalPerMin, 1);
+                unauthPerIpPerMin, authPerIpPerMin, perCredentialPerMin, globalPerMin, 1, 1800);
     }
 
     RateLimitFilter(boolean enabled, int multiplier) {
-        this(enabled, multiplier, null, false, "", 2097152, 300, 1200, 3000, 60000, 1);
+        this(enabled, multiplier, null, false, "", 2097152, 300, 1200, 3000, 60000, 1, 1800);
     }
 
     @Override
@@ -109,18 +133,27 @@ class RateLimitFilter extends OncePerRequestFilter {
             return;
         }
 
+        String path = RequestPaths.normalized(request);
+
+        // 0. Never throttle container/load-balancer health probes.
+        if (path != null && (path.equals("/actuator/health") || path.startsWith("/actuator/health/"))) {
+            chain.doFilter(request, response);
+            return;
+        }
+
         // 1. Shed oversized bodies before the body is read or auth/DB are touched. Content-Length is header
         //    metadata (no I/O). Chunked requests with no declared length (-1) fall through to the servlet
         //    container's own max-request-size guard.
         if (maxBodyBytes > 0) {
             long declared = request.getContentLengthLong();
-            if (declared > maxBodyBytes) {
+            // Know-your-business document uploads carry a file of up to 5 MB, base64-encoded in JSON.
+            long limit = EdgeProtectionFilter.isKybUpload(request.getMethod(), path)
+                    ? Math.max(maxBodyBytes, kybMaxBodyBytes) : maxBodyBytes;
+            if (declared > limit) {
                 reject(response, 413, "{\"code\":\"payload_too_large\",\"detail\":\"Request body is too large.\",\"message\":\"Request body is too large.\",\"status\":413}");
                 return;
             }
         }
-
-        String path = RequestPaths.normalized(request);
 
         // Signed rail/partner callbacks must never be throttled or delayed: delivery is at-least-once and
         // deduplicated downstream. Let them pass without consuming any limiter (also keeps the money
@@ -133,6 +166,7 @@ class RateLimitFilter extends OncePerRequestFilter {
         String clientIp = ClientIpResolver.resolve(request, trustedProxies);
 
         // 2. Targeted per-route abuse rules (keyed on the resolved client IP).
+        boolean matchedUssdGatewayRule = false;
         if (path != null) {
             for (Rule rule : rules) {
                 if (rule.matches(request, path)) {
@@ -140,6 +174,7 @@ class RateLimitFilter extends OncePerRequestFilter {
                         tooManyRequests(response);
                         return;
                     }
+                    matchedUssdGatewayRule = "ussd".equals(rule.name());
                     break;
                 }
             }
@@ -148,19 +183,28 @@ class RateLimitFilter extends OncePerRequestFilter {
         // 3. Coarse, layered flood breakers.
         // Use separate Redis key namespaces so unauthenticated traffic cannot clamp the authenticated bucket
         // (1200/min -> 300/min), and require a plausible credential on a non-public route before selecting authPerIp.
+        // Signed telco USSD gateways funnel all subscribers from a handful of IPs and are already bounded by the
+        // dedicated ussd rule above plus the global flood breaker below.
         boolean credentialed = isEligibleForAuthIpBucket(request, path);
-        TokenBucketRateLimiter ipLimiter = credentialed ? authPerIp : unauthPerIp;
-        String ipKey = (credentialed ? "ip:auth:" : "ip:unauth:") + clientIp;
-        if (!acquire(ipLimiter, ipKey)) {
-            tooManyRequests(response);
-            return;
+        if (!matchedUssdGatewayRule) {
+            TokenBucketRateLimiter ipLimiter = credentialed ? authPerIp : unauthPerIp;
+            String ipKey = (credentialed ? "ip:auth:" : "ip:unauth:") + clientIp;
+            if (!acquire(ipLimiter, ipKey)) {
+                tooManyRequests(response);
+                return;
+            }
         }
         String credential = credentialKey(request);
         if (credential != null && !acquire(perCredential, "cred:" + credential)) {
             tooManyRequests(response);
             return;
         }
-        if (!acquire(global, "global")) {
+        // Keep public/unauthenticated global traffic separate from authenticated merchant/payment traffic
+        // so an unauthenticated flood cannot starve authenticated API calls nationwide.
+        boolean useAuthGlobal = credentialed || matchedUssdGatewayRule;
+        TokenBucketRateLimiter globalLimiter = useAuthGlobal ? globalAuth : globalUnauth;
+        String globalKey = useAuthGlobal ? "global:auth" : "global:unauth";
+        if (!acquire(globalLimiter, globalKey)) {
             tooManyRequests(response);
             return;
         }

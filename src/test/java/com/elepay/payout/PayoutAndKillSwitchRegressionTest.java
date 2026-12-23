@@ -168,6 +168,19 @@ class PayoutAndKillSwitchRegressionTest extends PostgresTestBase {
             instanceA.setMerchantFrozen(merchantId, false, "cleared", "ops-2");
             assertThat(instanceB.isMerchantFrozen(merchantId)).isFalse();
 
+            // 3b. A freeze whose Redis write was lost still holds: the database is the record (audit 2026-12-20, R2)
+            UUID lostWrite = UUID.randomUUID();
+            instanceA.setMerchantFrozen(lostWrite, true, "aml case", "ops-1");
+            sets.values().forEach(set -> set.remove(lostWrite.toString()));
+            assertThat(instanceB.isMerchantFrozen(lostWrite)).as("merchant freeze after a lost Redis write").isTrue();
+            instanceA.setGlobalFrozen(true, "incident", "ops-1");
+            kv.replaceAll((k, v) -> "true".equals(v) ? "false" : v);
+            assertThat(instanceB.isGlobalFrozen()).as("global freeze after a lost Redis write").isTrue();
+            instanceA.setGlobalFrozen(false, "resolved", "ops-2");
+            assertThat(instanceB.isGlobalFrozen()).isFalse();
+            instanceA.setMerchantFrozen(lostWrite, false, "cleared", "ops-2");
+            assertThat(instanceB.isMerchantFrozen(lostWrite)).isFalse();
+
             // 4. Redis outage after being healthy fails closed
             redisDown.set(true);
             assertThat(instanceB.isModuleEnabled("pos")).isFalse();

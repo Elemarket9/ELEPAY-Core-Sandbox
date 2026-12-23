@@ -44,6 +44,57 @@ apply() {
   fi
 }
 
+# Backup egress: the postgres container's backup network may reach only the backup object store over HTTPS.
+# BACKUP_EGRESS_CIDRS lists the store's address ranges (space-separated). Fails closed when unset unless
+# ALLOW_UNRESTRICTED_BACKUP_EGRESS=true is explicitly passed.
+BACKUP_SUBNET="${ELEPAY_BACKUP_SUBNET:-${BACKUP_SUBNET:-172.30.241.0/24}}"
+BACKUP_SUBNET6="${ELEPAY_BACKUP_SUBNET6:-${BACKUP_SUBNET6:-}}"
+BACKUP_EGRESS_CIDRS="${BACKUP_EGRESS_CIDRS:-}"
+ALLOW_UNRESTRICTED_BACKUP_EGRESS="${ALLOW_UNRESTRICTED_BACKUP_EGRESS:-false}"
+
+if [ -z "${BACKUP_EGRESS_CIDRS//[[:space:]]/}" ] && [ "$ALLOW_UNRESTRICTED_BACKUP_EGRESS" != "true" ]; then
+  echo "ERROR: BACKUP_EGRESS_CIDRS is not set; refusing to leave backup egress unrestricted (set ALLOW_UNRESTRICTED_BACKUP_EGRESS=true to override)" >&2
+  exit 1
+fi
+
+backup_egress() {
+  local ipt="$1"
+  local subnet="$2"
+  local is_v6="$3"
+  command -v "$ipt" >/dev/null 2>&1 || return 0
+  [ -n "$subnet" ] || return 0
+  "$ipt" -N ELEPAY-BACKUP 2>/dev/null || true
+  "$ipt" -F ELEPAY-BACKUP
+  "$ipt" -A ELEPAY-BACKUP -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+  "$ipt" -A ELEPAY-BACKUP -p udp --dport 53 -j RETURN
+  "$ipt" -A ELEPAY-BACKUP -p tcp --dport 53 -j RETURN
+  for cidr in $BACKUP_EGRESS_CIDRS; do
+    if [ "$is_v6" -eq 1 ]; then
+      [[ "$cidr" == *:* ]] || continue
+    else
+      [[ "$cidr" != *:* ]] || continue
+    fi
+    "$ipt" -A ELEPAY-BACKUP -d "$cidr" -p tcp --dport 443 -j RETURN
+  done
+  "$ipt" -A ELEPAY-BACKUP -j DROP
+  if ! "$ipt" -C DOCKER-USER -s "$subnet" -o "$EXT_IF" -j ELEPAY-BACKUP 2>/dev/null; then
+    "$ipt" -I DOCKER-USER 1 -s "$subnet" -o "$EXT_IF" -j ELEPAY-BACKUP
+  fi
+}
+
 apply iptables
 apply ip6tables
+if [ -n "${BACKUP_EGRESS_CIDRS//[[:space:]]/}" ]; then
+  if [[ "$BACKUP_SUBNET" == *:* ]]; then
+    backup_egress ip6tables "$BACKUP_SUBNET" 1
+  else
+    backup_egress iptables "$BACKUP_SUBNET" 0
+    if [ -n "$BACKUP_SUBNET6" ]; then
+      backup_egress ip6tables "$BACKUP_SUBNET6" 1
+    fi
+  fi
+  echo "DOCKER-USER: backups may reach only ${BACKUP_EGRESS_CIDRS} on tcp/443"
+else
+  echo "WARNING: ALLOW_UNRESTRICTED_BACKUP_EGRESS=true and BACKUP_EGRESS_CIDRS is not set; the backup network can reach any address" >&2
+fi
 echo "DOCKER-USER: only tcp/${ALLOW_PORTS// /,} may reach containers from ${EXT_IF}"

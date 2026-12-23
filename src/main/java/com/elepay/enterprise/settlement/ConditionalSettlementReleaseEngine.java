@@ -467,7 +467,7 @@ public class ConditionalSettlementReleaseEngine {
         if (!batchesToSubmit.isEmpty()) {
             Runnable submitAll = () -> {
                 for (UUID bId : batchesToSubmit) {
-                    payouts.submit(bId);
+                    payouts.submitDetached(bId);
                 }
             };
             if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {

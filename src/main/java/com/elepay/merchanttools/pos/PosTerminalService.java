@@ -29,6 +29,24 @@ public class PosTerminalService {
     private final String defaultCountry;
     private final int pairingTtlMinutes;
     private final int maxFailedPairingAttempts;
+    private com.elepay.common.Audit audit;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setAudit(com.elepay.common.Audit audit) {
+        this.audit = audit;
+    }
+
+    private void record(String action, UUID terminalId, UUID merchantId) {
+        if (audit == null) return;
+        String actor;
+        try {
+            actor = com.elepay.identity.Actor.current().subject();
+        } catch (RuntimeException e) {
+            actor = "system";
+        }
+        audit.record(actor == null ? "system" : actor, action, "pos_terminal:" + terminalId,
+                java.util.Map.of("merchantId", merchantId));
+    }
 
     public PosTerminalService(
             JdbcClient db,
@@ -188,6 +206,12 @@ public class PosTerminalService {
         String connection = profile == null ? null : connectionType(profile.connectionType());
         java.math.BigDecimal lat = profile == null ? null : coordinate(profile.latitude(), "latitude", 90);
         java.math.BigDecimal lon = profile == null ? null : coordinate(profile.longitude(), "longitude", 180);
+        boolean taken = db.sql("SELECT count(*) FROM pos_terminal WHERE serial_number = :s AND status <> 'REVOKED'")
+                .param("s", serialNumber).query(Long.class).single() > 0;
+        if (taken) {
+            throw ApiException.conflict("serial_registered",
+                    "This serial number is already registered to a till. If the device is yours, retire it there first or contact support.");
+        }
         db.sql("""
             INSERT INTO pos_terminal (
                 id, merchant_id, branch_id, serial_number, model,
@@ -227,6 +251,7 @@ public class PosTerminalService {
             .param("description", profile == null ? null : profile.deviceDescription())
             .update();
         PosTerminal persisted = getTerminal(id).orElseThrow();
+        record("pos.terminal_registered", id, merchantId);
         return new RegisteredTerminal(
                 persisted.id(), persisted.merchantId(), persisted.branchId(),
                 persisted.serialNumber(), persisted.model(), pairingCode, pairingExpiresAt,
@@ -283,6 +308,7 @@ public class PosTerminalService {
                    pairing_code, secret_key, hardware_fingerprint, status,
                    paired_at, created_at
             FROM pos_terminal WHERE serial_number = :serialNumber
+            ORDER BY (status = 'REVOKED'), created_at DESC LIMIT 1
             """)
             .param("serialNumber", serialNumber)
             .query(PosTerminal.class)
@@ -430,6 +456,7 @@ public class PosTerminalService {
         if (paired != 1) {
             throw ApiException.conflict("pairing_already_used", "Terminal pairing was already used");
         }
+        record("pos.terminal_paired", terminal.id(), merchantId);
         String authToken = "POS_" + credential.secret();
         return new PairingResult(
                 terminal.id(),
@@ -440,6 +467,56 @@ public class PosTerminalService {
                 credential.apiKey(),
                 credential.signingSecret(),
                 dukpt.initialKsn());
+    }
+
+    /**
+     * Issues a fresh pairing code (restaurant audit 2026-12-20): for a code that expired or was locked after wrong
+     * tries, or to move the till to a replacement device. A paired till is unpaired first, so the old device's
+     * credential stops working.
+     */
+    @Transactional
+    public RegisteredTerminal reissuePairingCode(UUID merchantId, UUID terminalId) {
+        record Row(String status, UUID credentialId) {}
+        Row row = db.sql("SELECT status, credential_id FROM pos_terminal WHERE id = :id AND merchant_id = :m FOR UPDATE")
+                .param("id", terminalId).param("m", merchantId)
+                .query((rs, i) -> new Row(rs.getString(1), rs.getObject(2, UUID.class)))
+                .optional().orElseThrow(() -> ApiException.notFound("Terminal not found"));
+        if ("REVOKED".equals(row.status())) {
+            throw ApiException.conflict("terminal_retired", "This till has been retired; register the device again");
+        }
+        if (row.credentialId() != null) apiKeys.revokePosTerminal(merchantId, row.credentialId());
+        String pairingCode = String.format("%06d", SECURE_RANDOM.nextInt(1_000_000));
+        OffsetDateTime expires = OffsetDateTime.now().plusMinutes(pairingTtlMinutes);
+        db.sql("""
+                UPDATE pos_terminal SET status = 'INACTIVE', credential_id = NULL, hardware_fingerprint = NULL,
+                       paired_at = NULL, pairing_code_hash = :h, pairing_expires_at = :e, failed_pairing_attempts = 0
+                WHERE id = :id""")
+                .param("h", codeHasher.hash(PAIRING_PURPOSE, pairingBinding(merchantId, terminalId), pairingCode))
+                .param("e", expires).param("id", terminalId).update();
+        PosTerminal t = getTerminal(terminalId).orElseThrow();
+        record("pos.terminal_pairing_code_reissued", terminalId, merchantId);
+        return new RegisteredTerminal(t.id(), t.merchantId(), t.branchId(), t.serialNumber(), t.model(), pairingCode,
+                expires, t.hardwareFingerprint(), t.status(), t.pairedAt(), t.createdAt());
+    }
+
+    /** Retires a lost, broken or replaced till: its credential stops working and it takes no more sales. */
+    @Transactional
+    public PosTerminal retire(UUID merchantId, UUID terminalId) {
+        UUID credentialId = db.sql("SELECT credential_id FROM pos_terminal WHERE id = :id AND merchant_id = :m FOR UPDATE")
+                .param("id", terminalId).param("m", merchantId)
+                .query((rs, i) -> rs.getObject(1, UUID.class))
+                .optional().orElseThrow(() -> ApiException.notFound("Terminal not found"));
+        boolean openShift = db.sql("SELECT count(*) FROM pos_shift WHERE terminal_id = :t AND status = 'OPEN'")
+                .param("t", terminalId).query(Long.class).single() > 0;
+        if (openShift) {
+            throw ApiException.conflict("shift_open", "Close the open shift on this till before retiring it");
+        }
+        if (credentialId != null) apiKeys.revokePosTerminal(merchantId, credentialId);
+        db.sql("""
+                UPDATE pos_terminal SET status = 'REVOKED', pairing_code_hash = NULL, pairing_expires_at = NULL
+                WHERE id = :id""").param("id", terminalId).update();
+        record("pos.terminal_retired", terminalId, merchantId);
+        return getTerminal(terminalId).orElseThrow();
     }
 
     @Transactional

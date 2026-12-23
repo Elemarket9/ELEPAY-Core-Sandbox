@@ -22,10 +22,12 @@ DECLARE
         'audit_checkpoint', 'integrity_key', 'platform_setting_history', 'payment_route_history'];
     -- Every table the application issues DELETE against (grep "DELETE FROM" in src/main/java).
     deletable  text[] := ARRAY[
-        'custodian_daily_outflow', 'distributed_lock', 'loan_repayment_schedule', 'marketplace_fee_rule',
-        'merchant_delegation', 'merchant_kill_switch', 'merchant_member', 'payout_global_velocity_window',
-        'platform_seller_payout_policy', 'pos_cart_held', 'pos_eod_reconciliation_line', 'pos_order_split',
-        'request_nonce', 'restaurant_kds_action', 'restaurant_station_route', 'ussd_session'];
+        'callback_replay_nonce', 'checkout_return_domain', 'custodian_daily_outflow', 'distributed_lock', 'ingestion_event', 'loan_repayment_schedule',
+        'marketplace_fee_rule', 'merchant_delegation', 'merchant_kill_switch', 'merchant_kyb_document',
+        'merchant_kyb_person', 'merchant_member',
+        'payout_global_velocity_window', 'platform_seller_payout_policy', 'pos_cart_held',
+        'pos_eod_reconciliation_line', 'pos_order_split', 'pos_tap_pass', 'request_nonce', 'restaurant_kds_action',
+        'restaurant_station_route', 'restaurant_table_link', 'user_session', 'ussd_session'];
     -- Managed only by SECURITY DEFINER ledger triggers (V89); the app gets no direct access.
     no_access  text[] := ARRAY['journal_tx_in_progress'];
     maintenance text[] := ARRAY[

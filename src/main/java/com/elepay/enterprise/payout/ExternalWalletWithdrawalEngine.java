@@ -81,6 +81,12 @@ public class ExternalWalletWithdrawalEngine {
     public EnterpriseWithdrawalResult requestWithdrawal(EnterpriseWithdrawalRequest request) {
         Objects.requireNonNull(request, "request cannot be null");
 
+        if (request.currency() != null && !request.currency().isBlank()
+                && !com.elepay.ledger.Ledger.GHS.equalsIgnoreCase(request.currency().trim())) {
+            throw ApiException.badRequest("unsupported_currency",
+                    "External wallet withdrawals currently support " + com.elepay.ledger.Ledger.GHS + " only");
+        }
+
         // 1. Destination Phone / Account Validation
         String destinationAccount = request.destinationAccount();
         String network = request.destinationNetwork();
@@ -139,12 +145,17 @@ public class ExternalWalletWithdrawalEngine {
 
         // 3. Delegated Token Authorization Validation (if token provided)
         if (request.delegatedTokenId() != null && !request.delegatedTokenId().isBlank() && tokenService != null) {
-            tokenService.validateDelegatedToken(
+            var token = tokenService.validateDelegatedToken(
                     request.delegatedTokenId(),
                     PartnerScope.WALLET_WITHDRAW,
                     request.amountPesewas(),
                     request.currency()
             );
+            if (token.externalCustomerId() == null
+                    || !token.externalCustomerId().equals(request.externalCustomerId())) {
+                throw ApiException.forbidden("token_customer_mismatch",
+                        "Delegated token is not authorized for this customer");
+            }
         }
 
         // 4. Enterprise Settlement Funding Verification
@@ -390,6 +401,21 @@ public class ExternalWalletWithdrawalEngine {
                         "Idempotency conflict for key: " + newIdempotencyKey);
             }
             return existingRetry;
+        }
+
+        if (original.currency() != null && !original.currency().isBlank()
+                && !com.elepay.ledger.Ledger.GHS.equalsIgnoreCase(original.currency().trim())) {
+            throw ApiException.badRequest("unsupported_currency",
+                    "External wallet withdrawals currently support " + com.elepay.ledger.Ledger.GHS + " only");
+        }
+
+        EnterpriseFundingCheckResult fundingCheck = fundingService.checkFunding(
+                original.enterpriseId(),
+                original.amountPesewas(),
+                original.currency()
+        );
+        if (!fundingCheck.sufficient()) {
+            throw ApiException.badRequest("insufficient_funding", fundingCheck.message());
         }
 
         String payoutReference = resolvePayoutReference(original);

@@ -15,10 +15,13 @@ import {
   ElepayClient,
   formatMoney,
   getMobileConfig,
+  isMerchantActive,
   MerchantView,
+  merchantStatusNotice,
   createAttemptKeys,
   parseMoney,
   radius,
+  resolveShopQr,
   spacing,
 } from "@elepay/mobile-core";
 
@@ -28,24 +31,44 @@ interface Props {
 }
 
 export function CollectScreen({ client, merchant }: Props) {
+  const active = isMerchantActive(merchant.status);
+  const statusNotice = merchantStatusNotice(merchant.status, "store");
   const [amount, setAmount] = useState("");
   const [payUrl, setPayUrl] = useState<string | null>(null);
   const [createdAmount, setCreatedAmount] = useState<number | null>(null);
   const [shopQrPayload, setShopQrPayload] = useState<string | null>(null);
+  const [shopQrMode, setShopQrMode] = useState<"emvco" | "hosted" | null>(null);
+  const [qrError, setQrError] = useState<string | null>(null);
+  const [qrLoading, setQrLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
+  const loadShopQr = React.useCallback(() => {
+    setQrLoading(true);
+    setQrError(null);
     client
       .call<{ payload?: string; qrPayload?: string }>(`/v1/merchants/${merchant.id}/qr`)
-      .then((r) => setShopQrPayload(r.qrPayload ?? r.payload ?? null))
-      .catch(() => setShopQrPayload(null));
+      .then((r) => {
+        const resolved = resolveShopQr(r);
+        setShopQrPayload(resolved.value);
+        setShopQrMode(resolved.mode);
+      })
+      .catch((e) => {
+        setShopQrPayload(null);
+        setShopQrMode(null);
+        setQrError(e instanceof Error ? e.message : "Could not load shop QR code.");
+      })
+      .finally(() => setQrLoading(false));
   }, [client, merchant.id]);
+
+  useEffect(() => {
+    loadShopQr();
+  }, [loadShopQr]);
 
   const attemptKeys = React.useRef(createAttemptKeys()).current;
 
   async function createPaymentLink() {
-    if (busy) return;
+    if (busy || !active) return;
     setError(null);
     const pesewas = parseMoney(amount);
     if (!pesewas || pesewas <= 0) {
@@ -82,11 +105,22 @@ export function CollectScreen({ client, merchant }: Props) {
 
   return (
     <ScrollView style={styles.root} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+      {statusNotice && (
+        <View style={[styles.statusCard, statusNotice.tone === "danger" && styles.statusCardDanger]}>
+          <Text style={[styles.statusTitle, statusNotice.tone === "danger" && styles.statusTitleDanger]}>
+            {statusNotice.title}
+          </Text>
+          <Text style={styles.statusBody}>{statusNotice.body}</Text>
+        </View>
+      )}
+
       {/* Instant Payment Link */}
       <View style={styles.card}>
         <Text style={styles.cardTitle}>Request a Payment</Text>
         <Text style={styles.cardSub}>
-          Generate a live checkout link for the payment methods enabled for your store.
+          {active
+            ? "Generate a live checkout link for the payment methods enabled for your store."
+            : "Payment links unlock once your business verification is approved."}
         </Text>
 
         <Text style={styles.label}>Amount ({getMobileConfig().currencySymbol.trim()})</Text>
@@ -95,13 +129,18 @@ export function CollectScreen({ client, merchant }: Props) {
           keyboardType="decimal-pad"
           value={amount}
           onChangeText={setAmount}
+          editable={active}
           placeholder="0.00"
           placeholderTextColor={colors.subtle}
         />
 
         {error && <Text style={styles.errorText}>{error}</Text>}
 
-        <Pressable style={[styles.primaryBtn, busy && styles.disabledBtn]} disabled={busy} onPress={() => void createPaymentLink()}>
+        <Pressable
+          style={[styles.primaryBtn, (busy || !active) && styles.disabledBtn]}
+          disabled={busy || !active}
+          onPress={() => void createPaymentLink()}
+        >
           {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>Create Payment Link</Text>}
         </Pressable>
 
@@ -127,14 +166,27 @@ export function CollectScreen({ client, merchant }: Props) {
         <Text style={styles.cardSub}>
           Merchant Code <Text style={{ fontWeight: "800", color: colors.ink }}>{merchant.merchantCode}</Text>
         </Text>
-        {shopQrPayload ? (
+        {qrLoading ? (
+          <ActivityIndicator color={colors.green} style={{ marginVertical: 16 }} />
+        ) : shopQrPayload ? (
           <View style={styles.qrWrap}>
             <QRCode value={shopQrPayload} size={200} backgroundColor="#fff" color={colors.ink} />
           </View>
         ) : (
-          <Text style={styles.mutedText}>Shop QR unavailable</Text>
+          <View style={{ alignItems: "center", gap: 8, marginVertical: 10 }}>
+            <Text style={qrError ? styles.errorText : styles.mutedText}>
+              {qrError ?? "Shop QR unavailable"}
+            </Text>
+            <Pressable style={styles.shareBtn} onPress={loadShopQr}>
+              <Text style={styles.shareBtnText}>Retry</Text>
+            </Pressable>
+          </View>
         )}
-        <Text style={styles.mutedText}>Customers can scan with any Ghana bank or mobile money app.</Text>
+        <Text style={styles.mutedText}>
+          {shopQrMode === "hosted"
+            ? "Customers can scan with their phone camera to open your checkout page."
+            : "Customers can scan with a supported bank or mobile money app."}
+        </Text>
       </View>
     </ScrollView>
   );
@@ -143,6 +195,21 @@ export function CollectScreen({ client, merchant }: Props) {
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.bg },
   content: { padding: spacing.md, gap: spacing.md, paddingBottom: 32 },
+  statusCard: {
+    backgroundColor: colors.warnBg,
+    borderWidth: 1,
+    borderColor: colors.warnBorder,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    gap: 4,
+  },
+  statusCardDanger: {
+    backgroundColor: colors.dangerBg,
+    borderColor: colors.dangerBorder,
+  },
+  statusTitle: { fontSize: 14, fontWeight: "800", color: colors.warn },
+  statusTitleDanger: { color: colors.danger },
+  statusBody: { fontSize: 13, color: colors.inkSecondary, lineHeight: 19 },
   card: {
     backgroundColor: colors.surface,
     borderRadius: radius.lg,

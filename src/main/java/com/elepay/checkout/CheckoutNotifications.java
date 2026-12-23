@@ -40,6 +40,15 @@ class CheckoutNotifications implements OutboxConsumer {
         this.pushService = pushService;
     }
 
+    private volatile String currencyCode = "GHS";
+
+    @Autowired(required = false)
+    void setCurrencyCode(@org.springframework.beans.factory.annotation.Value("${elepay.currency.default:GHS}") String currencyCode) {
+        if (currencyCode != null && !currencyCode.isBlank()) {
+            this.currencyCode = currencyCode.strip().toUpperCase(java.util.Locale.ROOT);
+        }
+    }
+
     @Override public String name() { return "checkout-notifications"; }
 
     @Override public boolean accepts(String eventType) { return eventType.equals("checkout.paid"); }
@@ -51,7 +60,7 @@ class CheckoutNotifications implements OutboxConsumer {
         for (JsonNode allocation : data.path("allocations")) {
             UUID merchant = UUID.fromString(allocation.path("merchantId").asString());
             long amount = allocation.path("amount").asLong();
-            String body = "ELEPAY: payment received GHS %d.%02d ref %s".formatted(amount / 100, amount % 100, reference);
+            String body = "ELEPAY: payment received %s %d.%02d ref %s".formatted(currencyCode, amount / 100, amount % 100, reference);
             var phone = merchants.contactPhone(merchant);
             if (phone.isPresent()) {
                 db.sql("""

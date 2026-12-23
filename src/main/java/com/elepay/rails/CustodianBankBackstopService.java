@@ -32,7 +32,7 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class CustodianBankBackstopService {
     public static final String PRIMARY_TRUST_CODE = "CUSTODIAN_TRUST_PRIMARY_GHS";
-    private static final ZoneId ACCRA_ZONE = ZoneId.of("Africa/Accra");
+    private volatile ZoneId businessZone = ZoneId.of("Africa/Accra");
     public static final long DEFAULT_BALANCE_MAX_AGE_SECONDS = 86_400L;
 
     private final JdbcClient db;
@@ -61,6 +61,13 @@ public class CustodianBankBackstopService {
         this.audit = audit;
         this.env = env;
         this.balanceMaxAgeSeconds = Math.max(1L, balanceMaxAgeSeconds);
+    }
+
+    @Autowired(required = false)
+    void setBusinessTimezone(@Value("${elepay.business.timezone:Africa/Accra}") String timezone) {
+        if (timezone != null && !timezone.isBlank()) {
+            this.businessZone = ZoneId.of(timezone.strip());
+        }
     }
 
     public long getBalanceMaxAgeSeconds() {
@@ -239,6 +246,19 @@ public class CustodianBankBackstopService {
             String statementReference,
             String actor
     ) {
+        return recordReconciledBalance(reconciledBankBalancePesewas, statementReference, actor, null);
+    }
+
+    /**
+     * Records the bank balance as of the moment the bank reported it. Outflows that settled after that moment are
+     * counted as not yet in the balance, so a balance read earlier and recorded later cannot overstate headroom.
+     */
+    public TrustAccountConfig recordReconciledBalance(
+            long reconciledBankBalancePesewas,
+            String statementReference,
+            String actor,
+            java.time.OffsetDateTime balanceAsOf
+    ) {
         if (reconciledBankBalancePesewas < 0) {
             throw com.elepay.common.ApiException.badRequest(
                     "invalid_custodian_config", "Reconciled bank balance cannot be negative");
@@ -248,12 +268,13 @@ public class CustodianBankBackstopService {
         db.sql("""
                 UPDATE custodian_trust_account
                 SET last_reconciled_bank_balance_pesewas = :bankBal,
-                    last_reconciled_at = now(),
+                    last_reconciled_at = LEAST(COALESCE(CAST(:asOf AS timestamptz), now()), now()),
                     last_statement_reference = COALESCE(:stmtRef, last_statement_reference),
                     updated_by = :by,
                     updated_at = now()
                 WHERE account_code = :code""")
                 .param("bankBal", reconciledBankBalancePesewas)
+                .param("asOf", balanceAsOf, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
                 .param("stmtRef", statementReference)
                 .param("by", effectiveActor)
                 .param("code", PRIMARY_TRUST_CODE)
@@ -278,6 +299,23 @@ public class CustodianBankBackstopService {
             Long lastReconciledBankBalancePesewas,
             Boolean outflowFrozen,
             String actor
+    ) {
+        return updateConfig(dailyOutflowCapPesewas, perPayoutCapPesewas, minReserveFloorPesewas,
+                lastReconciledBankBalancePesewas, outflowFrozen, actor, null);
+    }
+
+    /**
+     * As above, with the moment the bank balance was read. An approved proposal passes the time it was proposed,
+     * because the balance it carries was read then, not when a second person approved it.
+     */
+    public TrustAccountConfig updateConfig(
+            Long dailyOutflowCapPesewas,
+            Long perPayoutCapPesewas,
+            Long minReserveFloorPesewas,
+            Long lastReconciledBankBalancePesewas,
+            Boolean outflowFrozen,
+            String actor,
+            java.time.OffsetDateTime balanceAsOf
     ) {
         ensurePrimaryTrustAccount();
         TrustAccountConfig current = db.sql(SELECT_TRUST_CONFIG + " FOR UPDATE")
@@ -307,7 +345,8 @@ public class CustodianBankBackstopService {
                     per_payout_cap_pesewas = :perCap,
                     min_reserve_floor_pesewas = :floor,
                     last_reconciled_bank_balance_pesewas = :bankBal,
-                    last_reconciled_at = CASE WHEN :balUpdated THEN now() ELSE last_reconciled_at END,
+                    last_reconciled_at = CASE WHEN :balUpdated
+                        THEN LEAST(COALESCE(CAST(:asOf AS timestamptz), now()), now()) ELSE last_reconciled_at END,
                     outflow_frozen = :frozen,
                     updated_by = :by,
                     updated_at = now()
@@ -317,6 +356,7 @@ public class CustodianBankBackstopService {
                 .param("floor", effectiveFloor)
                 .param("bankBal", effectiveBankBal)
                 .param("balUpdated", balanceUpdated)
+                .param("asOf", balanceAsOf, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
                 .param("frozen", effectiveFrozen)
                 .param("by", effectiveActor)
                 .param("code", PRIMARY_TRUST_CODE)
@@ -413,7 +453,7 @@ public class CustodianBankBackstopService {
             }
         }
         ensurePrimaryTrustAccount();
-        LocalDate today = LocalDate.now(ACCRA_ZONE);
+        LocalDate today = LocalDate.now(businessZone);
         ensureTodayAccumulator(today);
 
         TrustAccountConfig trust = db.sql(SELECT_TRUST_CONFIG + " FOR UPDATE")
@@ -525,7 +565,7 @@ public class CustodianBankBackstopService {
 
     @Transactional
     public void onOutboundSucceeded(long amountPesewas, String currency) {
-        onOutboundSucceeded(null, amountPesewas, currency, LocalDate.now(ACCRA_ZONE));
+        onOutboundSucceeded(null, amountPesewas, currency, LocalDate.now(businessZone));
     }
 
     @Transactional
@@ -553,7 +593,7 @@ public class CustodianBankBackstopService {
             } else {
                 // Transaction was never reserved in custodian_daily_outflow: record settled outflow
                 // WITHOUT decrementing reserved_outflow_pesewas (which belongs to other payouts).
-                LocalDate bizDate = fallbackDate != null ? fallbackDate : LocalDate.now(ACCRA_ZONE);
+                LocalDate bizDate = fallbackDate != null ? fallbackDate : LocalDate.now(businessZone);
                 ensureTodayAccumulator(bizDate);
                 db.sql("""
                         UPDATE custodian_daily_outflow
@@ -564,7 +604,7 @@ public class CustodianBankBackstopService {
             }
             return;
         }
-        LocalDate bizDate = fallbackDate != null ? fallbackDate : LocalDate.now(ACCRA_ZONE);
+        LocalDate bizDate = fallbackDate != null ? fallbackDate : LocalDate.now(businessZone);
         ensureTodayAccumulator(bizDate);
         db.sql("""
                 UPDATE custodian_daily_outflow
@@ -577,7 +617,7 @@ public class CustodianBankBackstopService {
 
     @Transactional
     public void onOutboundReleased(long amountPesewas, String currency) {
-        onOutboundReleased(null, amountPesewas, currency, LocalDate.now(ACCRA_ZONE));
+        onOutboundReleased(null, amountPesewas, currency, LocalDate.now(businessZone));
     }
 
     @Transactional
@@ -608,7 +648,7 @@ public class CustodianBankBackstopService {
                     .param("id", txId).update();
             return;
         }
-        LocalDate bizDate = fallbackDate != null ? fallbackDate : LocalDate.now(ACCRA_ZONE);
+        LocalDate bizDate = fallbackDate != null ? fallbackDate : LocalDate.now(businessZone);
         ensureTodayAccumulator(bizDate);
         db.sql("""
                 UPDATE custodian_daily_outflow
@@ -647,7 +687,7 @@ public class CustodianBankBackstopService {
                 return recorded.get();
             }
         }
-        return fallbackDate != null ? fallbackDate : LocalDate.now(ACCRA_ZONE);
+        return fallbackDate != null ? fallbackDate : LocalDate.now(businessZone);
     }
 
     /**
@@ -661,7 +701,7 @@ public class CustodianBankBackstopService {
             throw new IllegalArgumentException("Custodian Bank primary trust account only supports GHS, got: " + cur);
         }
         TrustAccountConfig trust = getPrimaryConfig();
-        LocalDate today = LocalDate.now(ACCRA_ZONE);
+        LocalDate today = LocalDate.now(businessZone);
         ensureTodayAccumulator(today);
         DailyOutflowSnapshot acc = db.sql("""
                 SELECT trust_account_code, business_date, currency,

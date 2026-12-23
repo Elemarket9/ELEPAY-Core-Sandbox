@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api } from "./api";
+import { api, ApiError } from "./api";
 
-type Result<T> = { data: T; error: null } | { data: null; error: string };
+type Result<T> = { data: T; error: null } | { data: null; error: string; errorCode?: string };
 
 /** Stop publishing results when the screen changes filters or unmounts. */
 export function startApiRead<T>(path: string, publish: (result: Result<T>) => void) {
@@ -13,14 +13,20 @@ export function startApiRead<T>(path: string, publish: (result: Result<T>) => vo
       else publish({ data, error: null });
     },
     (e) => {
-      if (current) publish({ data: null, error: e instanceof Error ? e.message : String(e) });
+      if (current) publish({
+        data: null,
+        error: e instanceof Error ? e.message : String(e),
+        ...(e instanceof ApiError ? { errorCode: e.code } : {}),
+      });
     },
   );
   return () => { current = false; };
 }
 
 /** Only show a result for the current request, including during the render before effects run. */
-export function useApiQuery<T>(path: string | null) {
+export function useApiQuery<T>(path: string | null): {
+  data: T | null; error: string | null; errorCode?: string; loading: boolean; reload: () => void;
+} {
   const [revision, setRevision] = useState(0);
   const reload = useCallback(() => setRevision((n) => n + 1), []);
   const request = useMemo(() => ({ path, revision }), [path, revision]);
@@ -32,5 +38,5 @@ export function useApiQuery<T>(path: string | null) {
   }, [request]);
 
   const result = last?.request === request ? last.result : null;
-  return { data: result?.data ?? null, error: result?.error ?? null, loading: !!path && !result, reload };
+  return { data: result?.data ?? null, error: result?.error ?? null, errorCode: result?.error ? result.errorCode : undefined, loading: !!path && !result, reload };
 }

@@ -19,6 +19,13 @@ public interface NameVerification {
     String rail();
 
     /**
+     * Exact network/bank codes served by this adapter (from deployment configuration).
+     * An empty set means rail-wide routing through a single provider-neutral bridge.
+     * Direct network adapters must claim only the networks they actually serve.
+     */
+    default java.util.Set<String> networks() { return java.util.Set.of(); }
+
+    /**
      * @param network mobile money network or bank code
      * @param account normalized MSISDN or bank account number
      */

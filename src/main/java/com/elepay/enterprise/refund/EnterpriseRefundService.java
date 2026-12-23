@@ -198,11 +198,13 @@ public class EnterpriseRefundService {
         }
 
         long originalGross = resolveOriginalGross(request.enterpriseId(), request.orderReference());
+        if (originalGross <= 0) {
+            throw ApiException.notFound("Original enterprise order not found: " + request.orderReference());
+        }
         long currentCumulative = 0L;
 
         if (db != null) {
             // Ensure aggregate record exists so FOR UPDATE can acquire row-level lock
-            long insertGross = originalGross > 0 ? originalGross : Math.max(1L, totalRefundRequested);
             db.sql("""
                 INSERT INTO enterprise_order_refund_aggregate
                 (id, enterprise_id, order_reference, original_gross_pesewas, cumulative_refunded_pesewas, status)
@@ -212,7 +214,7 @@ public class EnterpriseRefundService {
                 .param("id", UUID.randomUUID())
                 .param("eid", request.enterpriseId())
                 .param("oref", request.orderReference())
-                .param("gross", insertGross)
+                .param("gross", originalGross)
                 .update();
 
             // Acquire exclusive row-level lock on the aggregate
@@ -661,8 +663,9 @@ public class EnterpriseRefundService {
             return state.originalGrossPesewas();
         }
 
-        // Check EnterpriseCheckoutService
-        Optional<EnterpriseCheckoutResult> checkoutOpt = checkoutService.findCheckoutByOrderReference(orderReference);
+        // Check EnterpriseCheckoutService (scoped strictly to the requesting enterpriseId)
+        Optional<EnterpriseCheckoutResult> checkoutOpt = checkoutService.findCheckoutByOrderReference(orderReference)
+                .filter(c -> enterpriseId != null && enterpriseId.equals(c.enterpriseId()));
         if (checkoutOpt.isPresent()) {
             long total = checkoutOpt.get().totalPesewas();
             orderRefundStates.put(orderKey(enterpriseId, orderReference),

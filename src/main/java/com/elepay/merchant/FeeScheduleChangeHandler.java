@@ -16,8 +16,20 @@ import org.springframework.stereotype.Component;
 class FeeScheduleChangeHandler implements ApprovedActionHandler {
     private final JdbcClient db;
 
-    FeeScheduleChangeHandler(JdbcClient db) {
+    private final com.elepay.common.OnboardingScreeningStatus screening;
+
+    private MerchantKyb kyb;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setKyb(MerchantKyb kyb) {
+        this.kyb = kyb;
+    }
+
+    FeeScheduleChangeHandler(JdbcClient db,
+            @org.springframework.beans.factory.annotation.Autowired(required = false)
+            com.elepay.common.OnboardingScreeningStatus screening) {
         this.db = db;
+        this.screening = screening;
     }
 
     @Override
@@ -44,6 +56,22 @@ class FeeScheduleChangeHandler implements ApprovedActionHandler {
                 case "suspend" -> "suspended";
                 default -> null;
             };
+        }
+
+        // The screening may have been flagged after the request was made: activation waits for compliance either way
+        // (audit 2026-12-20, CMP-2).
+        if ("active".equals(status) && screening != null && screening.blocksActivation("merchant", merchantId)) {
+            throw ApiException.conflict("screening_hold",
+                    "This merchant's screening is flagged; compliance must clear it before it can be approved");
+        }
+
+        if ("active".equals(status) && kyb != null) {
+            String current = db.sql("SELECT status FROM merchant WHERE id = ? FOR UPDATE").param(merchantId)
+                    .query(String.class).optional().orElse(null);
+            if (current != null && !"active".equals(current)) {
+                // Activation by fee change still needs an approved (or ready) KYB file.
+                kyb.onReview(merchantId, "approve", proposal.reviewedBy());
+            }
         }
 
         int updated = db.sql("""

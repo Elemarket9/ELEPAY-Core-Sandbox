@@ -73,6 +73,17 @@ public class GhQrDynamicService {
         this.db = db;
     }
 
+    private static String numericCurrency(String code) {
+        if (code == null || code.isBlank()) {
+            return EmvcoQr.DEFAULT_CURRENCY_GHS;
+        }
+        String normalized = code.trim().toUpperCase(java.util.Locale.ROOT);
+        if (normalized.matches("\\d{3}")) {
+            return normalized;
+        }
+        return java.util.Currency.getInstance(normalized).getNumericCodeAsString();
+    }
+
     @Transactional
     public GhQrIntentRecord createDynamicIntent(
             UUID merchantId,
@@ -89,7 +100,7 @@ public class GhQrDynamicService {
 
         UUID id = UUID.randomUUID();
         String qrReference = "GHQR-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16).toUpperCase();
-        String curr = (currency != null && !currency.isBlank()) ? currency : defaultCurrency;
+        String curr = (currency != null && !currency.isBlank()) ? currency.trim().toUpperCase(java.util.Locale.ROOT) : defaultCurrency;
         String city = (merchantCity != null && !merchantCity.isBlank()) ? merchantCity : defaultMerchantCity;
         String name = (merchantName != null && !merchantName.isBlank()) ? merchantName : defaultMerchantName;
 
@@ -100,7 +111,7 @@ public class GhQrDynamicService {
                 .merchantId(merchantId.toString())
                 .merchantName(name)
                 .merchantCity(city)
-                .currency(EmvcoQr.DEFAULT_CURRENCY_GHS)
+                .currency(numericCurrency(curr))
                 .amount(majorUnits.toPlainString())
                 .reference(qrReference)
                 .build();
@@ -189,7 +200,7 @@ public class GhQrDynamicService {
         Map<String, String> tags = EmvcoQr.parseTlv(rawPayload);
         String name = tags.get(EmvcoQr.TAG_MERCHANT_NAME);
         String amtStr = tags.get(EmvcoQr.TAG_TRANSACTION_AMOUNT);
-        String curr = tags.getOrDefault(EmvcoQr.TAG_TRANSACTION_CURRENCY, "936");
+        String curr = tags.getOrDefault(EmvcoQr.TAG_TRANSACTION_CURRENCY, numericCurrency(defaultCurrency));
         String additional = tags.get(EmvcoQr.TAG_ADDITIONAL_DATA);
 
         String ref = null;
@@ -264,19 +275,19 @@ public class GhQrDynamicService {
         }
         UUID id = UUID.randomUUID();
         OffsetDateTime now = OffsetDateTime.now();
-        OffsetDateTime expiresAt = now.plus(ttl != null && !ttl.isNegative() && !ttl.isZero() ? ttl : Duration.ofMinutes(15));
+        OffsetDateTime expiresAt = now.plus(ttl != null && !ttl.isNegative() && !ttl.isZero() ? ttl : defaultTtl);
         String crc = payloadText.substring(payloadText.length() - 4);
         db.sql("""
             INSERT INTO ghqr_dynamic_intent (
                 id, qr_reference, merchant_id, terminal_id, amount_pesewas, currency, point_of_initiation_method,
                 crc_checksum, payload_text, status, expires_at, created_at
-            ) VALUES (:id, :ref, :m, :t, :amount, 'GHS', '12', :crc, :payload, 'ACTIVE', :exp, :now)
+            ) VALUES (:id, :ref, :m, :t, :amount, :curr, '12', :crc, :payload, 'ACTIVE', :exp, :now)
             ON CONFLICT (qr_reference) DO UPDATE SET payload_text = EXCLUDED.payload_text,
                 crc_checksum = EXCLUDED.crc_checksum, expires_at = EXCLUDED.expires_at
             WHERE ghqr_dynamic_intent.status = 'ACTIVE'
         """)
                 .param("id", id).param("ref", checkoutReference).param("m", merchantId).param("t", terminalId)
-                .param("amount", amountPesewas).param("crc", crc).param("payload", payloadText)
+                .param("amount", amountPesewas).param("curr", defaultCurrency).param("crc", crc).param("payload", payloadText)
                 .param("exp", expiresAt).param("now", now).update();
         return findByReference(checkoutReference).orElseThrow();
     }

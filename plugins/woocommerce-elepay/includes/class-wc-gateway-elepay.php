@@ -39,7 +39,7 @@ class WC_Gateway_Elepay extends WC_Payment_Gateway {
 
         $this->title               = $this->get_option('title', __('Mobile Money, GhQR & Card (ELEPAY)', 'woocommerce-elepay'));
         $this->description         = $this->get_option('description', __('Pay using an available ELEPAY checkout method.', 'woocommerce-elepay'));
-        $this->enabled             = $this->get_option('enabled', 'yes');
+        $this->enabled             = $this->get_option('enabled', 'no');
         $this->testmode            = 'yes' === $this->get_option('testmode', 'no');
         $this->test_api_key        = $this->get_option('test_api_key');
         $this->live_api_key        = $this->get_option('live_api_key');
@@ -387,7 +387,7 @@ class WC_Gateway_Elepay extends WC_Payment_Gateway {
             }
             $order = null;
             $order_reference = $data['orderReference'] ?? null;
-            if (is_string($order_reference) && preg_match('/^wc_(\\d+)$/', $order_reference, $matches)) {
+            if (is_string($order_reference) && preg_match('/^wc_(?:[0-9a-f]{12}_)?(\\d+)$/', $order_reference, $matches)) {
                 $order = wc_get_order((int) $matches[1]);
             }
             if (!$order) {

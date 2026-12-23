@@ -1,5 +1,6 @@
 package com.elepay.checkout;
 
+import com.elepay.common.Idempotency;
 import com.elepay.rails.RailTransactions;
 import com.elepay.security.DualControl;
 
@@ -20,13 +21,15 @@ class CheckoutOperations {
     private final CheckoutService checkouts;
     private final RailTransactions rails;
     private final DualControl dualControl;
+    private final Idempotency idempotency;
     private final com.elepay.common.FinancialTxRetry txRetry;
 
-    CheckoutOperations(CheckoutService checkouts, RailTransactions rails, DualControl dualControl,
+    CheckoutOperations(CheckoutService checkouts, RailTransactions rails, DualControl dualControl, Idempotency idempotency,
                        com.elepay.common.FinancialTxRetry txRetry) {
         this.checkouts = checkouts;
         this.rails = rails;
         this.dualControl = dualControl;
+        this.idempotency = idempotency;
         this.txRetry = txRetry;
     }
 
@@ -38,11 +41,23 @@ class CheckoutOperations {
     record SettlementRun(Boolean ignoreDelay, UUID merchantId) {}
 
     @PostMapping("/disputes")
-    public CheckoutService.Dispute open(@Valid @RequestBody OpenDispute request) {
+    public CheckoutService.Dispute open(@Valid @RequestBody OpenDispute request,
+                                        @RequestHeader(value = "Idempotency-Key", required = false) String key) {
         Actor actor = Actor.current();
         actor.require(com.elepay.identity.Duty.OPEN_DISPUTES);
-        return txRetry.execute(() -> checkouts.openDispute(actor.subject(), request.checkout(), request.line(),
-                request.amount(), request.reason(), request.caseReference()));
+        return txRetry.execute(() -> {
+            if (key == null) return placeDisputeHold(actor, request);
+            // Keep only the dispute ID in the retry registry. Return the case's current status,
+            // not a cached "open" status when an earlier submission has since been resolved.
+            UUID id = idempotency.execute("ops-dispute-open:" + actor.subject(), key, request, UUID.class,
+                    () -> placeDisputeHold(actor, request).id());
+            return checkouts.dispute(id);
+        });
+    }
+
+    private CheckoutService.Dispute placeDisputeHold(Actor actor, OpenDispute request) {
+        return checkouts.openDispute(actor.subject(), request.checkout(), request.line(),
+                request.amount(), request.reason(), request.caseReference());
     }
 
     @PostMapping("/disputes/{id}/resolve")
@@ -57,7 +72,7 @@ class CheckoutOperations {
         var dispute = txRetry.execute(() -> checkouts.resolveDispute(actor.subject(), id, request.outcome(), request.note()));
         // A customer-won dispute paid by mobile money or card goes back through the original rail, only
         // after the resolution commits so the rail intent is durable before the network call.
-        checkouts.disputeRefundRailTx(id).ifPresent(tx -> AfterCommit.run(() -> rails.submit(tx)));
+        checkouts.disputeRefundRailTx(id).ifPresent(tx -> AfterCommit.run(() -> rails.submitDetached(tx)));
         return dispute;
     }
 

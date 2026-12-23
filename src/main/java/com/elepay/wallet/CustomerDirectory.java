@@ -52,6 +52,12 @@ public class CustomerDirectory implements com.elepay.common.VerifiedPhone {
                 .query(String.class).optional();
     }
 
+    /** The sign-in subject a customer record belongs to. */
+    public Optional<String> subjectOf(UUID customer) {
+        return db.sql("SELECT subject FROM customer WHERE id = :id").param("id", customer)
+                .query(String.class).optional();
+    }
+
     public Optional<String> phoneOf(UUID customer) {
         return db.sql("SELECT phone FROM customer WHERE id = :id").param("id", customer)
                 .query(String.class).optional();
@@ -73,8 +79,19 @@ public class CustomerDirectory implements com.elepay.common.VerifiedPhone {
                 .param("related", relatedId).update();
     }
 
+    private volatile String redactedPhonePrefix = "233";
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setRedactedPhonePrefix(@org.springframework.beans.factory.annotation.Value("${elepay.phone.country-code:233}") String prefix) {
+        if (prefix != null && !prefix.isBlank()) {
+            this.redactedPhonePrefix = prefix.strip();
+        }
+    }
+
     public void redactPii(UUID customerId) {
-        String anonymizedPhone = "233" + String.format("%09d", Math.floorMod(customerId.hashCode(), 1_000_000_000L));
+        String prefix = redactedPhonePrefix;
+        long mixed = customerId.getMostSignificantBits() ^ customerId.getLeastSignificantBits();
+        String anonymizedPhone = prefix + String.format("%09d", Math.floorMod(mixed, 1_000_000_000L));
         db.sql("""
                 UPDATE customer
                 SET display_name = 'REDACTED',

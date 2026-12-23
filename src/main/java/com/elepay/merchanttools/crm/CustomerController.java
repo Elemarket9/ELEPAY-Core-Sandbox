@@ -13,7 +13,7 @@ import static com.elepay.merchanttools.MerchantToolAccess.Resource.*;
 
 /**
  * Customers and loyalty points. Store credit and gift cards hold customer money (stored value), which needs
- * Bank of Ghana confirmation first, so they are deliberately not offered here.
+ * Bank of Ghana confirmation first; they live in StoredValueController behind the main-admin "stored-value" switch.
  */
 @RestController
 @RequestMapping("/v1/customers")

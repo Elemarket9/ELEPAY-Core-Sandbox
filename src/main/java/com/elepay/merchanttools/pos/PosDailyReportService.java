@@ -302,14 +302,14 @@ public class PosDailyReportService {
     }
 
     static String classifySettlementChannel(String tenderTypeName) {
-        if (tenderTypeName == null) return "ELEPAY";
+        if (tenderTypeName == null || tenderTypeName.isBlank()) return "UNKNOWN";
         try {
             TenderType tt = TenderType.valueOf(tenderTypeName);
             if (tt == TenderType.CASH) return "CASH";
             if (tt.isExternalRecorded()) return "EXTERNAL";
             return "ELEPAY";
         } catch (IllegalArgumentException e) {
-            return "ELEPAY";
+            return "UNKNOWN";
         }
     }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { searchArticles } from "./HelpCentre";
+import { formatServiceStatuses, searchArticles } from "./HelpCentre";
 import { waiting } from "./Complaints";
 
 describe("self-service and complaints", () => {
@@ -8,6 +8,22 @@ describe("self-service and complaints", () => {
     expect(searchArticles(a, "approvals PROMPT")).toEqual([a[0]]);
     expect(searchArticles(a, " ")).toEqual(a);
     expect(searchArticles(a, "refund")).toEqual([]);
+  });
+
+  it("hides internal sandbox/adapter suffixes and keeps worst status when collapsing", () => {
+    const out = formatServiceStatuses([
+      { kind: "momo", network: "demo", state: "working" },
+      { kind: "momo", network: "demo-alt", state: "disrupted" },
+      { kind: "card", network: "sandbox", state: "working" },
+      { kind: "ghqr", network: null, state: "working" },
+      { kind: "momo", network: "MTN", state: "working" },
+    ]);
+    expect(out).toEqual([
+      { key: "momo", label: "Mobile money", state: "disrupted" },
+      { key: "card", label: "Cards", state: "working" },
+      { key: "ghqr", label: "GhQR", state: "working" },
+      { key: "momo:mtn", label: "Mobile money · MTN", state: "working" },
+    ]);
   });
 
   it("says how long a complaint has waited", () => {

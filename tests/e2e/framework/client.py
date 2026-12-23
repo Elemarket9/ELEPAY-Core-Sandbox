@@ -43,13 +43,13 @@ class OpaqueApiClient:
         return token
 
     def check_health(self) -> bool:
-        """Verify server reachability by hitting ledger integrity or actuator endpoint."""
+        """Verify server reachability via /actuator/health (treating 429 as online)."""
         try:
-            req = Request(f"{self.base_url}/v1/ops/ledger/integrity", method="GET")
+            req = Request(f"{self.base_url}/actuator/health", method="GET")
             with urlopen(req, timeout=3.0) as resp:
-                return resp.status in (200, 401, 403)
+                return resp.status in (200, 401, 403, 429)
         except HTTPError as e:
-            return e.code in (200, 401, 403)
+            return e.code in (200, 401, 403, 429)
         except Exception:
             return False
 

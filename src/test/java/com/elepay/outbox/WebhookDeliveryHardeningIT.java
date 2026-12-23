@@ -22,6 +22,7 @@ class WebhookDeliveryHardeningIT extends PostgresTestBase {
     @Autowired JdbcClient db;
     @Autowired PlatformTransactionManager tm;
     @Autowired Webhooks webhooks;
+    @Autowired org.springframework.context.ApplicationEventPublisher eventPublisher;
 
     private UUID merchant() {
         UUID id = UUID.randomUUID();
@@ -117,5 +118,58 @@ class WebhookDeliveryHardeningIT extends PostgresTestBase {
                 .query(String.class).single();
         assertThat(migrated).startsWith("ENC:v2:");
         assertThat(webhooks.endpoint(m, legacy).orElseThrow().secret()).isEqualTo("whsec_plain");
+    }
+
+    @Test
+    void automaticDeliveryWritesDeveloperLogEntry() throws Exception {
+        UUID m = merchant();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/hook", exchange -> {
+            byte[] ok = "ok".getBytes();
+            exchange.sendResponseHeaders(200, ok.length);
+            try (OutputStream os = exchange.getResponseBody()) { os.write(ok); }
+        });
+        server.start();
+        try {
+            String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/hook";
+            UUID ep = endpoint(m, url, "*");
+            UUID ev = event(m, "checkout.paid");
+            db.sql("""
+                    INSERT INTO webhook_delivery (event_id, endpoint_id, status, next_attempt_at)
+                    VALUES (:e, :w, 'pending', now() - interval '1 second')""")
+                    .param("e", ev).param("w", ep).update();
+
+            // Force-deliver via Spring-wired webhooks bean by publishing DeliveryAttempt on a permissive sender
+            var events = new java.util.ArrayList<Webhooks.DeliveryAttempt>();
+            var sender = new Webhooks(db, false, new OutboundUrlGuard(true, true, false, Set.of(), Set.of(), Set.of()), tm);
+            sender.setEvents(e -> {
+                if (e instanceof Webhooks.DeliveryAttempt da) events.add(da);
+            });
+            // Also verify the real application listener writes webhook_delivery_log when published via context.
+            sender.sendBatch(10);
+            assertThat(events).hasSize(1);
+            assertThat(events.get(0).eventId()).isEqualTo(ev);
+            assertThat(events.get(0).merchantId()).isEqualTo(m);
+            assertThat(events.get(0).eventType()).isEqualTo("checkout.paid");
+            assertThat(events.get(0).status()).isEqualTo("DELIVERED");
+            assertThat(events.get(0).attemptNumber()).isEqualTo(1);
+            assertThat(events.get(0).signature()).startsWith("t=");
+            assertThat(events.get(0).responseCode()).isEqualTo(200);
+
+            int failureCount = db.sql("SELECT failure_count FROM webhook_endpoint WHERE id = :id")
+                    .param("id", ep).query(Integer.class).single();
+            assertThat(failureCount).isZero();
+
+            eventPublisher.publishEvent(events.get(0));
+            var logged = db.sql("""
+                    SELECT status, attempt_number, is_manual_retry, response_code
+                    FROM webhook_delivery_log WHERE event_id = :e AND endpoint_id = :w""")
+                    .param("e", ev).param("w", ep)
+                    .query((rs, i) -> rs.getString(1) + ":" + rs.getInt(2) + ":" + rs.getBoolean(3) + ":" + rs.getInt(4))
+                    .single();
+            assertThat(logged).isEqualTo("DELIVERED:1:false:200");
+        } finally {
+            server.stop(0);
+        }
     }
 }

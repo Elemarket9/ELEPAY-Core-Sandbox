@@ -29,17 +29,21 @@ class LoanPrudentialStagingTest extends PostgresTestBase {
         assertThat(LoanPrudentialStagingService.PrudentialStage.fromDpd(30))
                 .isEqualTo(LoanPrudentialStagingService.PrudentialStage.STAGE_1_PERFORMING);
         assertThat(LoanPrudentialStagingService.PrudentialStage.fromDpd(31))
-                .isEqualTo(LoanPrudentialStagingService.PrudentialStage.STAGE_2_UNDERPERFORMING);
+                .isEqualTo(LoanPrudentialStagingService.PrudentialStage.STAGE_2_OLEM);
         assertThat(LoanPrudentialStagingService.PrudentialStage.fromDpd(60))
-                .isEqualTo(LoanPrudentialStagingService.PrudentialStage.STAGE_2_UNDERPERFORMING);
+                .isEqualTo(LoanPrudentialStagingService.PrudentialStage.STAGE_2_OLEM);
         assertThat(LoanPrudentialStagingService.PrudentialStage.fromDpd(61))
-                .isEqualTo(LoanPrudentialStagingService.PrudentialStage.STAGE_2_UNDERPERFORMING);
+                .isEqualTo(LoanPrudentialStagingService.PrudentialStage.STAGE_3_SUBSTANDARD);
         assertThat(LoanPrudentialStagingService.PrudentialStage.fromDpd(90))
-                .isEqualTo(LoanPrudentialStagingService.PrudentialStage.STAGE_2_UNDERPERFORMING);
+                .isEqualTo(LoanPrudentialStagingService.PrudentialStage.STAGE_3_SUBSTANDARD);
         assertThat(LoanPrudentialStagingService.PrudentialStage.fromDpd(91))
-                .isEqualTo(LoanPrudentialStagingService.PrudentialStage.STAGE_3_NON_PERFORMING);
+                .isEqualTo(LoanPrudentialStagingService.PrudentialStage.STAGE_3_DOUBTFUL);
         assertThat(LoanPrudentialStagingService.PrudentialStage.fromDpd(180))
-                .isEqualTo(LoanPrudentialStagingService.PrudentialStage.STAGE_3_NON_PERFORMING);
+                .isEqualTo(LoanPrudentialStagingService.PrudentialStage.STAGE_3_DOUBTFUL);
+        assertThat(LoanPrudentialStagingService.PrudentialStage.fromDpd(181))
+                .isEqualTo(LoanPrudentialStagingService.PrudentialStage.STAGE_3_LOSS);
+        assertThat(LoanPrudentialStagingService.PrudentialStage.STAGE_3_LOSS.getProvisionBps())
+                .isEqualTo(10_000);
 
         var report1 = stagingService.evaluatePortfolioAndPostImpairment(LocalDate.now());
         assertThat(report1).isNotNull();

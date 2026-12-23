@@ -52,6 +52,8 @@ export function TerminalShiftModal({
   const [badge, setBadge] = useState("");
   const [pin, setPin] = useState("");
   const [cashAmount, setCashAmount] = useState("0.00");
+  // The shift's cashier types their own PIN again to open or close it; the server checks it.
+  const [shiftPin, setShiftPin] = useState("");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -88,15 +90,20 @@ export function TerminalShiftModal({
       setError(`Enter a valid ${getMobileConfig().currencySymbol.trim()} cash amount, e.g. 100.00`);
       return;
     }
+    if (!shift && !shiftPin.trim()) {
+      setError("The cashier enters their PIN to open the shift.");
+      return;
+    }
     setBusy(true);
     setError(null);
     setMsg(null);
     try {
       if (shift) {
         const closed = await client.call<PosShift>(`/v1/pos/shifts/${shift.id}/close`, {
-          body: { closingBalancePesewas: pesewas, notes: null },
+          body: { closingBalancePesewas: pesewas, notes: null, cashierPin: shiftPin.trim() || null },
         });
         onShiftChanged(null);
+        setShiftPin("");
         setMsg(`Shift closed. Discrepancy: ${formatMoney(closed.cashDiscrepancyPesewas ?? 0)}`);
       } else {
         const opened = await client.call<PosShift>("/v1/pos/shifts/open", {
@@ -106,9 +113,11 @@ export function TerminalShiftModal({
             merchantId,
             openingBalancePesewas: pesewas,
             notes: null,
+            cashierPin: shiftPin.trim(),
           },
         });
         onShiftChanged(opened);
+        setShiftPin("");
         setMsg(`Shift opened with ${formatMoney(opened.openingBalancePesewas)} float.`);
       }
     } catch (e) {
@@ -136,15 +145,25 @@ export function TerminalShiftModal({
             <Text style={styles.sectionTitle}>1. Select POS Terminal</Text>
             <View style={styles.chipWrap}>
               {terminals.length === 0 ? (
-                <Text style={styles.mutedText}>No terminals registered yet. Register one in the Merchant Dashboard.</Text>
+                <Text style={styles.mutedText}>
+                  No terminals registered yet. Register one in Restaurant Manager → Setup or the Merchant Portal → Terminals.
+                </Text>
               ) : (
                 terminals.map((t) => {
                   const active = selectedTerminal?.id === t.id;
                   return (
                     <Pressable
                       key={t.id}
-                      style={[styles.chip, active && styles.chipActive]}
-                      onPress={() => onSelectTerminal(t)}
+                      disabled={busy}
+                      style={[styles.chip, active && styles.chipActive, busy && { opacity: 0.6 }]}
+                      onPress={() => {
+                        if (selectedTerminal?.id !== t.id) {
+                          setError(null);
+                          setMsg(null);
+                          setShiftPin("");
+                          onSelectTerminal(t);
+                        }
+                      }}
                     >
                       <Text style={[styles.chipText, active && styles.chipTextActive]}>
                         {t.serialNumber} ({t.model})
@@ -156,9 +175,13 @@ export function TerminalShiftModal({
             </View>
 
             <Text style={styles.sectionTitle}>2. Cashier PIN Sign-In</Text>
-            {cashier && (
+            {cashier ? (
               <Text style={styles.activeMeta}>
                 Active cashier: {cashier.name ?? cashier.badgeNumber} ({cashier.badgeNumber})
+              </Text>
+            ) : (
+              <Text style={[styles.mutedText, { marginBottom: 6 }]}>
+                Ask your manager for your badge number and PIN (configured under Team &amp; Staff on the web).
               </Text>
             )}
             <View style={styles.row}>
@@ -193,6 +216,15 @@ export function TerminalShiftModal({
               value={cashAmount}
               onChangeText={setCashAmount}
               placeholder={shift ? `Closing cash count (${getMobileConfig().currencySymbol.trim()})` : `Opening float (${getMobileConfig().currencySymbol.trim()})`}
+              placeholderTextColor={colors.subtle}
+            />
+            <TextInput
+              style={styles.input}
+              value={shiftPin}
+              onChangeText={setShiftPin}
+              secureTextEntry
+              keyboardType="number-pad"
+              placeholder={shift ? "Cashier PIN (owner or admin may leave empty)" : "Cashier PIN"}
               placeholderTextColor={colors.subtle}
             />
             <Pressable style={styles.primaryBtn} disabled={busy} onPress={() => void toggleShift()}>

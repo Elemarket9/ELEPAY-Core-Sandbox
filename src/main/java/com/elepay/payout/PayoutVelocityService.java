@@ -188,13 +188,16 @@ public class PayoutVelocityService {
                 WHERE window_type = 'DAILY' AND window_start = :ws FOR UPDATE""")
                 .param("ws", dayStart).query(Long.class).single();
 
-        long projectedHourly = Math.addExact(currentHourly, totalBatchPesewas);
-        long projectedDaily = Math.addExact(currentDaily, totalBatchPesewas);
-        if (projectedHourly > cfg.hourlyCeilingPesewas()
-                || projectedDaily > cfg.dailyCeilingPesewas()) {
-            String breachReason = (projectedHourly > cfg.hourlyCeilingPesewas())
-                    ? "Hourly global payout cedi ceiling breached (" + projectedHourly + " > " + cfg.hourlyCeilingPesewas() + ")"
-                    : "Daily global payout cedi ceiling breached (" + projectedDaily + " > " + cfg.dailyCeilingPesewas() + ")";
+        boolean hourlyBreached = currentHourly > cfg.hourlyCeilingPesewas()
+                || totalBatchPesewas > cfg.hourlyCeilingPesewas() - currentHourly;
+        boolean dailyBreached = currentDaily > cfg.dailyCeilingPesewas()
+                || totalBatchPesewas > cfg.dailyCeilingPesewas() - currentDaily;
+        if (hourlyBreached || dailyBreached) {
+            String breachReason = hourlyBreached
+                    ? "Hourly global payout cedi ceiling breached (current=" + currentHourly
+                        + " + attempted=" + totalBatchPesewas + " > " + cfg.hourlyCeilingPesewas() + ")"
+                    : "Daily global payout cedi ceiling breached (current=" + currentDaily
+                        + " + attempted=" + totalBatchPesewas + " > " + cfg.dailyCeilingPesewas() + ")";
             if (cfg.autoFreezeOnCeilingBreach()) {
                 autoFreeze(breachReason, totalBatchPesewas, actor);
             }

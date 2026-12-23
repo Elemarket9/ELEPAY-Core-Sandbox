@@ -9,6 +9,7 @@ import {
   ElepayClient,
   emptyKdsState,
   getMobileConfig,
+  isPermanentKdsActionStatus,
   KDS_CANCEL_REASONS,
   KDS_LANES,
   kdsApplySync,
@@ -158,7 +159,7 @@ export function KitchenBoardScreen({ client, device, setup, onChangeStation, onU
           }
         } catch (e) {
           if (stopped) return triggeredResync;
-          if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 401 && e.status !== 429) {
+          if (e instanceof ApiError && isPermanentKdsActionStatus(e.status)) {
             update((s) => kdsSettle(s, action.actionId, null));
             triggeredResync = true;
             setNotice(`Could not update order: ${e.message}`);
@@ -216,9 +217,11 @@ export function KitchenBoardScreen({ client, device, setup, onChangeStation, onU
             // Clock skew: the next unsigned sync re-learns server time, then signed calls retry.
             setNotice("Device clock is out of sync with the server — re-syncing…");
           } else if (e.code === "invalid_signature" || e.code === "signing_not_configured" || e.code === "signature_version_required") {
-            setNotice(`Signing problem (${e.code}). Re-pair this tablet if it persists.`);
+            setNotice("Could not verify this screen's pairing. Re-pair this tablet if it persists.");
           } else {
             setRevoked(true);
+            failures++;
+            return;
           }
         }
         failures++;
@@ -489,9 +492,9 @@ export function KitchenBoardScreen({ client, device, setup, onChangeStation, onU
           <View style={styles.pill}>
             <Text style={[styles.pillText, { color: colors.gold }]}>{tickets.length} OPEN</Text>
           </View>
-          <View style={[styles.pill, !online && styles.pillOffline]}>
-            <Text style={[styles.pillText, { color: online ? "#86EFAC" : "#FCA5A5" }]}>
-              {online ? "● ONLINE" : "● OFFLINE"}
+          <View style={[styles.pill, (revoked || !online) && styles.pillOffline]}>
+            <Text style={[styles.pillText, { color: revoked || !online ? "#FCA5A5" : "#86EFAC" }]}>
+              {revoked ? "● REVOKED" : online ? "● ONLINE" : "● OFFLINE"}
               {state.queue.length > 0 ? ` · ${state.queue.length} QUEUED` : ""}
             </Text>
           </View>

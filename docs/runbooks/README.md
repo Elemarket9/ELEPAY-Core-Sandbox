@@ -11,5 +11,6 @@
 | [disputes-and-refunds.md](disputes-and-refunds.md) | Opening and resolving disputes, failed refunds |
 | [access-and-keys.md](access-and-keys.md) | Roles, API keys, delegations, USSD PIN lockouts, secrets |
 | [monitoring.md](monitoring.md) | Metrics and alert thresholds |
+| [backup-and-restore.md](backup-and-restore.md) | Off-site encrypted backups, the monthly restore drill, restoring after loss or bad data |
 
 Ground rules: never edit `journal_entry`, `journal_transaction` or `ledger_account.balance` (the database rejects it). Correct money only with a new, balanced, idempotent posting or a linked reversal through the application. Every operator action is recorded in `audit_log`. Operations APIs require a token with the `ops` role.

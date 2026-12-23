@@ -106,12 +106,17 @@ public class WaiterController {
         access.belongs(merchant, MerchantToolAccess.Resource.TABLE, table);
         if (assignment.branchId() == null) throw ApiException.badRequest("branch_required", "Select a branch");
         access.branch(merchant, assignment.branchId());
-        int changed = db.sql("""
+        int changed;
+        try {
+            changed = db.sql("""
                 UPDATE restaurant_table
                 SET branch_id = :b, waiter_branch_id = :b
                 WHERE id = :t AND current_order_id IS NULL
                 """)
                 .param("b", assignment.branchId()).param("t", table).update();
+        } catch (org.springframework.dao.DuplicateKeyException e) {
+            throw ApiException.conflict("table_number_exists", "A table with that number already exists in this branch");
+        }
         if (changed != 1) throw ApiException.conflict("table_in_use", "Table has an order");
         return Map.of("status", "assigned");
     }

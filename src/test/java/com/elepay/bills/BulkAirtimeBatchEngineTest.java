@@ -14,7 +14,32 @@ import static org.assertj.core.api.Assertions.assertThat;
 class BulkAirtimeBatchEngineTest extends PostgresTestBase {
 
     @Autowired
+    private org.springframework.jdbc.core.simple.JdbcClient db;
+
+    @Autowired
+    private BulkAirtimeBatchEngine liveEngine;
+
+    /** Every network reported as connected, but no delivery acknowledgement exists. */
     private BulkAirtimeBatchEngine bulkEngine;
+
+    @org.junit.jupiter.api.BeforeEach
+    void connectedCarriers() {
+        bulkEngine = new BulkAirtimeBatchEngine(db, ledger, new DefaultCarrierIntegrationClient() {
+            @Override public boolean isConfigured(String code) { return true; }
+        });
+    }
+
+    @Test
+    @DisplayName("Refuses airtime while no carrier connection confirms delivery, and takes no money")
+    void refusesWithoutCarrierConnection() {
+        UUID sponsor = UUID.randomUUID();
+        fund(sponsor, 10_000L);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> liveEngine.processBatch(sponsor, "NO-CARRIER",
+                        List.of(new BulkAirtimeBatchEngine.AirtimeBatchItem("+233241112233", "MTN", 5000L, "I-1"))))
+                .isInstanceOf(com.elepay.common.ApiException.class)
+                .hasMessageContaining("not available");
+        assertThat(ledger.balance(com.elepay.wallet.CustomerDirectory.available(sponsor))).isEqualTo(10_000L);
+    }
 
     @Autowired
     private Ledger ledger;
@@ -28,7 +53,7 @@ class BulkAirtimeBatchEngineTest extends PostgresTestBase {
     }
 
     @Test
-    @DisplayName("Bulk airtime batch: mass multi-carrier top-up with atomic funding deduction")
+    @DisplayName("Even configured carriers cannot cause a simulated debit or delivery")
     void testBulkAirtimeBatch() {
         UUID sponsorId = UUID.randomUUID();
         String batchRef = "CORP-PAYROLL-AIRTIME-" + UUID.randomUUID().toString().substring(0, 6);
@@ -40,15 +65,11 @@ class BulkAirtimeBatchEngineTest extends PostgresTestBase {
         );
 
         fund(sponsorId, 10_000L);
-        var result = bulkEngine.processBatch(sponsorId, batchRef, items);
-
-        assertThat(result).isNotNull();
-        assertThat(result.batchReference()).isEqualTo(batchRef);
-        assertThat(result.totalCount()).isEqualTo(3);
-        assertThat(result.successCount()).isEqualTo(3);
-        assertThat(result.failureCount()).isZero();
-        assertThat(result.totalAmountPesewas()).isEqualTo(10_000L); // 100.00 GHS
-        assertThat(result.ledgerTxId()).isNotNull();
-        assertThat(result.itemOutcomes()).hasSize(3);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> bulkEngine.processBatch(sponsorId, batchRef, items))
+                .isInstanceOf(com.elepay.common.ApiException.class)
+                .hasMessageContaining("not available");
+        assertThat(ledger.balance(com.elepay.wallet.CustomerDirectory.available(sponsorId))).isEqualTo(10_000L);
+        assertThat(db.sql("SELECT count(*) FROM bill_payment_transaction WHERE customer_id = ?")
+                .param(sponsorId).query(Long.class).single()).isZero();
     }
 }

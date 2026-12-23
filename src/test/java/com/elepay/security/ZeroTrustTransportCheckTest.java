@@ -131,4 +131,27 @@ class ZeroTrustTransportCheckTest {
                 .hasMessageContaining("spring.data.redis.ssl.enabled")
                 .hasMessageContaining("throwaway");
     }
+
+    @Test
+    void refusesClassicalTlsDowngradeAndUnsupportedTokenAlgorithms() {
+        assertThat(ZeroTrustTransportCheck.problems(safe()
+                .withProperty("elepay.crypto.tls.provider", "jdk")))
+                .anyMatch(p -> p.contains("hybrid-pq"));
+        assertThat(ZeroTrustTransportCheck.problems(safe()
+                .withProperty("elepay.crypto.tls.named-groups", "X25519,secp256r1")))
+                .anyMatch(p -> p.contains("post-quantum"));
+        assertThat(ZeroTrustTransportCheck.problems(safe()
+                .withProperty("elepay.crypto.tls.named-groups", "X25519MLKEM768")))
+                .isEmpty();
+        assertThat(ZeroTrustTransportCheck.problems(safe()
+                .withProperty("elepay.auth.native-token.algorithm", "HS256")))
+                .anyMatch(p -> p.contains("elepay.auth.native-token.algorithm"));
+        assertThat(ZeroTrustTransportCheck.problems(safe()
+                .withProperty("elepay.auth.native-token.previous-algorithm", "none")))
+                .anyMatch(p -> p.contains("elepay.auth.native-token.previous-algorithm"));
+        assertThat(ZeroTrustTransportCheck.problems(safe()
+                .withProperty("elepay.auth.native-token.algorithm", "ML-DSA-65")
+                .withProperty("elepay.auth.native-token.previous-algorithm", "ES256")))
+                .isEmpty();
+    }
 }

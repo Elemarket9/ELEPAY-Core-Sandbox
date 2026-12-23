@@ -22,7 +22,10 @@ class OpenApiContractIT extends PostgresTestBase {
 
     @Test
     void committedContractMatchesTheApplication() throws Exception {
-        String raw = RestClient.create("http://127.0.0.1:" + port).get().uri("/v3/api-docs").retrieve().body(String.class);
+        String opsToken = new TestApi(port).token("openapi-contract-ops", "ops_admin");
+        String raw = RestClient.create("http://127.0.0.1:" + port).get().uri("/v3/api-docs")
+                .header("Authorization", "Bearer " + opsToken)
+                .retrieve().body(String.class);
         ObjectMapper mapper = JsonMapper.builder().enable(SerializationFeature.INDENT_OUTPUT)
                 .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS).build();
         JsonNode generated = mapper.readTree(raw);

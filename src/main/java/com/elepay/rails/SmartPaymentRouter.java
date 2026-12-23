@@ -25,8 +25,15 @@ public class SmartPaymentRouter {
             int costBps,
             long costFixed,
             int priority,
-            boolean enabled
-    ) {}
+            boolean enabled,
+            String mainContract,
+            String backupContract
+    ) {
+        public RouteConfig(UUID id,String channel,String network,String primaryRail,String secondaryRail,int costBps,long costFixed,
+                           int priority,boolean enabled) {
+            this(id,channel,network,primaryRail,secondaryRail,costBps,costFixed,priority,enabled,null,null);
+        }
+    }
 
     public record SelectedRoute(
             String rail,
@@ -76,7 +83,7 @@ public class SmartPaymentRouter {
         for (RouteConfig cfg : configs) {
             String primary = cfg.primaryRail();
             var health = healthDetector.getHealth(primary);
-            boolean available = rails.names().contains(primary) && healthDetector.isRailHealthyForRouting(primary);
+            boolean available = eligible(primary,cfg.mainContract(),cleanChannel,cleanNetwork) && healthDetector.isRailHealthyForRouting(primary);
 
             if (!available) {
                 log.warn("Primary rail {} for {}/{} is unavailable (circuit OPEN)", primary, cleanChannel, cleanNetwork);
@@ -99,7 +106,7 @@ public class SmartPaymentRouter {
         if (best == null) {
             // All primary routes are down, check if secondary is healthy
             RouteConfig first = (configs != null && !configs.isEmpty()) ? configs.get(0) : null;
-            if (first != null && first.secondaryRail() != null && rails.names().contains(first.secondaryRail()) && healthDetector.isRailHealthyForRouting(first.secondaryRail())) {
+            if (first != null && first.secondaryRail() != null && eligible(first.secondaryRail(),first.backupContract(),cleanChannel,cleanNetwork) && healthDetector.isRailHealthyForRouting(first.secondaryRail())) {
                 log.info("Failing over routing to healthy secondary rail {}", first.secondaryRail());
                 var h = healthDetector.getHealth(first.secondaryRail());
                 return new SelectedRoute(
@@ -115,7 +122,7 @@ public class SmartPaymentRouter {
         long fee = computeEstimatedFee(amount, best.costBps(), best.costFixed());
         return new SelectedRoute(
                 best.primaryRail(), cleanChannel, cleanNetwork, fee,
-                1.0 - h.errorRate(), h.circuitState(), best.secondaryRail(), selectionReason
+                1.0 - h.errorRate(), h.circuitState(), eligible(best.secondaryRail(),best.backupContract(),cleanChannel,cleanNetwork)?best.secondaryRail():null, selectionReason
         );
     }
 
@@ -131,17 +138,29 @@ public class SmartPaymentRouter {
         }
     }
 
+    private boolean eligible(String name,String contract,String channel,String network) {
+        if(name==null||!rails.names().contains(name))return false;
+        if(!"bank".equals(channel))return true;
+        var rail=rails.get(name);
+        return java.util.Objects.equals(contract,rail.bankContract())
+                && (rail.supports("payout",channel,network)||rail.supports("charge",channel,network));
+    }
+
     public List<RouteConfig> loadConfigs(String channel, String network) {
         try {
             var list = db.sql("""
-                    SELECT channel, network, main_rail, backup_rail, cost_bps, cost_fixed, enabled
+                    SELECT channel, network, main_rail, backup_rail, cost_bps, cost_fixed, enabled,main_contract,backup_contract
                     FROM payment_route
-                    WHERE enabled AND channel = :ch AND network = :net""")
+                    WHERE channel = :ch AND (network = :net OR (:ch='bank' AND network='bank'))
+                    ORDER BY CASE WHEN network=:net THEN 0 ELSE 1 END LIMIT 1""")
                     .param("ch", channel)
                     .param("net", PaymentRoutes.networkKey(channel, network))
                     .query(this::mapConfig)
                     .list();
-            if (list != null && !list.isEmpty() && list.get(0) != null) return list;
+            if (list != null && !list.isEmpty() && list.get(0) != null) {
+                if(list.getFirst().enabled())return list;
+                if("bank".equals(channel))return List.of();
+            }
         } catch (Exception e) {
             log.warn("Could not query payment_route: {}", e.getMessage());
         }
@@ -173,7 +192,7 @@ public class SmartPaymentRouter {
                 rs.getInt("cost_bps"),
                 rs.getLong("cost_fixed"),
                 1,
-                rs.getBoolean("enabled")
+                rs.getBoolean("enabled"),rs.getString("main_contract"),rs.getString("backup_contract")
         );
     }
 }

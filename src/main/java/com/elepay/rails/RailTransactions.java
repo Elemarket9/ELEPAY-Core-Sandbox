@@ -45,7 +45,7 @@ import tools.jackson.databind.ObjectMapper;
 public class RailTransactions {
     private static final Logger log = LoggerFactory.getLogger(RailTransactions.class);
     private static final int DEFAULT_MAX_UNKNOWN_CHECKS = 8;
-    private static final ZoneId ACCRA_ZONE = ZoneId.of("Africa/Accra");
+    private volatile ZoneId businessZone = ZoneId.of("Africa/Accra");
 
     private final JdbcClient db;
     private final ObjectMapper json;
@@ -55,6 +55,8 @@ public class RailTransactions {
     private final Ledger ledger;
     private final TransactionTemplate tx;
     private final FinancialTxRetry txRetry;
+    /** Suspends a finished transaction that an afterCommit hook still has bound. */
+    private final TransactionTemplate detached;
     private final boolean recoveryEnabled;
     private final CustodianBankBackstopService custodianBackstop;
     private final KillSwitchService killSwitch;
@@ -66,6 +68,13 @@ public class RailTransactions {
     @Autowired(required = false)
     void setMaxUnknownChecks(@Value("${elepay.rails.max-unknown-checks:8}") int maxUnknownChecks) {
         if (maxUnknownChecks > 0) this.maxUnknownChecks = maxUnknownChecks;
+    }
+
+    @Autowired(required = false)
+    void setBusinessTimezone(@Value("${elepay.business.timezone:Africa/Accra}") String timezone) {
+        if (timezone != null && !timezone.isBlank()) {
+            this.businessZone = ZoneId.of(timezone.strip());
+        }
     }
 
     private NetworkHealthDetector health;
@@ -116,6 +125,8 @@ public class RailTransactions {
         this.ledger = ledger;
         this.tx = new TransactionTemplate(tm);
         this.txRetry = new FinancialTxRetry(tm);
+        this.detached = new TransactionTemplate(tm);
+        this.detached.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
         this.recoveryEnabled = recoveryEnabled;
         this.custodianBackstop = custodianBackstop;
         this.killSwitch = killSwitch;
@@ -125,7 +136,7 @@ public class RailTransactions {
     public record RailTx(UUID id, String rail, String direction, String reference, String purpose,
                              UUID purposeId, long amount, String currency, String channel, String msisdn,
                              String status, String railReference, String redirectUrl, String failureReason,
-                             String request, OffsetDateTime createdAt) {}
+                             String request, OffsetDateTime createdAt, String bankContract, boolean lateSuccessNeedsReview) {}
 
     public record BankInstructions(String bankName, String accountName, String accountNumber, OffsetDateTime expiresAt,
                                    @io.swagger.v3.oas.annotations.media.Schema(description = "Optional validated payment QR issued for this exact bank assignment", maxLength = 512)
@@ -233,13 +244,13 @@ public class RailTransactions {
         }).replace("-", "");
         db.sql("""
                 INSERT INTO rail_transaction
-                    (id, rail, direction, reference, purpose, purpose_id, amount, channel, msisdn, request)
+                    (id, rail, direction, reference, purpose, purpose_id, amount, channel, msisdn, request,bank_contract)
                 VALUES (:id, :rail, :direction, :reference, :purpose, :purposeId, :amount, :channel, :msisdn,
-                        CAST(:request AS jsonb))""")
+                        CAST(:request AS jsonb),:contract)""")
                 .param("id", id).param("rail", rail).param("direction", direction)
                 .param("reference", reference).param("purpose", purpose).param("purposeId", purposeId)
                 .param("amount", amount).param("channel", request.channel()).param("msisdn", request.msisdn())
-                .param("request", json.writeValueAsString(request)).update();
+                .param("request", json.writeValueAsString(request)).param("contract",rails.get(rail).bankContract()).update();
         return find(id).orElseThrow();
     }
 
@@ -271,22 +282,32 @@ public class RailTransactions {
                 null, null, original.reference(), original.railReference());
     }
 
+    /**
+     * Of these rail transactions, the ones not yet handed to their rail: 'created', i.e. waiting to be sent, either
+     * for the first time or again after a link was busy or paused (nothing reached the bank).
+     */
+    public java.util.Set<UUID> waitingToBeSent(java.util.Collection<UUID> ids) {
+        if (ids == null || ids.isEmpty()) return java.util.Set.of();
+        return java.util.Set.copyOf(db.sql("SELECT id FROM rail_transaction WHERE id = ANY(:ids) AND status = 'created'")
+                .param("ids", ids.toArray(new UUID[0])).query(UUID.class).list());
+    }
+
     public Optional<RailTx> find(UUID id) {
         return db.sql("SELECT * FROM rail_transaction WHERE id = :id").param("id", id)
                 .query(RailTransactions::map).optional();
     }
 
-    /** True when the rail reported this transaction succeeded after it had been recorded as failed. */
+    /** True when a late success was reported, even if the evidence still requires reconciliation. */
     public boolean paidAfterFailure(UUID id) {
-        return db.sql("SELECT late_success_at IS NOT NULL FROM rail_transaction WHERE id = :id")
+        return db.sql("SELECT late_success_at IS NOT NULL OR late_success_review_at IS NOT NULL FROM rail_transaction WHERE id = :id")
                 .param("id", id).query(Boolean.class).optional().orElse(false);
     }
 
-    /** True when any rail transaction for this purpose was reported succeeded after it had been recorded as failed. */
+    /** True when any attempt has a confirmed or unverified late success; do not retry it. */
     public boolean anyPaidAfterFailure(String purpose, UUID purposeId) {
         return db.sql("""
                 SELECT EXISTS (SELECT 1 FROM rail_transaction
-                               WHERE purpose = :p AND purpose_id = :id AND late_success_at IS NOT NULL)""")
+                               WHERE purpose = :p AND purpose_id = :id AND (late_success_at IS NOT NULL OR late_success_review_at IS NOT NULL))""")
                 .param("p", purpose).param("id", purposeId).query(Boolean.class).single();
     }
 
@@ -301,45 +322,83 @@ public class RailTransactions {
                 rs.getLong("amount"), rs.getString("currency"), rs.getString("channel"), rs.getString("msisdn"),
                 rs.getString("status"), rs.getString("rail_reference"), rs.getString("redirect_url"),
                 rs.getString("failure_reason"), rs.getString("request"),
-                rs.getObject("created_at", OffsetDateTime.class));
+                rs.getObject("created_at", OffsetDateTime.class),rs.getString("bank_contract"),
+                rs.getObject("late_success_review_at") != null && rs.getObject("late_success_at") == null);
     }
 
     private record SendOutcome(Result result, boolean backstopDenied) {}
 
-    private static LocalDate accraDate(RailTx t) {
+    private LocalDate accraDate(RailTx t) {
         return t.createdAt() != null
-                ? t.createdAt().atZoneSameInstant(ACCRA_ZONE).toLocalDate()
-                : LocalDate.now(ACCRA_ZONE);
+                ? t.createdAt().atZoneSameInstant(businessZone).toLocalDate()
+                : LocalDate.now(businessZone);
     }
 
     /**
-     * Sends a {@code created} transaction to its rail exactly once. Must be
-     * called outside any transaction so the intent is durable before the call.
+     * Runs {@code action} with no transaction, for afterCommit hooks. Spring still binds the finished transaction's
+     * connection there, so work that joined it would commit only after the whole hook, rail calls included.
+     * Inside, {@link #submit} commits its claim, authorisation and result each on its own (audit 2026-12-20, R1).
+     */
+    public void runDetached(Runnable action) {
+        detached.executeWithoutResult(s -> action.run());
+    }
+
+    /** {@link #submit} from an afterCommit hook. */
+    public RailTx submitDetached(UUID id) {
+        return detached.execute(s -> submit(id));
+    }
+
+    /**
+     * Sends a {@code created} transaction to its rail exactly once. Called with no transaction (directly, or from
+     * an afterCommit hook through {@link #submitDetached}), the claim is committed before the rail is called and
+     * the result is committed straight after. Called inside a live transaction (a till tender that creates and
+     * sends in one go), every step joins that transaction, as it must: the row may not be committed yet, and the
+     * caller may hold locks that a separate transaction would wait on.
      */
     public RailTx submit(UUID id) {
+        // Strict edge rails must not send while their reservation or rail record could still roll back.
+        // Leave the created row for detached/committed recovery rather than claiming it UNKNOWN.
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            RailTx candidate = find(id).orElseThrow();
+            if ("created".equals(candidate.status()) && rails.get(candidate.rail()).requiresCommittedSubmission()) return candidate;
+        }
         // Claim: only one caller moves created -> unknown before the call. If we crash
         // mid-call the row stays 'unknown' and recovery queries by reference.
-        Boolean claimed = tx.execute(s -> db.sql("""
+        String claimSql = """
                 UPDATE rail_transaction SET status = 'unknown', updated_at = now(),
                        next_check_at = now() + interval '30 seconds'
-                WHERE id = :id AND status = 'created'""").param("id", id).update() == 1);
+                WHERE id = :id AND status = 'created'""";
+        boolean durable = !org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive();
+        Boolean claimed = durable
+                ? txRetry.execute(() -> db.sql(claimSql).param("id", id).update() == 1)
+                : tx.execute(s -> db.sql(claimSql).param("id", id).update() == 1);
         RailTx current = find(id).orElseThrow();
         if (!Boolean.TRUE.equals(claimed)) return current;
-        SendOutcome outcome = send(current);
+        SendOutcome outcome = send(current, durable);
         String source = outcome.backstopDenied() ? "submit-backstop-denied" : "submit";
-        apply(id, outcome.result(), source);
+        if (durable) {
+            txRetry.execute(() -> applyLocked(id, outcome.result(), source));
+        } else {
+            apply(id, outcome.result(), source);
+        }
         return find(id).orElseThrow();
     }
 
-    private SendOutcome send(RailTx t) {
+    private SendOutcome send(RailTx t, boolean ownTransactions) {
+        PaymentRail rail = rails.get(t.rail());
+        // Nothing has left yet (the row was just claimed from created), so a changed bank link means "not sent":
+        // fail it and release the funds instead of leaving a permanent unknown (debug 2026-12-21).
+        if (!contractMatches(rail,t)) return new SendOutcome(Result.unavailable("Original bank protocol contract is not installed"),false);
         if (custodianBackstop != null && ("payout".equals(t.direction()) || "refund".equals(t.direction()))) {
-            var decision = custodianBackstop.authorizeOutboundDisbursement(
-                    t.id(), t.reference(), t.rail(), t.direction(), t.amount(), t.currency());
+            var decision = ownTransactions
+                    ? txRetry.execute(() -> custodianBackstop.authorizeOutboundDisbursement(
+                            t.id(), t.reference(), t.rail(), t.direction(), t.amount(), t.currency()))
+                    : custodianBackstop.authorizeOutboundDisbursement(
+                            t.id(), t.reference(), t.rail(), t.direction(), t.amount(), t.currency());
             if (!decision.allowed()) {
                 return new SendOutcome(Result.unavailable(decision.reason()), true);
             }
         }
-        PaymentRail rail = rails.get(t.rail());
         Request r = json.readValue(t.request(), Request.class);
         long startedAt = System.nanoTime();
         try {
@@ -419,7 +478,23 @@ public class RailTransactions {
         boolean terminal = Set.of("succeeded", "failed", "mismatch", "returned").contains(t.status());
         Status status = result.status();
         if (status == Status.RETURNED) {
+            if (t.bankContract()!=null) {
+                // Strict edge returns require separately authenticated, uniquely identified settlement receipts.
+                ops.raise("bank_return_requires_receipt","high","rail_tx:"+t.reference(),Map.of("rail",t.rail()));
+                return "held:bank_return_evidence_required";
+            }
             if (t.status().equals("succeeded") && !t.direction().equals("charge")) {
+                // A return restores money and custodian capacity. A partial, malformed or wrong-currency
+                // return must never be promoted to a full reversal of the original transaction.
+                if (result.amount() == null || result.amount() != t.amount()
+                        || result.currency() == null || !result.currency().equalsIgnoreCase(t.currency())
+                        || result.railReference() == null || result.railReference().isBlank()) {
+                    ops.raise("rail_return_mismatch", "high", "rail_tx:" + t.reference(), Map.of(
+                            "expected", t.amount(), "reported", String.valueOf(result.amount()),
+                            "expectedCurrency", t.currency(), "reportedCurrency", String.valueOf(result.currency()),
+                            "source", source, "rail", t.rail()));
+                    return "held:return_mismatch";
+                }
                 db.sql("""
                         UPDATE rail_transaction SET status = 'returned', updated_at = now(), failure_reason = :reason
                         WHERE id = :id""").param("id", id).param("reason", result.message()).update();
@@ -463,10 +538,14 @@ public class RailTransactions {
                 details.put("amount", t.amount());
                 if (lateSuccess) {
                     details.put("reportedAmount", String.valueOf(result.amount()));
-                    details.put("note", lateSuccessNote(t));
+                    details.put("note", validSuccessEvidence(t, result) ? lateSuccessNote(t)
+                            : "Late success evidence does not match. No new funds were posted; reconcile before retrying.");
                 }
                 ops.raise("rail_status_conflict", "high", "rail_tx:" + t.reference(), details);
-                if (lateSuccess) recordLateSuccess(t, result);
+                if (lateSuccess) {
+                    recordLateSuccess(t, result);
+                    if (!validSuccessEvidence(t, result)) return "held:late_success_review";
+                }
                 return "ignored:" + t.status();
             } else if (!same) {
                 log.debug("Ignoring {} for terminal {} {}", status, t.status(), t.reference());
@@ -476,10 +555,7 @@ public class RailTransactions {
         }
         switch (status) {
             case SUCCEEDED -> {
-                if (result.amount() == null || result.amount() != t.amount()
-                        || result.currency() == null || !result.currency().equalsIgnoreCase(t.currency())
-                        || result.railReference() == null || result.railReference().isBlank()
-                        || (result.fee() != null && result.fee() < 0)) {
+                if (!validSuccessEvidence(t, result)) {
                     String mismatchReason = "Rail reported " + result.amount() + " " + result.currency();
                     db.sql("""
                             UPDATE rail_transaction SET status = 'mismatch', updated_at = now(), completed_at = now(),
@@ -574,17 +650,19 @@ public class RailTransactions {
     public record RecheckOutcome(String reference, String railReported, String status) {}
 
     /**
-     * Asks the rail again about a charge held for an amount mismatch. Only the rail's own answer settles it:
-     * the exact amount and currency succeed it (the checkout or top-up completes as normal), a failure fails it
-     * (the checkout reopens), and anything else, including the wrong amount again, leaves it held.
+     * Asks the rail again about a transaction held for an amount mismatch: a charge, payout or refund. Only the
+     * rail's own answer settles it: the exact amount and currency succeed it (the checkout, top-up or payout
+     * completes as normal), a failure fails it (the checkout reopens, the payout's money is released), and anything
+     * else, including the wrong amount again, leaves it held.
      */
     public RecheckOutcome recheckMismatch(String reference) {
         RailTx t = findByReference(reference)
                 .orElseThrow(() -> ApiException.notFound("Rail transaction not found"));
-        if (!"charge".equals(t.direction())) {
-            throw ApiException.conflict("not_a_charge", "Only customer charges are rechecked here");
+        if ("revenue_sweep".equals(t.purpose()) && !t.lateSuccessNeedsReview()) {
+            // Platform revenue sweeps settle a mismatch through their own maker-checker reconciliation.
+            throw ApiException.conflict("use_sweep_reconciliation", "Revenue sweeps are reconciled from the sweep screen");
         }
-        if (!"mismatch".equals(t.status())) {
+        if (!"mismatch".equals(t.status()) && !t.lateSuccessNeedsReview()) {
             throw ApiException.conflict("not_mismatched", "This transaction is " + t.status() + ", not held for a mismatch");
         }
         if (!rails.names().contains(t.rail())) {
@@ -592,8 +670,16 @@ public class RailTransactions {
         }
         Result result = safeQuery(rails.get(t.rail()), t); // outside the transaction: no lock held across HTTP
         String status = txRetry.execute(() -> {
-            String current = db.sql("SELECT status FROM rail_transaction WHERE id = :id FOR UPDATE")
-                    .param("id", t.id()).query(String.class).single();
+            RailTx currentTx = db.sql("SELECT * FROM rail_transaction WHERE id = :id FOR UPDATE")
+                    .param("id", t.id()).query(RailTransactions::map).single();
+            String current = currentTx.status();
+            if (currentTx.lateSuccessNeedsReview()) {
+                // Never reopen a failed record: its failure listeners already released or held funds.
+                // A contradictory failure/pending query does not establish that it is safe to retry.
+                if (result.status() == Status.SUCCEEDED) applyLocked(t.id(), result, "operator-recheck");
+                return find(t.id()).orElseThrow().lateSuccessNeedsReview()
+                        ? "late_success_review" : "late_success_confirmed";
+            }
             if (!"mismatch".equals(current)) return current;
             if (result.status() != Status.SUCCEEDED && result.status() != Status.FAILED) return current;
             // Reopen the record so the normal path checks the amount again and tells the owning module.
@@ -639,11 +725,17 @@ public class RailTransactions {
     private void postRailFee(RailTx t, long fee) {
         if (fee <= 0) return;
         String cur = currencyOf(t);
-        String feeAcct = "system:rail_fees:" + cur;
-        ledger.openSystem(feeAcct, "rail_fees", cur, true);
+        String feeAcct = ledger.openStripedSystem("system:rail_fees:" + cur, "rail_fees", cur, true, t.id());
         ledger.post(Ledger.Posting.of("rail-fee", t.reference(), "rail_fee", List.of(
                 Ledger.Leg.debit(feeAcct, fee),
                 Ledger.Leg.credit(clearingOf(t), fee))));
+    }
+
+    private static boolean validSuccessEvidence(RailTx t, Result result) {
+        return result.amount() != null && result.amount() == t.amount()
+                && result.currency() != null && result.currency().equalsIgnoreCase(t.currency())
+                && result.railReference() != null && !result.railReference().isBlank()
+                && (result.fee() == null || result.fee() >= 0);
     }
 
     /**
@@ -660,6 +752,21 @@ public class RailTransactions {
      * The rail transaction stays {@code failed}: listeners and reports treat it as terminal.
      */
     private void recordLateSuccess(RailTx t, Result result) {
+        if (!validSuccessEvidence(t, result)) {
+            int firstReview = db.sql("""
+                    UPDATE rail_transaction SET late_success_review_at = now(), updated_at = now()
+                    WHERE id = :id AND late_success_at IS NULL AND late_success_review_at IS NULL""")
+                    .param("id", t.id()).update();
+            if (firstReview != 0) {
+                ops.raise("late_rail_success_unverified", "high", "rail_tx:" + t.reference(), Map.of(
+                        "railTx", t.id().toString(), "purpose", t.purpose(), "expected", t.amount(),
+                        "reported", String.valueOf(result.amount()), "expectedCurrency", t.currency(),
+                        "reportedCurrency", String.valueOf(result.currency()),
+                        "providerReference", String.valueOf(result.railReference()), "fee", String.valueOf(result.fee()),
+                        "note", "Conflicting late success: no funds posted. Recheck the rail; do not retry."));
+            }
+            return;
+        }
         int first = db.sql("""
                 UPDATE rail_transaction SET late_success_at = now(), late_success_amount = :amt,
                        late_success_rail_reference = :pref, updated_at = now()
@@ -669,21 +776,10 @@ public class RailTransactions {
             log.info("Late success for {} was already recorded; ignoring replay", t.reference());
             return;
         }
-        boolean exact = result.amount() != null && result.amount() == t.amount()
-                && result.currency() != null && result.currency().equalsIgnoreCase(currencyOf(t));
-        if (exact && result.fee() != null && result.fee() > 0) {
+        if (result.fee() != null && result.fee() > 0) {
             postRailFee(t, result.fee());
         }
         if (t.direction().equals("charge")) {
-            if (!exact) {
-                ops.raise("late_charge_success_unapplied", "high", "rail_tx:" + t.reference(), Map.of(
-                        "railTx", t.id().toString(), "purpose", t.purpose(), "purposeId", String.valueOf(t.purposeId()),
-                        "expected", t.amount(), "reported", String.valueOf(result.amount()),
-                        "currency", String.valueOf(result.currency()),
-                        "note", "The rail reports collecting a different amount after the payment failed; nothing"
-                                + " was posted. Reconcile with the rail statement and refund the payer."));
-                return;
-            }
             String cur = currencyOf(t);
             String suspense = "system:suspense:" + cur;
             ledger.openSystem(suspense, "suspense", cur, true);
@@ -759,32 +855,52 @@ public class RailTransactions {
             return findByReference(callback.reference()).filter(t -> t.rail().equals(railName)
                     && TemporaryBankTransfers.isBankCharge(t.direction(), t.channel()));
         }
-        Optional<RailTx> match = Optional.empty();
-        if (callback.reference() != null) {
-            UUID asUuid = null;
+        String reference = callback.reference();
+        if (reference != null && !reference.isBlank()) {
+            Optional<RailTx> exact = findByReference(reference);
+            if (exact.isPresent()) {
+                // A supplied exact reference cannot be overridden by a provider reference or purpose id.
+                return exact.filter(t -> callbackMatches(t, railName, callback));
+            }
+            UUID purposeId = null;
             try {
-                asUuid = UUID.fromString(callback.reference());
+                purposeId = UUID.fromString(reference);
             } catch (IllegalArgumentException ignored) {}
-            if (asUuid != null) {
-                match = db.sql("""
-                        SELECT * FROM rail_transaction
-                        WHERE reference = :r OR purpose_id = :uuid
-                        ORDER BY created_at DESC LIMIT 1""")
-                        .param("r", callback.reference()).param("uuid", asUuid)
-                        .query(RailTransactions::map).optional();
-            } else {
-                match = findByReference(callback.reference());
+            if (purposeId != null) {
+                // A business purpose can have multiple payment attempts. Never guess the newest.
+                List<RailTx> candidates = db.sql("""
+                        SELECT * FROM rail_transaction WHERE purpose_id = :uuid AND rail = :rail
+                        LIMIT 2""")
+                        .param("uuid", purposeId).param("rail", railName)
+                        .query(RailTransactions::map).list();
+                if (candidates.size() != 1) return Optional.empty();
+                return Optional.of(candidates.getFirst()).filter(t -> callbackMatches(t, railName, callback));
             }
         }
-        if (match.isEmpty() && callback.railReference() != null) {
-            match = db.sql("""
-                    SELECT * FROM rail_transaction
-                    WHERE rail = :p AND rail_reference = :r
-                    ORDER BY created_at DESC LIMIT 1""")
+        if (callback.railReference() != null && !callback.railReference().isBlank()) {
+            List<RailTx> candidates = db.sql("""
+                    SELECT * FROM rail_transaction WHERE rail = :p AND rail_reference = :r LIMIT 2""")
                     .param("p", railName).param("r", callback.railReference())
-                    .query(RailTransactions::map).optional();
+                    .query(RailTransactions::map).list();
+            if (candidates.size() == 1) {
+                return Optional.of(candidates.getFirst()).filter(t -> callbackMatches(t, railName, callback));
+            }
         }
-        return match;
+        return Optional.empty();
+    }
+
+    private boolean callbackMatches(RailTx t, String railName, PaymentRail.Callback callback) {
+        if (!t.rail().equals(railName) || (callback.direction() != null && !callback.direction().isBlank()
+                && !t.direction().equals(callback.direction()))) return false;
+        // Some networks issue a new reference for a return, but it must not identify another transaction.
+        if (callback.railReference() != null && !callback.railReference().isBlank()) {
+            return !db.sql("""
+                    SELECT EXISTS (SELECT 1 FROM rail_transaction WHERE rail = :rail
+                        AND rail_reference = :ref AND id <> :id)""")
+                    .param("rail", railName).param("ref", callback.railReference()).param("id", t.id())
+                    .query(Boolean.class).single();
+        }
+        return true;
     }
 
     /** Verifies, deduplicates and applies a rail callback. */
@@ -807,23 +923,18 @@ public class RailTransactions {
         String payloadJson = bankCallback ? "{}" : json.writeValueAsString(json.readTree(body));
         String eventType = bankCallback ? "temporary_bank_account" : callback.eventType();
 
-        // Perform external HTTP status verification outside the database transaction when the callback
-        // is non-authoritative or carries no direct result, avoiding holding DB locks/connections across HTTP I/O.
+        // Resolve once, then bind any external query result to that immutable attempt id.
+        // Never resolve by business purpose again after HTTP: another attempt may have been created.
+        boolean alreadySeen = db.sql("""
+                SELECT EXISTS (SELECT 1 FROM rail_callback WHERE rail = :rail AND dedupe_key = :key)""")
+                .param("rail", railName).param("key", callback.dedupeKey()).query(Boolean.class).single();
+        if (alreadySeen) return new CallbackOutcome(true, "duplicate");
+        final Optional<RailTx> match = findMatchingCallbackTx(railName, callback);
         Result preQueriedResult = callback.result();
-        if (!rail.callbacksAreAuthoritative() || preQueriedResult == null) {
-            boolean alreadySeen = db.sql("""
-                    SELECT EXISTS (
-                        SELECT 1 FROM rail_callback WHERE rail = :rail AND dedupe_key = :key
-                    )""")
-                    .param("rail", railName).param("key", callback.dedupeKey())
-                    .query(Boolean.class).single();
-            if (alreadySeen) {
-                return new CallbackOutcome(true, "duplicate");
-            }
-            Optional<RailTx> preMatch = findMatchingCallbackTx(railName, callback);
-            if (preMatch.isPresent() && preMatch.get().rail().equals(railName)) {
-                preQueriedResult = safeQuery(rail, preMatch.get());
-            }
+        if (match.isPresent() && (!rail.callbacksAreAuthoritative() || preQueriedResult == null
+                || !match.get().reference().equals(callback.reference()))) {
+            // Aliases are only discovery hints, never authoritative evidence for a money movement.
+            preQueriedResult = safeQuery(rail, match.get());
         }
         final Result effectiveCallbackResult = preQueriedResult;
 
@@ -837,16 +948,15 @@ public class RailTransactions {
                     .param("payload", payloadJson).update() == 1;
             if (!fresh) return new CallbackOutcome(true, "duplicate");
 
-            Optional<RailTx> match = findMatchingCallbackTx(railName, callback);
             String outcome;
-            if (match.isEmpty() || !match.get().rail().equals(railName)) {
+            if (match.isEmpty() || !match.get().rail().equals(railName) || !contractMatches(rail,match.get())) {
                 ops.raise("callback_unknown_reference", "medium", "callback:" + railName + ":" + callback.dedupeKey(),
                         Map.of("reference", String.valueOf(callback.reference()), "event", String.valueOf(eventType)));
                 outcome = "unmatched";
             } else {
                 RailTx t = match.get();
                 Result result = effectiveCallbackResult != null ? effectiveCallbackResult
-                        : bankCallback ? Result.unknown("Waiting for bank confirmation") : safeQuery(rail, t);
+                        : Result.unknown("Waiting for rail confirmation");
                 outcome = applyLocked(t.id(), result, "callback");
             }
             db.sql("UPDATE rail_callback SET outcome = :o WHERE id = :id")
@@ -855,7 +965,11 @@ public class RailTransactions {
         });
     }
 
+    private static boolean contractMatches(PaymentRail rail,RailTx t) {
+        return java.util.Objects.equals(t.bankContract(),rail.bankContract());
+    }
     private Result safeQuery(PaymentRail rail, RailTx t) {
+        if (!contractMatches(rail,t)) return Result.unknown("Original bank protocol contract is not installed");
         try {
             return rail.query(t.direction(), t.reference(), t.railReference());
         } catch (RuntimeException e) {
@@ -959,11 +1073,14 @@ public class RailTransactions {
     }
 
     public List<RailTx> open() {
-        // Charges held for an amount mismatch are stuck until an operator rechecks them, so they are listed too.
+        // Anything held for an amount mismatch is stuck until an operator rechecks it, so it is listed too.
         return db.sql("""
                 SELECT * FROM rail_transaction
-                WHERE status IN ('created','pending','unknown') OR (status = 'mismatch' AND direction = 'charge')
-                ORDER BY created_at""")
+                WHERE status IN ('created','pending','unknown')
+                   OR (status = 'mismatch' AND purpose IS DISTINCT FROM 'revenue_sweep')
+                   OR (status = 'failed' AND late_success_review_at IS NOT NULL AND late_success_at IS NULL)
+                ORDER BY created_at
+                LIMIT 500""")
                 .query(RailTransactions::map).list();
     }
 }

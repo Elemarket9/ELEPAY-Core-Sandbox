@@ -9,6 +9,8 @@ import com.elepay.identity.KillSwitchService;
 import com.elepay.identity.NativeAuthService;
 import com.elepay.ledger.Ledger;
 import com.elepay.merchant.MerchantAccess;
+import com.elepay.rails.PaymentRail;
+import com.elepay.rails.RailTransactions;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -22,6 +24,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 class AuditFixesIT extends PostgresTestBase {
     @LocalServerPort int port;
     @Autowired Ledger ledger;
+    @Autowired RailTransactions rails;
     @Autowired JdbcClient db;
     @Autowired NativeAuthService nativeAuth;
     @Autowired PushService push;
@@ -42,7 +45,7 @@ class AuditFixesIT extends PostgresTestBase {
     }
 
     @Test
-    void topUpThatWouldBreachTierCapIsReturnedToThePayer() {
+    void settledTopUpRefundReturnedByTheRailRestoresOnlyTheRefundHold() {
         String sub = "cust-" + s;
         String token = api.token(sub);
         UUID customer = api.enroll(ops, sub, TestApi.uniquePhone(), "Esi Over");
@@ -78,6 +81,29 @@ class AuditFixesIT extends PostgresTestBase {
                 WHERE purpose = 'wallet_topup_refund' AND purpose_id = :id""")
                 .param("id", op).query(String.class).single()).isEqualTo("succeeded");
         assertThat(ledger.balance(Ledger.REFUNDS_IN_FLIGHT)).isEqualTo(inFlightBefore);
+        UUID refundId = db.sql("""
+                SELECT id FROM rail_transaction
+                WHERE purpose = 'wallet_topup_refund' AND purpose_id = :id""")
+                .param("id", op).query(UUID.class).single();
+        var refund = rails.find(refundId).orElseThrow();
+        String clearing = ledger.openStripedSystem(Ledger.clearing(refund.rail()), "clearing", Ledger.GHS, true, op);
+        long clearingBeforeReturn = ledger.balance(clearing);
+        UUID completion = ledger.findTransactionByIdempotency(
+                "wallet-topup-refund-completion", refundId.toString()).orElseThrow();
+
+        var returned = new PaymentRail.Result(PaymentRail.Status.RETURNED, refund.railReference(),
+                refund.amount(), refund.currency(), null, null, "Refund returned by network");
+        rails.apply(refundId, returned, "test");
+        rails.apply(refundId, returned, "test");
+
+        assertThat(rails.find(refundId).orElseThrow().status()).isEqualTo("returned");
+        assertThat(ledger.balance(Ledger.REFUNDS_IN_FLIGHT)).isEqualTo(inFlightBefore + refund.amount());
+        assertThat(ledger.balance(clearing)).isEqualTo(clearingBeforeReturn - refund.amount());
+        assertThat(ledger.balance(available)).isEqualTo(90_000);
+        assertThat(db.sql("SELECT status FROM wallet_operation WHERE id = :id").param("id", op)
+                .query(String.class).single()).isEqualTo("failed");
+        assertThat(db.sql("SELECT count(*) FROM journal_transaction WHERE reverses = :id").param("id", completion)
+                .query(Long.class).single()).isEqualTo(1L);
         assertThat(ledger.integrity().ok()).isTrue();
     }
 

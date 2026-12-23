@@ -364,11 +364,40 @@ public class ApiKeys {
         return "secret";
     }
 
-    private static void requirePayoutAllowlist(String normalizedType, List<String> ips) {
-        if ("payout".equals(normalizedType) && (ips == null || ips.isEmpty())) {
+    /**
+     * The widest block a payout key may be allowed from. An allowlist entry such as 0.0.0.0/0 would let a leaked
+     * payout key send money from anywhere (audit 2026-12-20, finding KEY-1). This is a security invariant.
+     */
+    static final int PAYOUT_MIN_IPV4_PREFIX = 24;
+    static final int PAYOUT_MIN_IPV6_PREFIX = 48;
+
+    static void requirePayoutAllowlist(String normalizedType, List<String> ips) {
+        if (!"payout".equals(normalizedType)) return;
+        if (ips == null || ips.isEmpty()) {
             throw com.elepay.common.ApiException.badRequest("ip_allowlist_required",
                     "Payout keys require at least one allowed IP or CIDR");
         }
+        for (String ip : ips) {
+            if (tooWideForPayout(ip)) {
+                int min = ip.indexOf(':') >= 0 ? PAYOUT_MIN_IPV6_PREFIX : PAYOUT_MIN_IPV4_PREFIX;
+                throw com.elepay.common.ApiException.badRequest("invalid_allowed_ip",
+                        "Payout key allowlist entries must be /" + min + " or narrower: " + ip);
+            }
+        }
+    }
+
+    static boolean tooWideForPayout(String ip) {
+        if (ip == null) return true;
+        int slash = ip.indexOf('/');
+        if (slash < 0) return false;
+        int prefix;
+        try {
+            prefix = Integer.parseInt(ip.substring(slash + 1).trim());
+        } catch (NumberFormatException e) {
+            return true;
+        }
+        int min = ip.indexOf(':') >= 0 ? PAYOUT_MIN_IPV6_PREFIX : PAYOUT_MIN_IPV4_PREFIX;
+        return prefix < min;
     }
 
     /** Returns true when {@code keyType} is a developer-portal rotatable key type (excludes paired device keys). */
@@ -637,8 +666,16 @@ public class ApiKeys {
     }
 
     public boolean isIpAllowed(ApiKeyAuthentication auth, String callerIp) {
-        List<String> allowedIps = auth.allowedIps();
-        if ("payout".equalsIgnoreCase(auth.keyType())) {
+        return ipAllowed(auth.keyType(), auth.allowedIps(), callerIp);
+    }
+
+    /**
+     * For a payout key, an entry wider than the creation rule allows (stored before that rule existed) matches
+     * nothing, so an old {@code 0.0.0.0/0} no longer lets the key pay out from anywhere (audit 2026-12-20, G3).
+     */
+    static boolean ipAllowed(String keyType, List<String> allowedIps, String callerIp) {
+        boolean payout = "payout".equalsIgnoreCase(keyType);
+        if (payout) {
             // payout_live_* keys require a registered server IP allowlist
             if (allowedIps == null || allowedIps.isEmpty()) {
                 return false;
@@ -649,6 +686,7 @@ public class ApiKeys {
         if (callerIp == null || callerIp.isBlank()) return false;
         for (String spec : allowedIps) {
             try {
+                if (payout && tooWideForPayout(spec)) continue;
                 if (CidrBlock.parse(spec).contains(callerIp.trim())) {
                     return true;
                 }

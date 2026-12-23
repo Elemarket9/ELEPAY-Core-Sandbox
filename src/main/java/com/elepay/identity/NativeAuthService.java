@@ -38,7 +38,7 @@ import org.springframework.transaction.annotation.Transactional;
  */
 @Service
 @org.springframework.core.annotation.Order(2)
-public class NativeAuthService implements com.elepay.common.VerifiedPhone {
+public class NativeAuthService implements com.elepay.common.VerifiedPhone, com.elepay.common.AccountHolderName {
     private static final Pattern EMAIL_PATTERN = Pattern.compile("^[^@\\s]+@[^@\\s]+\\.[^@\\s]{2,}$");
     private static final Pattern E164_PATTERN = Pattern.compile("^\\+[1-9]\\d{7,14}$");
     private static final int MAX_LOGIN_FAILURES = 5;
@@ -515,8 +515,12 @@ public class NativeAuthService implements com.elepay.common.VerifiedPhone {
                     UUID.randomUUID(), "reset_password", List.of("email", "sms"),
                     "***", "****", challengeTtlMinutes * 60, false, false);
         }
-        return createAndDispatchChallenge(account.id(), account.email(), account.phone(), "reset_password",
+        ChallengeResponse dispatched = createAndDispatchChallenge(account.id(), account.email(), account.phone(), "reset_password",
                 "ELEPAY Password Reset Codes", "password reset");
+        return new ChallengeResponse(
+                dispatched.challengeId(), dispatched.purpose(), dispatched.channels(),
+                "***", "****", dispatched.expiresInSeconds(),
+                dispatched.emailVerified(), dispatched.smsVerified());
     }
 
     @Transactional(noRollbackFor = ApiException.class)
@@ -565,6 +569,24 @@ public class NativeAuthService implements com.elepay.common.VerifiedPhone {
         }
     }
 
+    /** Signs a caller out: this token now, or every session of the account when asked. */
+    @Transactional
+    public void signOut(String jti, String userId, String subject, boolean everywhere) {
+        if (sessionService == null) return;
+        if (everywhere) {
+            sessionService.revokeAllForUser(userId, subject);
+        } else if (jti != null && !jti.isBlank()) {
+            sessionService.revokeToken(jti, Duration.ofSeconds(jwtTtlSeconds));
+        } else {
+            // A token without an id can only be ended with every other session of its account.
+            sessionService.revokeAllForUser(userId, subject);
+        }
+        if (audit != null) {
+            audit.record(subject, everywhere ? "auth.signed_out_everywhere" : "auth.signed_out",
+                    "auth_account:" + subject, Map.of());
+        }
+    }
+
     public static final java.util.Set<String> ALLOWED_ROLES = java.util.stream.Stream.concat(
             java.util.stream.Stream.of("user"), StaffRole.codes().stream())
             .collect(java.util.stream.Collectors.toUnmodifiableSet());
@@ -582,7 +604,16 @@ public class NativeAuthService implements com.elepay.common.VerifiedPhone {
 
     @Override
     public java.util.Optional<String> verifiedPhone(String subject, boolean walletPayment) {
-        return db.sql("SELECT phone FROM auth_account WHERE lower(email) = lower(:s) AND phone_verified_at IS NOT NULL")
+        return db.sql("SELECT phone FROM auth_account WHERE lower(email) = lower(:s) AND phone_verified_at IS NOT NULL AND status = 'active'")
+                .param("s", subject).query(String.class).optional();
+    }
+
+    /** Full name given at registration; no endpoint changes it afterwards. Only for active, verified accounts. */
+    @Override
+    public java.util.Optional<String> accountHolderName(String subject) {
+        return db.sql("""
+                SELECT full_name FROM auth_account WHERE lower(email) = lower(:s)
+                  AND status = 'active' AND phone_verified_at IS NOT NULL""")
                 .param("s", subject).query(String.class).optional();
     }
 

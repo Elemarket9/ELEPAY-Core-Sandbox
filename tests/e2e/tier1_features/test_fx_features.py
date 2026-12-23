@@ -8,6 +8,7 @@ Covers:
 - TC-T1-F-05: Track Remittance Status via Public Reference
 """
 import json
+import unittest
 from tests.e2e.framework.assertions import (
     assert_http_status,
     assert_minor_unit_integer,
@@ -15,6 +16,11 @@ from tests.e2e.framework.assertions import (
 )
 from tests.e2e.framework.fixtures import local_phone, unique_id, unique_phone, unique_uuid
 from tests.e2e.framework.runner import OpaqueTestCase
+
+_REMOVED_FX_REASON = (
+    "FX quote/transfer/inbound endpoints are not exposed by FxApi.java "
+    "(international payout routes removed per scripts/verify_fintech_scope.py)"
+)
 
 
 class TestFxFeatures(OpaqueTestCase):
@@ -77,15 +83,15 @@ class TestFxFeatures(OpaqueTestCase):
         )
 
     def test_tc_t1_f_01_query_active_cross_border_corridors(self):
-        """TC-T1-F-01: Retrieve supported cross-border corridors and verify active parameters."""
-        customer = self.enroll_customer("Corridor Explorer")
-        corridors = self.client.call("GET", "/v1/fx/corridors", token=customer["token"], expected_status=200)
+        """TC-T1-F-01: Retrieve supported cross-border corridors via ops endpoint and verify active parameters."""
+        corridors = self.client.call("GET", "/v1/ops/fx/corridors", token=self.ops_token, expected_status=200)
         self.assertIsInstance(corridors.body, list)
         self.assertGreaterEqual(len(corridors.body), 1)
 
         codes = [c.get("code") for c in corridors.body]
         self.assertIn(self.OUT_CORRIDOR, codes)
 
+    @unittest.skip(_REMOVED_FX_REASON)
     def test_tc_t1_f_02_guaranteed_fx_quote_with_locked_ttl(self):
         """TC-T1-F-02: Generate guaranteed rate quote and verify rate, fee, destination amount, and expiration."""
         customer = self.enroll_customer("FX Quoter")
@@ -102,6 +108,7 @@ class TestFxFeatures(OpaqueTestCase):
         assert_minor_unit_integer(quote.body.get("fee"))
         self.assertIsNotNone(quote.body.get("expiresAt"))
 
+    @unittest.skip(_REMOVED_FX_REASON)
     def test_tc_t1_f_03_execute_fx_remittance_transfer(self):
         """TC-T1-F-03: Execute outbound FX remittance transfer against active locked quote."""
         customer = self.enroll_customer("Remittance Sender")
@@ -130,6 +137,7 @@ class TestFxFeatures(OpaqueTestCase):
         self.assertEqual(transfer.body.get("status"), "pending")
         self.assertIsNotNone(transfer.body.get("reference"))
 
+    @unittest.skip(_REMOVED_FX_REASON)
     def test_tc_t1_f_04_inbound_cross_border_remittance_delivery(self):
         """TC-T1-F-04: Process inbound remittance callback signed by partner directly crediting wallet."""
         recipient = self.enroll_customer("Remittance Recipient")
@@ -164,6 +172,7 @@ class TestFxFeatures(OpaqueTestCase):
         avail_after = next(a["balance"] for a in wallet_after.body["accounts"] if a["bucket"] == "available")
         self.assertEqual(avail_after - avail_before, 152000)
 
+    @unittest.skip(_REMOVED_FX_REASON)
     def test_tc_t1_f_05_track_remittance_status_by_reference(self):
         """TC-T1-F-05: Query transfer details using its public reference identifier."""
         customer = self.enroll_customer("Tracker User")

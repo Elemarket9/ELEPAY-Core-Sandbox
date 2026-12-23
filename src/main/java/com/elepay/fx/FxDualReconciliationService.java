@@ -88,6 +88,17 @@ public class FxDualReconciliationService {
         } catch (DateTimeException e) {
             throw ApiException.badRequest("invalid_period", "Use YYYY, YYYY-MM or YYYY-MM-DD");
         }
+        if (sourceCurrency == null || sourceCurrency.isBlank()) {
+            throw ApiException.badRequest("unknown_currency", "Unsupported currency " + sourceCurrency);
+        }
+        if (destinationCurrency == null || destinationCurrency.isBlank()) {
+            throw ApiException.badRequest("unknown_currency", "Unsupported currency " + destinationCurrency);
+        }
+        currencyExponent(sourceCurrency);
+        currencyExponent(destinationCurrency);
+        if (sourceCurrency.equals(destinationCurrency)) {
+            throw ApiException.badRequest("invalid_currency_pair", "Source and destination currencies must differ");
+        }
         OffsetDateTime from = periodStart.atStartOfDay().atOffset(ZoneOffset.UTC);
         OffsetDateTime to = periodEnd.atStartOfDay().atOffset(ZoneOffset.UTC);
         String pair = sourceCurrency + "/" + destinationCurrency;

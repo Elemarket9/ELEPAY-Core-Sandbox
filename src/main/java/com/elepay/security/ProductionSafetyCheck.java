@@ -344,8 +344,10 @@ public class ProductionSafetyCheck {
         if (!has(env, "spring.security.oauth2.resourceserver.jwt.audiences")) {
             p.add("spring.security.oauth2.resourceserver.jwt.audiences (ELEPAY_OIDC_AUDIENCE) is required");
         }
-        if ("framework".equalsIgnoreCase(env.getProperty("server.forward-headers-strategy", ""))) {
-            p.add("server.forward-headers-strategy must be native: framework trusts spoofed X-Forwarded-* headers");
+        String forwardStrategy = env.getProperty("server.forward-headers-strategy", "").trim();
+        if ("framework".equalsIgnoreCase(forwardStrategy) || "none".equalsIgnoreCase(forwardStrategy)) {
+            p.add("server.forward-headers-strategy must be native: '" + forwardStrategy
+                    + "' breaks trusted-proxy client IP handling");
         }
         if (!env.getProperty("elepay.rate-limits.enabled", Boolean.class, true)) {
             p.add("elepay.rate-limits.enabled must be true");
@@ -378,6 +380,14 @@ public class ProductionSafetyCheck {
         String ussd = env.getProperty("elepay.ussd.generic.secret", "");
         if (!ussd.isBlank() && (ussd.length() < 32 || KNOWN_SECRETS.contains(ussd))) {
             p.add("elepay.ussd.generic.secret must be at least 32 random characters");
+        }
+        String merchantBillsSecret = env.getProperty("elepay.ussd.merchant-bills.secret", "");
+        boolean merchantBillsEnabled = env.getProperty("elepay.ussd.merchant-bills.enabled", Boolean.class, false);
+        if (merchantBillsEnabled && merchantBillsSecret.isBlank()) {
+            p.add("elepay.ussd.merchant-bills.secret is required when elepay.ussd.merchant-bills.enabled=true");
+        } else if (!merchantBillsSecret.isBlank()
+                && (merchantBillsSecret.length() < 32 || KNOWN_SECRETS.contains(merchantBillsSecret))) {
+            p.add("elepay.ussd.merchant-bills.secret must be at least 32 random characters and not a published value");
         }
         String mac = env.getProperty("elepay.integrity.mac-key", "");
         if (KNOWN_SECRETS.contains(mac) || !base64AtLeast(mac, 32)) {
@@ -485,16 +495,98 @@ public class ProductionSafetyCheck {
         for (String secretProp : List.of(
                 "elepay.security.signing-secret",
                 "elepay.auth.jwt-signing-secret",
+                "elepay.auth.native-token.signing-key",
                 "elepay.vault.master-key",
                 "elepay.integrity.mac-key",
                 "elepay.integrity.ed25519-private-key",
                 "elepay.integrity.mldsa65-private-key",
-                "elepay.ussd.generic.secret"
+                "elepay.ussd.generic.secret",
+                "elepay.ussd.merchant-bills.secret"
         )) {
             String val = env.getProperty(secretProp, "");
             if (KmsSecretProvider.isDiskFileSecret(val)) {
                 p.add(secretProp + " must be provided via KMS/HSM, never a disk secret file path (" + val + ")");
             }
+        }
+        p.addAll(postQuantumAndCryptoProblems(env));
+        return p;
+    }
+
+    private static final Pattern CHECKPOINT_KEY_PIN = Pattern.compile("^[0-9a-fA-F]{16}$|^[0-9a-fA-F]{64}$");
+
+    /**
+     * Prevents silent post-quantum downgrades and malformed trust pins in production.
+     */
+    static List<String> postQuantumAndCryptoProblems(Environment env) {
+        List<String> p = new ArrayList<>();
+        Set<String> denied = new java.util.LinkedHashSet<>();
+        String deniedRaw = env.getProperty("elepay.crypto.denied-suites", "");
+        if (deniedRaw != null && !deniedRaw.isBlank()) {
+            for (String entry : deniedRaw.split(",")) {
+                String id = entry.trim();
+                if (id.isEmpty()) continue;
+                boolean known = java.util.Arrays.stream(com.elepay.security.pqc.SignatureSuite.values())
+                        .anyMatch(s -> s.id().equals(id))
+                        || java.util.Arrays.stream(com.elepay.security.pqc.KemSuite.values())
+                        .anyMatch(s -> s.id().equals(id));
+                if (!known) {
+                    p.add("elepay.crypto.denied-suites names an unknown suite: " + id);
+                } else {
+                    denied.add(id);
+                }
+            }
+        }
+
+        String sigRaw = env.getProperty("elepay.crypto.signature-suite",
+                com.elepay.security.pqc.CryptoSuites.DEFAULT_SIGNATURE_SUITE).trim();
+        String sigId = sigRaw.isEmpty() ? com.elepay.security.pqc.CryptoSuites.DEFAULT_SIGNATURE_SUITE : sigRaw;
+        try {
+            var sigSuite = com.elepay.security.pqc.SignatureSuite.fromId(sigId);
+            if (!sigSuite.usesMlDsa()) {
+                p.add("elepay.crypto.signature-suite must include ML-DSA post-quantum protection in production, got " + sigId);
+            }
+            if (denied.contains(sigSuite.id())) {
+                p.add("elepay.crypto.signature-suite " + sigSuite.id() + " is listed in elepay.crypto.denied-suites");
+            }
+        } catch (IllegalArgumentException e) {
+            p.add("elepay.crypto.signature-suite names an unknown suite: " + sigId);
+        }
+
+        String kemRaw = env.getProperty("elepay.crypto.kem-suite",
+                com.elepay.security.pqc.CryptoSuites.DEFAULT_KEM_SUITE).trim();
+        String kemId = kemRaw.isEmpty() ? com.elepay.security.pqc.CryptoSuites.DEFAULT_KEM_SUITE : kemRaw;
+        try {
+            var kemSuite = com.elepay.security.pqc.KemSuite.fromId(kemId);
+            if (!kemSuite.usesMlKem()) {
+                p.add("elepay.crypto.kem-suite must include ML-KEM post-quantum protection in production, got " + kemId);
+            }
+            if (denied.contains(kemSuite.id())) {
+                p.add("elepay.crypto.kem-suite " + kemSuite.id() + " is listed in elepay.crypto.denied-suites");
+            }
+        } catch (IllegalArgumentException e) {
+            p.add("elepay.crypto.kem-suite names an unknown suite: " + kemId);
+        }
+
+        String pinsRaw = env.getProperty("elepay.integrity.trusted-checkpoint-keys", "");
+        if (pinsRaw != null && !pinsRaw.isBlank()) {
+            for (String entry : pinsRaw.split(",")) {
+                String pin = entry.trim();
+                if (pin.isEmpty()) continue;
+                if (!CHECKPOINT_KEY_PIN.matcher(pin).matches()) {
+                    p.add("elepay.integrity.trusted-checkpoint-keys contains a malformed pin '" + pin
+                            + "' (expected 16-hex key id or 64-hex SHA-256 fingerprint)");
+                }
+            }
+        }
+
+        String windowRaw = env.getProperty("elepay.callbacks.window-seconds", "300").trim();
+        try {
+            long window = Long.parseLong(windowRaw);
+            if (window < 30 || window > 600) {
+                p.add("elepay.callbacks.window-seconds must be between 30 and 600 seconds in production, got " + window);
+            }
+        } catch (NumberFormatException e) {
+            p.add("elepay.callbacks.window-seconds must be a whole number of seconds between 30 and 600");
         }
         return p;
     }

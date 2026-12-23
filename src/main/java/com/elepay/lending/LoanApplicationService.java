@@ -3,6 +3,7 @@ package com.elepay.lending;
 import com.elepay.identity.Actor;
 import java.math.BigInteger;
 import java.time.OffsetDateTime;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -226,6 +227,28 @@ public class LoanApplicationService {
                 .params(actor.subject(), evidenceReference, id).update();
         if (changed != 1) throw new IllegalStateException("Application cannot be approved");
         return getApplication(id).orElseThrow();
+    }
+
+    @Transactional
+    public LoanApplication decline(UUID id, String reason) {
+        Actor actor = Actor.current(); actor.require(com.elepay.identity.Duty.RISK);
+        if (reason == null || reason.isBlank() || reason.length() > 500) throw new IllegalArgumentException("Give a reason of up to 500 characters");
+        int changed = db.sql("""
+                UPDATE loan_application SET status = 'REJECTED', declined_by = ?, decision_reason = ?, decided_at = now()
+                WHERE id = ? AND status IN ('REVIEW_REQUIRED', 'APPROVED')
+                  AND NOT EXISTS (SELECT 1 FROM loan_contract c WHERE c.application_id = loan_application.id)""")
+                .params(actor.subject(), reason.strip(), id).update();
+        if (changed != 1) throw new IllegalStateException("Application cannot be declined");
+        return getApplication(id).orElseThrow();
+    }
+
+    public List<LoanApplication> listApplications(UUID applicantId, String status) {
+        StringBuilder where = new StringBuilder(" WHERE 1=1");
+        var params = new java.util.HashMap<String, Object>();
+        if (applicantId != null) { where.append(" AND applicant_id = :applicant"); params.put("applicant", applicantId); }
+        if (status != null) { where.append(" AND status = :status"); params.put("status", status); }
+        return db.sql("SELECT id FROM loan_application" + where + " ORDER BY submitted_at DESC LIMIT 200")
+                .params(params).query(UUID.class).list().stream().map(i -> getApplication(i).orElseThrow()).toList();
     }
 
     public Optional<LoanApplication> getApplication(UUID id) {

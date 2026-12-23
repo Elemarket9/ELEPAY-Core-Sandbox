@@ -47,7 +47,12 @@ class EscrowReleaseApprovalHandler implements ApprovedActionHandler {
         String actor = (proposal.reviewedBy() != null && !proposal.reviewedBy().isBlank())
                 ? proposal.reviewedBy()
                 : proposal.proposedBy();
-        checkouts.releaseReserve(merchantId, reference, line, amount, reason, actor, "proposal:" + proposal.id());
+        // A request held for approval carries the caller's Idempotency-Key. Releasing under that key means a retried
+        // request that created a second proposal replays the first release instead of releasing the reserve twice.
+        Object rawKey = payload.get("idempotencyKey");
+        String key = rawKey == null || String.valueOf(rawKey).isBlank() || "null".equalsIgnoreCase(String.valueOf(rawKey).trim())
+                ? "proposal:" + proposal.id() : String.valueOf(rawKey);
+        checkouts.releaseReserve(merchantId, reference, line, amount, reason, actor, key);
     }
 
     private static int requireNonNegativeInt(Object value, String field) {

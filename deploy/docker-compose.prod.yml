@@ -25,8 +25,27 @@
 # The app connects with sslmode=verify-full and refuses to boot otherwise (ZeroTrustTransportCheck).
 services:
   postgres:
-    image: postgres:18
+    # PostgreSQL 18 with pgBackRest (deploy/postgres/Dockerfile): WAL is archived off-site continuously, so the
+    # ledger can be restored to any second. See docs/runbooks/backup-and-restore.md.
+    build: ./postgres
+    image: ${ELEPAY_POSTGRES_IMAGE:-elepay-postgres:latest}
+    # A minimal init as process 1, so PostgreSQL never adopts and misreads a stray child process.
+    init: true
     environment:
+      # Off-site, client-side AES-256 encrypted backup repository (S3-compatible object storage in another
+      # region or provider than this host). Keep ELEPAY_BACKUP_CIPHER_PASS outside this host too: without it the
+      # backups cannot be read, by anyone. The S3 settings are checked when the container starts (s3 is the default
+      # repository type; posix is only for drills and CI).
+      ELEPAY_BACKUP_REPO_TYPE: ${ELEPAY_BACKUP_REPO_TYPE:-s3}
+      ELEPAY_BACKUP_CIPHER_PASS: ${ELEPAY_BACKUP_CIPHER_PASS:?set me (32+ random characters)}
+      ELEPAY_BACKUP_S3_BUCKET: ${ELEPAY_BACKUP_S3_BUCKET:-}
+      ELEPAY_BACKUP_S3_ENDPOINT: ${ELEPAY_BACKUP_S3_ENDPOINT:-}
+      ELEPAY_BACKUP_S3_REGION: ${ELEPAY_BACKUP_S3_REGION:-}
+      ELEPAY_BACKUP_S3_KEY: ${ELEPAY_BACKUP_S3_KEY:-}
+      ELEPAY_BACKUP_S3_KEY_SECRET: ${ELEPAY_BACKUP_S3_KEY_SECRET:-}
+      ELEPAY_BACKUP_S3_PATH: ${ELEPAY_BACKUP_S3_PATH:-/elepay}
+      ELEPAY_BACKUP_RETENTION_FULL: ${ELEPAY_BACKUP_RETENTION_FULL:-4}
+      ELEPAY_BACKUP_RETENTION_DIFF: ${ELEPAY_BACKUP_RETENTION_DIFF:-7}
       POSTGRES_DB: ${ELEPAY_DB_NAME:?set me}
       # Bootstrap superuser: separate from the application role (finding 6.1). No service connects as it.
       POSTGRES_USER: ${ELEPAY_DB_SUPERUSER:-postgres}
@@ -50,12 +69,24 @@ services:
       - ssl_min_protocol_version=TLSv1.3
       - -c
       - hba_file=/etc/elepay/pg_hba.conf
+      # Continuous WAL archiving to the backup repository; archive_timeout caps data loss at about a minute
+      # even when the platform is quiet.
+      - -c
+      - wal_level=replica
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=pgbackrest --stanza=elepay archive-push %p
+      - -c
+      - archive_timeout=60
     volumes:
       - pgdata:/var/lib/postgresql
       # Runs once on an empty data volume; for an existing volume follow deploy/postgres/README.md.
       - ./postgres/init:/docker-entrypoint-initdb.d:ro
       - ./postgres/pg_hba.conf:/etc/elepay/pg_hba.conf:ro
       - ${ELEPAY_TLS_DIR:?set me}:/etc/elepay/tls:ro
+      # Local queue for WAL waiting to be pushed off-site (survives a short storage outage).
+      - pgbackrest_spool:/var/lib/pgbackrest
     healthcheck:
       # The image starts a socket-only PostgreSQL during initdb. Flyway needs
       # the final TCP listener, which only starts after the init scripts finish.
@@ -68,6 +99,9 @@ services:
       - "5432"
     networks:
       - internal_backend
+      # Egress for off-site backups only; restrict it to the backup endpoint with BACKUP_EGRESS_CIDRS in
+      # deploy/firewall/docker-user-iptables.sh.
+      - backup_egress
     restart: unless-stopped
 
   redis:
@@ -98,7 +132,7 @@ services:
       - redisdata:/data
       - ${ELEPAY_TLS_DIR:?set me}:/etc/elepay/tls:ro
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli --tls --cacert /etc/elepay/tls/ca.crt --cert /etc/elepay/tls/app/client.crt --key /etc/elepay/tls/app/client.key -a $${REDIS_PASSWORD} ping | grep -q PONG"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDIS_PASSWORD}\" redis-cli --no-auth-warning --tls --cacert /etc/elepay/tls/ca.crt --cert /etc/elepay/tls/app/client.crt --key /etc/elepay/tls/app/client.key ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -126,7 +160,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      ELEPAY_DB_URL: jdbc:postgresql://postgres:5432/${ELEPAY_DB_NAME:?set me}?sslmode=verify-full&gssEncMode=disable&sslrootcert=/etc/elepay/tls/ca.crt
+      ELEPAY_DB_URL: ${ELEPAY_DB_URL:-jdbc:postgresql://postgres:5432/${ELEPAY_DB_NAME:?set me}?sslmode=verify-full&gssEncMode=disable&sslrootcert=/etc/elepay/tls/ca.crt}
       ELEPAY_DB_SSL_MODE: verify-full
       ELEPAY_DB_SSL_ROOT_CERT: /etc/elepay/tls/ca.crt
       ELEPAY_FLYWAY_USER: elepay_migrator
@@ -201,9 +235,27 @@ services:
       # Native sign-in tokens (FIX 8): ES256 PKCS#8 private key, base64 DER. Rotation: move the old key to
       # ELEPAY_AUTH_TOKEN_PREVIOUS_KEY for one token lifetime. Legacy HS256 tokens stay rejected unless
       # ELEPAY_AUTH_HS256_ACCEPT_UNTIL names an instant at most 7 days ahead.
+      ELEPAY_AUTH_TOKEN_ALGORITHM: ${ELEPAY_AUTH_TOKEN_ALGORITHM:-ES256}
+      ELEPAY_AUTH_TOKEN_KEY_ID: ${ELEPAY_AUTH_TOKEN_KEY_ID:-}
       ELEPAY_AUTH_TOKEN_SIGNING_KEY: ${ELEPAY_AUTH_TOKEN_SIGNING_KEY:?set me}
+      ELEPAY_AUTH_TOKEN_PREVIOUS_ALGORITHM: ${ELEPAY_AUTH_TOKEN_PREVIOUS_ALGORITHM:-}
+      ELEPAY_AUTH_TOKEN_PREVIOUS_KEY_ID: ${ELEPAY_AUTH_TOKEN_PREVIOUS_KEY_ID:-}
       ELEPAY_AUTH_TOKEN_PREVIOUS_KEY: ${ELEPAY_AUTH_TOKEN_PREVIOUS_KEY:-}
       ELEPAY_AUTH_HS256_ACCEPT_UNTIL: ${ELEPAY_AUTH_HS256_ACCEPT_UNTIL:-off}
+      # Post-quantum crypto agility (com.elepay.security.pqc; ProductionSafetyCheck/ZeroTrustTransportCheck enforce PQ in prod).
+      ELEPAY_CRYPTO_SIGNATURE_SUITE: ${ELEPAY_CRYPTO_SIGNATURE_SUITE:-HYBRID_MLDSA65_ED25519}
+      ELEPAY_CRYPTO_KEM_SUITE: ${ELEPAY_CRYPTO_KEM_SUITE:-HYBRID_X25519_MLKEM768}
+      ELEPAY_CRYPTO_TLS_PROVIDER: ${ELEPAY_CRYPTO_TLS_PROVIDER:-hybrid-pq}
+      ELEPAY_CRYPTO_TLS_NAMED_GROUPS: ${ELEPAY_CRYPTO_TLS_NAMED_GROUPS:-X25519MLKEM768,X25519}
+      ELEPAY_CRYPTO_DENIED_SUITES: ${ELEPAY_CRYPTO_DENIED_SUITES:-}
+      ELEPAY_CALLBACKS_WINDOW_SECONDS: ${ELEPAY_CALLBACKS_WINDOW_SECONDS:-300}
+      # USSD gateways (opt-in; stay off in NON_CUSTODIAL deployments until custodial USSD is contracted).
+      ELEPAY_USSD_ENABLED: ${ELEPAY_USSD_ENABLED:-false}
+      ELEPAY_USSD_GENERIC_SECRET: ${ELEPAY_USSD_GENERIC_SECRET:-}
+      ELEPAY_USSD_MERCHANT_BILLS_ENABLED: ${ELEPAY_USSD_MERCHANT_BILLS_ENABLED:-false}
+      ELEPAY_USSD_MERCHANT_SHORT_CODE: ${ELEPAY_USSD_MERCHANT_SHORT_CODE:-}
+      ELEPAY_USSD_MERCHANT_GATEWAY_SECRET: ${ELEPAY_USSD_MERCHANT_GATEWAY_SECRET:-}
+      ELEPAY_USSD_MERCHANT_DIRECT_DIAL_VERIFIED: ${ELEPAY_USSD_MERCHANT_DIRECT_DIAL_VERIFIED:-false}
       ELEPAY_SIGNING_SECRET: ${ELEPAY_SIGNING_SECRET:-}
       # Required when ELEPAY_MERCHANTTOOLS_ENABLED=true and custodial; optional for non-custodial POS or payments-core boot.
       ELEPAY_POS_DUKPT_BDK: ${ELEPAY_POS_DUKPT_BDK:-}
@@ -253,9 +305,8 @@ services:
       # Scoped partner egress allowlist (defaults to the application-prod.properties allowlist so unset
       # host env vars never wipe it to "" and block ProductionSafetyCheck).
       ELEPAY_PARTNER_EGRESS_HOSTS: ${ELEPAY_PARTNER_EGRESS_HOSTS:-}
-      # Read-write split toggle: unify ELEPAY_DB_READ_WRITE_SPLIT_ENABLED (application-prod.properties)
-      # and ELEPAY_READ_WRITE_SPLIT_ENABLED (application.properties) so either env var works consistently.
-      ELEPAY_DB_READ_WRITE_SPLIT_ENABLED: ${ELEPAY_DB_READ_WRITE_SPLIT_ENABLED:-${ELEPAY_READ_WRITE_SPLIT_ENABLED:-false}}
+      # Read-write split toggle: application.properties reads ELEPAY_READ_WRITE_SPLIT_ENABLED and
+      # application-prod.properties falls back to it, so emit only that variable (accepting either on the host).
       ELEPAY_READ_WRITE_SPLIT_ENABLED: ${ELEPAY_DB_READ_WRITE_SPLIT_ENABLED:-${ELEPAY_READ_WRITE_SPLIT_ENABLED:-false}}
       # Optional mobile TLS pins (empty = no-op). Format documented in application.properties.
       ELEPAY_MOBILE_CERT_PINS: ${ELEPAY_MOBILE_CERT_PINS:-}
@@ -279,6 +330,11 @@ services:
     restart: unless-stopped
 
 networks:
+  backup_egress:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${ELEPAY_BACKUP_SUBNET:-172.30.241.0/24}
   internal_backend:
     # No external/internet routing; isolates Postgres, Redis, and internal-only management traffic.
     internal: true
@@ -293,4 +349,5 @@ networks:
 
 volumes:
   pgdata:
+  pgbackrest_spool:
   redisdata:

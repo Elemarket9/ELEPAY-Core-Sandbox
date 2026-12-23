@@ -391,8 +391,10 @@ public class CardAcquiringRail implements PaymentRail {
             String railReference = root.path("railReference").asString("");
             String eventType = root.path("eventType").asString("card.callback");
             String direction = root.path("direction").asString("charge");
-            String dedupeKey = root.path("eventId").asString(reference + ":" + eventType);
             Result res = interpretAcquirerNode(root, null, null);
+            // Without an event id, a later callback for the same payment and event type (pending, then captured)
+            // must not be dropped as a repeat of the first, so the outcome is part of the key (audit 2026-12-20, P5).
+            String dedupeKey = root.path("eventId").asString(reference + ":" + eventType + ":" + res.status());
             return new Callback(dedupeKey, eventType, direction, reference, railReference, res);
         } catch (Exception e) {
             throw new InvalidCallbackException("Malformed card acquirer callback payload");
@@ -444,7 +446,8 @@ public class CardAcquiringRail implements PaymentRail {
                 String cur = root.path("currency").asString(expectedCurrency != null ? expectedCurrency : "");
                 Long fee = root.has("fee") && !root.path("fee").isNull() ? root.path("fee").asLong(0L) : 0L;
                 if (amt <= 0 || cur.isBlank() || railRef.isBlank()
-                        || (expectedAmount != null && amt != expectedAmount)) {
+                        || (expectedAmount != null && amt != expectedAmount)
+                        || (expectedCurrency != null && !expectedCurrency.isBlank() && !cur.equalsIgnoreCase(expectedCurrency))) {
                     yield Result.unknown("Card acquirer success lacks authoritative amount/currency/reference evidence");
                 }
                 yield new Result(Status.SUCCEEDED, railRef, amt, cur, fee, null, message);

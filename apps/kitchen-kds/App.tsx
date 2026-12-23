@@ -4,7 +4,7 @@ import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as SecureStore from "expo-secure-store";
 import { StatusBar } from "expo-status-bar";
-import { colors, defaultServerUrl, DeviceCredential, ElepayClient } from "@elepay/mobile-core";
+import { colors, defaultServerUrl, DeviceCredential, ElepayClient, serverUrlProblem } from "@elepay/mobile-core";
 import { PairDeviceScreen } from "./src/screens/PairDeviceScreen";
 import { KdsSetup, StationSelectScreen } from "./src/screens/StationSelectScreen";
 import { KitchenBoardScreen } from "./src/screens/KitchenBoardScreen";
@@ -27,6 +27,12 @@ export default function App() {
       AsyncStorage.getItem(KEY_SETUP),
     ])
       .then(([savedUrl, savedDevice, savedSetup]) => {
+        if (savedUrl && serverUrlProblem(savedUrl, __DEV__) !== null) {
+          void SecureStore.deleteItemAsync(KEY_URL).catch(() => {});
+          void SecureStore.deleteItemAsync(KEY_DEVICE).catch(() => {});
+          void AsyncStorage.removeItem(KEY_SETUP).catch(() => {});
+          return;
+        }
         if (savedUrl) setBaseUrl(savedUrl);
         if (savedDevice) {
           const parsedDevice = JSON.parse(savedDevice) as DeviceCredential;

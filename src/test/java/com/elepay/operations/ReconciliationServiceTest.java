@@ -175,6 +175,102 @@ class ReconciliationServiceTest extends PostgresTestBase {
         assertThat(updatedStatus).isEqualTo("MATCHED");
     }
 
+    private UUID uploadFuzzyProposal(String ref, int lineCount) {
+        var lines = new java.util.ArrayList<Map<String, Object>>();
+        lines.add(Map.of("externalReference", ref.substring(0, ref.length() - 5),
+                "amountPesewas", 5000, "currency", "GHS", "feePesewas", 0));
+        for (int i = 1; i < lineCount; i++) {
+            lines.add(Map.of("externalReference", "unrelated-" + ref + "-" + i,
+                    "amountPesewas", 1000, "currency", "GHS", "feePesewas", 0));
+        }
+        var result = api.call("POST", "/v1/ops/reconciliation/statements", makerToken, null, Map.of(
+                "rail", "mtn", "filename", UUID.randomUUID() + ".csv", "lines", lines));
+        assertThat(result.status()).as("%s", result.body()).isEqualTo(200);
+        assertThat(result.body().get("matchedFuzzy").asInt()).isEqualTo(1);
+        return db.sql("""
+                SELECT rm.id FROM reconciliation_match rm JOIN statement_line sl ON sl.id = rm.statement_line_id
+                WHERE sl.upload_id = :uid AND rm.internal_reference = :ref""")
+                .param("uid", UUID.fromString(result.body().get("uploadId").asString())).param("ref", ref)
+                .query(UUID.class).single();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 101})
+    void checkerCannotApproveFuzzyProposalUntilRailHasFinalSuccess(int lineCount) {
+        String ref = seedExactRailMatch();
+        db.sql("UPDATE rail_transaction SET status = 'pending' WHERE reference = :ref").param("ref", ref).update();
+        UUID match = uploadFuzzyProposal(ref, lineCount);
+        String path = "/v1/ops/reconciliation/matches/" + match + "/approve";
+        var premature = api.call("POST", path, checkerToken, null, null);
+        assertThat(premature.status()).as("%s", premature.body()).isEqualTo(409);
+        assertThat(premature.body().get("code").asString()).isEqualTo("rail_not_confirmed");
+        assertThat(db.sql("SELECT match_type FROM reconciliation_match WHERE id = :id")
+                .param("id", match).query(String.class).single()).isEqualTo("PROPOSED_MATCH");
+
+        db.sql("UPDATE rail_transaction SET status = 'succeeded' WHERE reference = :ref").param("ref", ref).update();
+        assertThat(api.call("POST", path, checkerToken, null, null).status()).isEqualTo(200);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 101})
+    void exactMatchPreventsApprovalOfEarlierFuzzyProposal(int lineCount) {
+        String ref = seedExactRailMatch();
+        UUID match = uploadFuzzyProposal(ref, lineCount);
+        var exact = api.call("POST", "/v1/ops/reconciliation/statements", opsToken, null, Map.of(
+                "rail", "mtn", "filename", ref + ".csv",
+                "lines", List.of(Map.of("externalReference", ref, "amountPesewas", 5000, "currency", "GHS", "feePesewas", 0))));
+        assertThat(exact.status()).as("%s", exact.body()).isEqualTo(200);
+        assertThat(exact.body().get("matchedExact").asInt()).isEqualTo(1);
+
+        var duplicate = api.call("POST", "/v1/ops/reconciliation/matches/" + match + "/approve", checkerToken, null, null);
+        assertThat(duplicate.status()).as("%s", duplicate.body()).isEqualTo(409);
+        assertThat(duplicate.body().get("code").asString()).isEqualTo("duplicate_statement_match");
+        assertThat(db.sql("""
+                SELECT count(*) FROM reconciliation_match WHERE internal_reference = :ref
+                AND match_type IN ('EXACT_4WAY', 'FUZZY_APPROVED')""")
+                .param("ref", ref).query(Long.class).single()).isEqualTo(1);
+    }
+
+    @Test
+    void concurrentDifferentStatementsCanOnlyReconcileTheSamePaymentOnce() throws Exception {
+        String ref = seedExactRailMatch();
+        var start = new java.util.concurrent.CountDownLatch(1);
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            java.util.concurrent.Callable<TestApi.Response> small = () -> {
+                start.await();
+                return api.call("POST", "/v1/ops/reconciliation/statements", makerToken, null, Map.of(
+                        "rail", "mtn", "filename", ref + "-small.csv", "lines",
+                        List.of(Map.of("externalReference", ref, "amountPesewas", 5000, "currency", "GHS", "feePesewas", 0))));
+            };
+            java.util.concurrent.Callable<TestApi.Response> bulk = () -> {
+                var lines = new java.util.ArrayList<Map<String, Object>>();
+                lines.add(Map.of("externalReference", ref + "-external",
+                        "amountPesewas", 5000, "currency", "GHS", "feePesewas", 1));
+                for (int i = 0; i < 100; i++) {
+                    lines.add(Map.of("externalReference", "unrelated-" + ref + "-" + i,
+                            "amountPesewas", 1000, "currency", "GHS", "feePesewas", 0));
+                }
+                start.await();
+                return api.call("POST", "/v1/ops/reconciliation/statements", checkerToken, null,
+                        Map.of("rail", "mtn", "filename", ref + "-bulk.csv", "lines", lines));
+            };
+            var a = pool.submit(small);
+            var b = pool.submit(bulk);
+            start.countDown();
+            var first = a.get(30, java.util.concurrent.TimeUnit.SECONDS);
+            var second = b.get(30, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(first.status()).as("%s", first.body()).isEqualTo(200);
+            assertThat(second.status()).as("%s", second.body()).isEqualTo(200);
+            assertThat(first.body().get("matchedExact").asInt() + second.body().get("matchedExact").asInt()).isEqualTo(1);
+            assertThat(first.body().get("matchedFuzzy").asInt() + second.body().get("matchedFuzzy").asInt()).isZero();
+        }
+        assertThat(db.sql("""
+                SELECT count(*) FROM reconciliation_match WHERE internal_reference = :ref
+                AND match_type IN ('EXACT_4WAY', 'FUZZY_APPROVED')""")
+                .param("ref", ref).query(Long.class).single()).isEqualTo(1);
+        assertThat(ledger.integrity().ok()).isTrue();
+    }
+
     @Test
     @DisplayName("Algorithm 053: Partner fee verification detects both overcharges and undercharges with banker's rounding")
     void testPartnerFeeVerificationOverchargeAndUndercharge() {

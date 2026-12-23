@@ -90,7 +90,9 @@ public final class MasterKeyRing {
         /** API-key signing secrets, webhook secrets, DUKPT IPEKs, tap-tag keys ({@link KmsSecretProvider}). */
         KEK_SECRETS("kek-secrets"),
         /** Key check values stored so a key id can never silently change its material. */
-        KEY_CHECK("key-check");
+        KEY_CHECK("key-check"),
+        /** Merchant know-your-business documents (certificates, IDs) in {@code merchant_kyb_document}. */
+        KYB_DOCUMENT("kyb-document");
 
         private final String label;
 

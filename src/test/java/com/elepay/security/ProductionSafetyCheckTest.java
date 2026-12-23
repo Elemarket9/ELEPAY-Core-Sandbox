@@ -207,4 +207,67 @@ class ProductionSafetyCheckTest {
         assertThat(ProductionSafetyCheck.problems(safe().withProperty("elepay.edge.max-body-bytes", "1048576")))
                 .noneMatch(p -> p.contains("elepay.edge.max-body-bytes"));
     }
+
+    @Test
+    void postQuantumDowngradesAndMalformedPinsAreRefused() {
+        assertThat(ProductionSafetyCheck.problems(safe()
+                .withProperty("elepay.crypto.signature-suite", "ED25519")))
+                .anyMatch(p -> p.contains("ML-DSA"));
+        assertThat(ProductionSafetyCheck.problems(safe()
+                .withProperty("elepay.crypto.kem-suite", "X25519")))
+                .anyMatch(p -> p.contains("ML-KEM"));
+        assertThat(ProductionSafetyCheck.problems(safe()
+                .withProperty("elepay.crypto.denied-suites", "HYBRID_MLDSA65_ED25519")))
+                .anyMatch(p -> p.contains("denied-suites"));
+        assertThat(ProductionSafetyCheck.problems(safe()
+                .withProperty("elepay.crypto.denied-suites", "NOT_A_SUITE")))
+                .anyMatch(p -> p.contains("unknown suite"));
+        assertThat(ProductionSafetyCheck.problems(safe()
+                .withProperty("elepay.integrity.trusted-checkpoint-keys", "not-hex-pin")))
+                .anyMatch(p -> p.contains("malformed pin"));
+        assertThat(ProductionSafetyCheck.problems(safe()
+                .withProperty("elepay.integrity.trusted-checkpoint-keys", "0123456789abcdef," + "a".repeat(64))))
+                .isEmpty();
+        assertThat(ProductionSafetyCheck.problems(safe()
+                .withProperty("elepay.callbacks.window-seconds", "10")))
+                .anyMatch(p -> p.contains("window-seconds"));
+        assertThat(ProductionSafetyCheck.problems(safe()
+                .withProperty("elepay.callbacks.window-seconds", "900")))
+                .anyMatch(p -> p.contains("window-seconds"));
+        assertThat(ProductionSafetyCheck.problems(safe()
+                .withProperty("elepay.auth.native-token.signing-key", "file:/etc/elepay/token.key")))
+                .anyMatch(p -> p.contains("elepay.auth.native-token.signing-key") && p.contains("disk secret file path"));
+    }
+
+    @Test
+    void merchantBillsUssdSecretAndNonCustodialRestrictionsAreEnforced() {
+        assertThat(ProductionSafetyCheck.problems(safe()
+                .withProperty("elepay.ussd.merchant-bills.enabled", "true")))
+                .anyMatch(p -> p.contains("elepay.ussd.merchant-bills.secret") && p.contains("required"));
+        assertThat(ProductionSafetyCheck.problems(safe()
+                .withProperty("elepay.ussd.merchant-bills.secret", "too-short")))
+                .anyMatch(p -> p.contains("elepay.ussd.merchant-bills.secret") && p.contains("32"));
+        assertThat(ProductionSafetyCheck.problems(safe()
+                .withProperty("elepay.ussd.merchant-bills.secret", "sandbox-ussd-secret")))
+                .anyMatch(p -> p.contains("elepay.ussd.merchant-bills.secret"));
+        assertThat(ProductionSafetyCheck.problems(safe()
+                .withProperty("elepay.ussd.merchant-bills.secret", "file:/etc/elepay/ussd-bills.secret")))
+                .anyMatch(p -> p.contains("elepay.ussd.merchant-bills.secret") && p.contains("disk secret file path"));
+        assertThat(ProductionSafetyCheck.problems(safe()
+                .withProperty("elepay.ussd.merchant-bills.enabled", "true")
+                .withProperty("elepay.ussd.merchant-bills.secret", "M7xQ2pL9vR4nK8tW6zB3yF5cJ1hD0gS7")))
+                .noneMatch(p -> p.contains("elepay.ussd.merchant-bills.secret"));
+
+        var nonCustodial = new MockEnvironment()
+                .withProperty("elepay.payments.custody-mode", "NON_CUSTODIAL")
+                .withProperty("elepay.stage1.module.consumer-wallet.enabled", "false")
+                .withProperty("elepay.stage1.module.fx.enabled", "false")
+                .withProperty("elepay.stage1.module.ussd.enabled", "false")
+                .withProperty("elepay.stage1.module.mandates.enabled", "false")
+                .withProperty("elepay.modules.ussd.enabled", "false")
+                .withProperty("elepay.modules.dormant.enabled", "false")
+                .withProperty("elepay.ussd.merchant-bills.enabled", "true");
+        assertThat(NonCustodialSafetyCheck.problems(nonCustodial))
+                .anyMatch(p -> p.contains("elepay.ussd.merchant-bills.enabled"));
+    }
 }

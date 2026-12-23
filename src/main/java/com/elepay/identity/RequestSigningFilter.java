@@ -58,6 +58,8 @@ public class RequestSigningFilter extends OncePerRequestFilter {
      */
     @Value("${elepay.edge.max-body-bytes:1048576}")
     private long maxBodyBytes = 1_048_576L;
+    @Value("${elepay.edge.kyb-max-body-bytes:8388608}")
+    private long kybMaxBodyBytes = 8L * 1024L * 1024L;
     private final DistributedNonceStore nonceStore;
     private final ApiKeys apiKeys;
 
@@ -90,6 +92,11 @@ public class RequestSigningFilter extends OncePerRequestFilter {
     /** Test hook; production takes the value from {@code elepay.edge.max-body-bytes}. */
     void setMaxBodyBytes(long maxBodyBytes) {
         this.maxBodyBytes = maxBodyBytes;
+    }
+
+    /** Test hook; production takes the value from {@code elepay.edge.kyb-max-body-bytes}. */
+    void setKybMaxBodyBytes(long kybMaxBodyBytes) {
+        this.kybMaxBodyBytes = kybMaxBodyBytes;
     }
 
     @Override
@@ -185,13 +192,15 @@ public class RequestSigningFilter extends OncePerRequestFilter {
         }
 
         // 4. Cache Body and Validate HMAC-SHA256 Signature
-        if (request.getContentLengthLong() > maxBodyBytes) {
+        long bodyLimit = EdgeProtectionFilter.isKybUpload(method, path)
+                ? Math.max(maxBodyBytes, kybMaxBodyBytes) : maxBodyBytes;
+        if (request.getContentLengthLong() > bodyLimit) {
             sendJsonError(response, 413, "payload_too_large", "Request body is too large");
             return;
         }
         CachedBodyRequestWrapper wrappedRequest;
         try {
-            wrappedRequest = new CachedBodyRequestWrapper(request, maxBodyBytes);
+            wrappedRequest = new CachedBodyRequestWrapper(request, bodyLimit);
         } catch (BodyTooLargeException e) {
             sendJsonError(response, 413, "payload_too_large", "Request body is too large");
             return;

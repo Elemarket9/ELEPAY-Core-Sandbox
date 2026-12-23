@@ -62,9 +62,38 @@ public class DistributedNonceStore {
         return accepted.get();
     }
 
-    @org.springframework.scheduling.annotation.Scheduled(fixedDelayString = "${elepay.nonces.cleanup-ms:3600000}")
+    private com.elepay.common.ScheduledJobLock jobLock;
+
+    @Autowired(required = false)
+    void setJobLock(com.elepay.common.ScheduledJobLock jobLock) {
+        this.jobLock = jobLock;
+    }
+
+    @org.springframework.scheduling.annotation.Scheduled(fixedDelayString = "${elepay.nonces.cleanup-ms:300000}")
     void pruneExpired() {
-        if (db != null) db.sql("DELETE FROM request_nonce WHERE expires_at < clock_timestamp()").update();
+        if (db == null) return;
+        if (jobLock != null) {
+            jobLock.runIfLeader("request-nonce-cleanup", this::pruneExpiredBatched);
+        } else {
+            pruneExpiredBatched();
+        }
+    }
+
+    int pruneExpiredBatched() {
+        if (db == null) return 0;
+        int total = 0;
+        for (int batch = 0; batch < 20; batch++) {
+            int deleted = db.sql("""
+                    DELETE FROM request_nonce
+                    WHERE ctid IN (
+                        SELECT ctid FROM request_nonce
+                        WHERE expires_at < clock_timestamp()
+                        LIMIT 10000
+                    )""").update();
+            total += deleted;
+            if (deleted < 10_000) break;
+        }
+        return total;
     }
 
     public void clear() {

@@ -11,11 +11,14 @@ import org.springframework.core.type.classreading.MetadataReaderFactory;
 /**
  * Keeps modules that are not part of the launch scope out of the running application.
  *
- * <p>These packages have no HTTP endpoints or scheduled jobs and nothing live depends on them, but their
- * beans still load into production. Some of them (credit, lending, repayment sweeps over merchant
- * balances, cross-merchant settlement netting) would need a Bank of Ghana Digital Credit Services licence
- * or conflict with Notice BG/GOV/SEC/2026/43 on merchant collection funds. They stay in the codebase but
- * are not instantiated unless {@code elepay.dormant-modules.enabled=true}.
+ * <p>Licensed product modules (credit, lending, savings and spending insights, bills, agents, chargeback
+ * settlement and rolling reserves) are no longer dormant: their code loads inert and every entry point is gated
+ * by an operations console switch that is off until the single main administrator turns it on after licensing
+ * (KillSwitchService.LICENSED_MODULES). What stays here is code that must never run from the console:
+ * cross-merchant settlement netting, which offsets one merchant's collections against another's and conflicts
+ * with BoG Notice BG/GOV/SEC/2026/43 on merchant collection funds (ELEPAY settles each merchant gross), and the
+ * enterprise package, which is outside the reviewed launch scope. They are not instantiated unless
+ * {@code elepay.dormant-modules.enabled=true}, which production refuses.
  *
  * <p>Single unused classes that can post to the ledger are listed in {@link #CLASSES} and handled the same way.
  *
@@ -28,13 +31,7 @@ public final class DormantModules implements ApplicationContextInitializer<Confi
 
     /** Packages excluded from component scanning when dormant modules are disabled. */
     public static final List<String> PACKAGES = List.of(
-            "com.elepay.credit.",
-            "com.elepay.growth.",
-            "com.elepay.lending.",
-            "com.elepay.enterprise.",
-            "com.elepay.bills.",
-            "com.elepay.agents.",
-            "com.elepay.settlement.");
+            "com.elepay.enterprise.");
 
     @Override
     public void initialize(ConfigurableApplicationContext context) {
@@ -50,11 +47,17 @@ public final class DormantModules implements ApplicationContextInitializer<Confi
      * money through a path that was never reviewed for launch (core audit, 2026-12-13).
      */
     public static final List<String> CLASSES = List.of(
+            // Duplicates the ledger holds CheckoutDisputeService already places for live disputes.
+            "com.elepay.settlement.DisputeChargebackSettlementService",
+            // Creates a contract and disburses in one step, so the borrower can never accept the terms first.
+            "com.elepay.lending.LoanOriginationEngine",
             "com.elepay.cell.GlobalCellDirectoryService",
             "com.elepay.fx.FxTreasuryRevaluationService",
             "com.elepay.reconciliation.TenWayClearingReconciliationEngine",
             "com.elepay.reconciliation.ComprehensiveFinancialReconciliationService",
-            "com.elepay.risk.DisputeEvidenceService");
+            "com.elepay.risk.DisputeEvidenceService",
+            // Gross settlement per merchant only: netting across merchants is never offered.
+            "com.elepay.settlement.SettlementNettingService");
 
     public static boolean isDormant(String className) {
         if (className == null) return false;

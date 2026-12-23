@@ -183,6 +183,16 @@ public class RevenueSweepEndpoints {
     ) {
         Actor actor = Actor.current();
         actor.requireOpsAdmin();
-        return sweepService.reconcileMismatch(id, request.resolution(), actor.subject(), request.reason());
+        // Releasing reserved revenue makes it sweepable again, and settling books the money as gone: either one
+        // can move or hide trust-account money, so it waits for a second administrator (audit 2026-12-20, RAIL-2).
+        String resolution = request.resolution().trim().toLowerCase(Locale.ROOT);
+        sweepService.requireReconcilable(id, resolution, request.reason());
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("sweepId", id.toString());
+        payload.put("resolution", resolution);
+        payload.put("reason", request.reason().trim());
+        dualControl.hold(RevenueSweepReconcileApprovalHandler.ACTION, "revenue_sweep", id.toString(), null,
+                payload, request.reason(), actor);
+        return sweepService.reconcileMismatch(id, resolution, actor.subject(), request.reason());
     }
 }

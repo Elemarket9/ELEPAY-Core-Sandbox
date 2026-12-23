@@ -263,14 +263,20 @@ class PosSplitBankTransferPhase5Test extends PostgresTestBase {
                 .update();
         authenticateAsJwt(ownerSub);
 
+        var terminal = terminalService.registerTerminal(
+                merchantId, branchA, "SN-ITEM-" + UUID.randomUUID().toString().substring(0, 8), "PAX A920");
+        var cashier = cashierService.registerCashier(
+                merchantId, "Item Cashier", "4321", "IC-" + UUID.randomUUID().toString().substring(0, 5), "CASHIER", false);
+        cashierService.openShift(terminal.id(), cashier.id(), merchantId, 0L, "item-split test");
+
         var order = orderService.createOrder(
-                merchantId, branchA, null, null, null,
+                merchantId, branchA, terminal.id(), cashier.id(), null,
                 List.of(
                         item("Item A", 5_000L, 1),
                         item("Item B", 3_000L, 1),
                         item("Item C", 2_000L, 2)
                 ),
-                0L, 0L, 0L, "DINE_IN");
+                0L, 0L, 0L, "TAKEAWAY");
         List<PosOrderService.PosOrderItem> items = orderService.listOrderItems(order.id());
         UUID itemA = items.stream().filter(i -> "Item A".equals(i.itemName())).findFirst().orElseThrow().id();
         UUID itemB = items.stream().filter(i -> "Item B".equals(i.itemName())).findFirst().orElseThrow().id();

@@ -296,7 +296,7 @@ class AdversarialPosRegressionTest extends PostgresTestBase {
         // Authenticate as Terminal B and create a shift and a held cart on Terminal B
         authenticateAsPosTerminal(pairedB);
         PosCashierService.Shift shiftB = posController.openShift(new PosController.OpenShiftRequest(
-                pairedB.terminalId(), cashier.id(), merchantId, 5000L, "Shift B"));
+                pairedB.terminalId(), cashier.id(), merchantId, 5000L, "Shift B", "1234"));
         assertThat(posController.getActiveShift(pairedB.terminalId()).getBody()).isNotNull();
 
         PosCartService.HeldCart cartB = posController.holdCart(new PosController.HoldCartRequest(
@@ -306,7 +306,7 @@ class AdversarialPosRegressionTest extends PostgresTestBase {
         // Now authenticate as Terminal A: own terminal operations work, Terminal B operations must return 404
         authenticateAsPosTerminal(pairedA);
         PosCashierService.Shift shiftA = posController.openShift(new PosController.OpenShiftRequest(
-                pairedA.terminalId(), cashier.id(), merchantId, 3000L, "Shift A"));
+                pairedA.terminalId(), cashier.id(), merchantId, 3000L, "Shift A", "1234"));
         assertThat(shiftA.terminalId()).isEqualTo(pairedA.terminalId());
         assertThat(posController.getActiveShift(pairedA.terminalId()).getBody()).isNotNull();
 
@@ -314,14 +314,14 @@ class AdversarialPosRegressionTest extends PostgresTestBase {
                 pairedA.terminalId(), cashier.id(), merchantId, "Customer A", "[]", 1000L));
         assertThat(posController.listHeldCarts(pairedA.terminalId())).hasSize(1);
         assertThat(posController.recallHeldCart(cartA.id()).id()).isEqualTo(cartA.id());
-        assertThat(posController.closeShift(shiftA.id(), new PosController.CloseShiftRequest(3000L, "Done")).status())
+        assertThat(posController.closeShift(shiftA.id(), new PosController.CloseShiftRequest(3000L, "Done", "1234", null, null)).status())
                 .isEqualTo("CLOSED");
 
         // All 6 cross-terminal shift/cart calls from Terminal A targeting Terminal B must fail with 404
         assertNotFound(() -> posController.openShift(new PosController.OpenShiftRequest(
-                pairedB.terminalId(), cashier.id(), merchantId, 1000L, "Hijack")));
+                pairedB.terminalId(), cashier.id(), merchantId, 1000L, "Hijack", "1234")));
         assertNotFound(() -> posController.closeShift(
-                shiftB.id(), new PosController.CloseShiftRequest(5000L, "Hijack close")));
+                shiftB.id(), new PosController.CloseShiftRequest(5000L, "Hijack close", "1234", null, null)));
         assertNotFound(() -> posController.getActiveShift(pairedB.terminalId()));
         assertNotFound(() -> posController.holdCart(new PosController.HoldCartRequest(
                 pairedB.terminalId(), cashier.id(), merchantId, "Hijack", "[]", 500L)));

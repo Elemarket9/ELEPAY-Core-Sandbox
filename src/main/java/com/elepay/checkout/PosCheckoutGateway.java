@@ -26,6 +26,7 @@ public class PosCheckoutGateway {
     private final JdbcClient db;
     private final ApplicationEventPublisher events;
     private final String publicBaseUrl;
+    private final UssdBillPayments ussdBills;
     private CheckoutConfigService config = new CheckoutConfigService();
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -38,12 +39,14 @@ public class PosCheckoutGateway {
                        GhQrDynamicService ghQrDynamicService,
                        JdbcClient db,
                        ApplicationEventPublisher events,
+                       UssdBillPayments ussdBills,
                        @Value("${elepay.public-base-url}") String publicBaseUrl) {
         this.checkouts = checkouts;
         this.rails = rails;
         this.ghQrDynamicService = ghQrDynamicService;
         this.db = db;
         this.events = events;
+        this.ussdBills = ussdBills;
         this.publicBaseUrl = publicBaseUrl;
     }
 
@@ -66,6 +69,12 @@ public class PosCheckoutGateway {
         return checkouts.create(merchant, branch, null,
                 List.of(new CheckoutService.AllocationRequest(merchant, "sale", amount, "POS payment")),
                 "POS payment", config.posExpiryMinutes(), actor, orderRef).reference();
+    }
+
+    public boolean offersUssdBill() { return ussdBills.offeredAtTill(); }
+
+    public UssdBillPayments.DialDetails ussdBill(String reference, UUID merchantId) {
+        return ussdBills.issue(reference, merchantId);
     }
 
     public RailStartResult startAndSubmitRail(String reference, String method, String msisdn, String network, String email) {
@@ -172,7 +181,19 @@ public class PosCheckoutGateway {
     @Transactional(propagation = Propagation.MANDATORY)
     public void refund(com.elepay.merchant.MerchantAccess.Access access, String checkoutRef, long amountPesewas,
                        String reason, String idempotencyKey) {
-        checkouts.refund(access, checkoutRef, 0, amountPesewas, reason, idempotencyKey);
+        CheckoutService.Refund refund = checkouts.refund(access, checkoutRef, 0, amountPesewas, reason, idempotencyKey);
+        if (refund != null && "pending".equals(refund.status())) {
+            UUID railTx = checkouts.pendingRefundRailTx(refund.id());
+            if (railTx != null) {
+                org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                        new org.springframework.transaction.support.TransactionSynchronization() {
+                            @Override
+                            public void afterCommit() {
+                                rails.runDetached(() -> rails.submit(railTx));
+                            }
+                        });
+            }
+        }
     }
 
     public String payUrl(String reference) { return publicBaseUrl + "/pay/" + reference; }
