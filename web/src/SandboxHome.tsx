@@ -103,6 +103,7 @@ export function SandboxHome() {
             <span className="sb-brand-tag">Core</span>
           </a>
           <div className="sb-header-actions">
+            <a href="/downloads/" className="sb-header-link sb-header-apps">Mobile Apps</a>
             <a href="/v3/api-docs" className="sb-header-link">API Reference</a>
             <a href="/help" className="sb-header-link">Documentation</a>
             <span className="sb-env-badge" title="Isolated environment using simulated settlement rails">
@@ -152,10 +153,14 @@ export function SandboxHome() {
                 {selected === "developer" && (
                   <a href="/v3/api-docs" className="sb-inline-link">OpenAPI Spec →</a>
                 )}
+                {selected === "merchant" && (
+                  <a href="/downloads/" className="sb-inline-link">Android Apps →</a>
+                )}
                 {selected === "restaurant" && (
                   <div className="sb-inline-links">
                     <a href="/merchant/waiter" className="sb-inline-link">Waiter View</a>
                     <a href="/kitchen" className="sb-inline-link">Kitchen Display</a>
+                    <a href="/downloads/" className="sb-inline-link">Android APKs →</a>
                   </div>
                 )}
               </div>
@@ -288,7 +293,10 @@ export function SandboxHome() {
       <footer className="sb-footer">
         <div className="sb-footer-inner">
           <span>Sandbox environment · Simulated settlement rails · Do not submit live card or customer credentials.</span>
-          <a href="/v3/api-docs">OpenAPI</a>
+          <div className="sb-inline-links">
+            <a href="/downloads/">Android Apps</a>
+            <a href="/v3/api-docs">OpenAPI</a>
+          </div>
         </div>
       </footer>
     </div>

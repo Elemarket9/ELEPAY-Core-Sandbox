@@ -589,7 +589,7 @@ button.sb-tab.is-active:focus-visible {
     grid-template-columns: 1fr;
   }
 
-  .sb-header-link {
+  .sb-header-link:not(.sb-header-apps) {
     display: none;
   }
 
